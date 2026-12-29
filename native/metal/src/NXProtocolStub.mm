@@ -98,6 +98,12 @@ extern "C" BOOL nx_install_catchall_stub(Class cls, SEL sel)
 {
     if (!cls || !sel)
         return NO;
+    /* 私有解包选择器（例如 MTLCaptureDevice 的 -originalObject）：若被兜底伪装成
+     * 已实现并返回 nil，AppleMetalOpenGLRenderer 等调用方会把有效 MTLDevice 覆盖为 nil
+     * 并随即 strdup([[nil name] UTF8String]) 崩溃。 */
+    if (strcmp(sel_getName(sel), "originalObject") == 0 ||
+        strcmp(sel_getName(sel), "baseObject") == 0)
+        return NO;
     if (!class_addMethod(cls, sel, (IMP)nx_stub_catchall, "@@:"))
         return NO;
     nx_log_msg("catch-all stub installed: +[%s resolveInstanceMethod:%s]",

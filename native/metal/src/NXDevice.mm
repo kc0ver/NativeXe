@@ -472,6 +472,7 @@ static bool nx_process_allowed(const char *me)
 }
 
 - (NSString *)name { return @"Intel Arc 130T (NativeXe)"; }
+- (NSString *)vendorName { return @"Intel"; }
 - (uint64_t)registryID
 {
     uint64_t rid = [super registryID];
