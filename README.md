@@ -63,17 +63,20 @@ PATH=$HOME/nx-deps/pybin:$HOME/nx-deps/py312/bin:$PATH PYTHONPATH=$HOME/nx-deps/
 bash native/metal/build.sh
 
 # 运行 CPU 离线不变量检查（无需加载 XeGfx）
-clang++ -std=c++20 -O2 -DNDEBUG -DHAVE_FUNC_ATTRIBUTE_PACKED=1 -DHAVE_ENDIAN_H=1 \
-  -Inative/xe-cmd/include -Inative/nir-to-xe/include -Ibackend/include \
-  -I$HOME/nx-deps/mesa-26.2.5/src -I$HOME/nx-deps/mesa-26.2.5/include \
-  -I$HOME/nx-deps/mesa-build/src/intel/genxml -I$HOME/nx-deps/mesa-build/src \
+MS=$HOME/nx-deps/mesa-26.2.5 MB=$HOME/nx-deps/mesa-build
+clang++ -std=c++20 -O2 -DNDEBUG -DHAVE_FUNC_ATTRIBUTE_PACKED=1 \
+  -Inative/xe-cmd/include -Inative/nir-to-xe/include -Inative/air-to-nir/include -Ibackend/include \
+  -I$MS/src -I$MS/include -I$MS/src/intel -I$MS/src/intel/genxml \
+  -I$MB/src/intel/genxml -I$MB/src/intel -I$MB/src \
   tests/m4_offline_checks.cpp native/xe-cmd/src/*.cpp \
-  $HOME/nx-deps/mesa-build/src/intel/dev/libintel_dev.a \
-  $HOME/nx-deps/mesa-build/src/intel/isl/libisl.a \
-  $HOME/nx-deps/mesa-build/src/intel/isl/libisl_per_hw_ver125.a \
-  $HOME/nx-deps/mesa-build/src/intel/isl/libisl_tiled_memcpy.a \
-  $HOME/nx-deps/mesa-build/src/util/libmesa_util.a \
-  -o /tmp/m4_offline_checks && /tmp/m4_offline_checks
+  $MB/src/intel/common/libintel_common.a \
+  $MB/src/intel/dev/libintel_dev.a \
+  $MB/src/intel/isl/libisl.a \
+  $MB/src/intel/isl/libisl_per_hw_ver*.a \
+  $MB/src/intel/isl/libisl_tiled_memcpy*.a \
+  $MB/src/util/libmesa_util.a \
+  $MB/src/c11/impl/libmesa_util_c11.a \
+  -lz -lpthread -o /tmp/m4_offline_checks && /tmp/m4_offline_checks
 ```
 
 ## 文档索引
