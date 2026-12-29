@@ -92,10 +92,11 @@
 - **只读 `mmap` 不可走可写 `GEM_USERPTR`**：`WindowServer` 会将只读资产映射（`VM_PROT_READ`，不含 `VM_PROT_WRITE`）传入 `newBufferWithBytesNoCopy:`；仅用 `mincore()` 检查驻留会导致内核 `xg_vm_x_hold_user` 调用 `IOMemoryDescriptor::prepare(kIODirectionInOut)` 返回 `KERN_PROTECTION_FAILURE (0x2)` 并触发 `EXECBUFFER2: EFAULT`（黑屏仅见鼠标）。现改为经 `mach_vm_region_recurse` 分类：只读页走一次性 WB 拷贝（`_hostImmutable=YES`，0 `memcmp`、0 `EFAULT`），仅可写匿名非 external-pager / 非 COW 页走 `GEM_USERPTR`。
 - **跨进程 `flink` 共享与释放顺序**：`NXVramTag` 升级为 `NXV2`（去除了 `tag.seed == curSeed` 门控并携带 `surface_id`/`offset`）；所有非 `_wsKernelWaits` 写端共享发布路径，所有 `ShaderRead` 读端无视 24 MiB 门槛优先 `flink` 命中（`fmiss=4947/0/0`，`metaMiss=0, openFail=0`）。`NXSurfaceBO dealloc` 必须在 `_waitQueue` 上先完成 `nx_bo_free`（含内核 sync userptr flush）再 `CFRelease(surf)`，防止跨进程 `IOSurface` 提前释放。
 - **去进程名特判与 CPU/编码收益**：彻底移除 `NXTexture.mm`/`NXCommandBuffer.mm`/`NXCaPacing.mm` 中全部 `strcmp(me, "WindowServer") == 0` 特判；`WindowServer` `enc` 从 `2.9–7.2 ms`（启动 `80–123 ms`）降至 **`0.12–0.56 ms`**（启动 `0.61 ms`），`%CPU` 从 `96.5%` 降至 `15.4%–42.6%`，`iconservicesagent` `exec` 从 `1.60 ms` 降至 `0.55 ms`（`upF=0.0`）。
-- **Round 2 待攻克瓶颈**：
-  1. GPU `wait-top` 在控制中心/菜单仍为 `15.0–20.2 ms`（`cp=12–37` 自采样快照、`sk=0.0`）；
-  2. 未写 `NXVramTag` 的 CPU 侧大表面（`2880×1580` 16.7 MB）及 `NXBlit` 写端导致 `fmiss=noTag` 仍触发 `2.6 ms` CPU `recopy`；
-  3. 用户实测反馈“App 窗口弹出流畅但图标出现仍滞后”，需定量定位原因。
+- **Round 2–3 实测进展与定位到的头号残留瓶颈（2026-12-30 真机）**：
+  1. **动态无 tag 大表面零拷贝提升 + `Spotlight` VM 抖动归零**：`rtSurfCache` 扩至 `64 项 / 384 MiB` 且自动将动态 `>= 2 MiB` 可读写 `noTag` 表面（经 `mach_vm_region_recurse` 校验）提升入 `rtSurfCache`（命中率 `98.3%–98.9%`、`upF=0.0`、`shm-slow=0`），彻底消除主线程 `2.5–5.8 ms` CPU `recopy`；拖动窗口已基本无卡顿（`batch-stat avg=3.7–4.9 ms, wait=1.8–2.4 ms`）。
+  2. **`bo_pool` 上限与空 compute encoder 修复**：`kNxBoPoolMaxCount` 从 `256` 扩至 `1024`，`Spotlight` `evict/munmap` 从 `2,215` 降至 `0`；0-dispatch `NXComputeCommandEncoder` 改为合法 Metal 2 no-op（消除 `Spotlight` 25 次命令缓冲失败）；非合成器客户端纯内部渲染 pass 的 `commitAndWaitUntilSubmitted` 仅等到 `Scheduled`（配合 `-[NXDevice nx_drainAllQueues]` 保障 `getBytes:` 同步），App 窗口弹出与图标出现提速。
+  3. **轻量化快照 flush + 8 槽多 RT LRU + 前瞻合并基础设施**：新增 `nx_cmd_render_color_flush`（仅 `RT+Tile+CS_STALL + TexInv`）、`NX_CMD_DRAW_COLOR_ONLY_FLUSH`、修正 BLT 默认 MOCS `9<<1`，并将 `nx_render_batch` 升为 8 槽 `snaps[8]`。
+  4. **Round 4 头号目标（控制中心及蓝牙分菜单掉帧根因）**：实测打开控制中心/蓝牙分菜单时 `ControlCenter` 本身提交极少（`<200` 批、0 `shm-stat`），全部掉帧集中在 `WindowServer` 合成器：`wait-top avg_wait=9.8–11.1 ms`、`batch-stat q=6.7–9.0 ms + wait=3.6–3.9 ms`（总 `11–13 ms`，峰值 `22–25 ms`），且即使静默稳态也有 `cp=8.0 (14.3M px)`、控制中心时高达 **`cp=28–31 (24–32M px)`、`sc=1339/1339`（100% 带 scissor）、`sk=0.0`（前瞻合并 0 命中）**。全部 `rd=1` 管线均为 `fixed_frag_lph_cph` 的 `*Bvcm*` 变体（绑定 `t0=RT` + `t3` 采样纹理），且单次 `copyPs` 拷贝达 `1.0–1.8M px` 线性→Tile4 像素并触发 2× `CS_STALL` 管线排空。Round 4 将定量拆解 `t0` 采样模式并攻克自采样快照拷贝/停顿开销。
 
 ## 7. 待解决问题：主线 3（剩余 UI 缺陷）
   - [ ] 窗口左上角三色按钮点击缩小后消失、部分窗口圆点内缺 `×`/`-`/`⤢` 符号；

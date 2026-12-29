@@ -128,7 +128,12 @@ typedef void (^NXBlitOperation)(void);
         return;
     if (!_writtenSurfaceIDs)
         _writtenSurfaceIDs = [NSMutableSet new];
-    [_writtenSurfaceIDs addObject:@(sid)];
+    if (![_writtenSurfaceIDs containsObject:@(sid)]) {
+        [_writtenSurfaceIDs addObject:@(sid)];
+        if (!_writtenTextures)
+            _writtenTextures = [NSMutableArray new];
+        [_writtenTextures addObject:tex];
+    }
 }
 
 - (void)nx_recordCopyFrom:(const NXBlitSpan &)source to:(const NXBlitSpan &)destination

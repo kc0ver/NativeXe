@@ -122,43 +122,45 @@ signed char nx_swiz_finish(id self, SEL _cmd, void *ctx, uint32_t flags, uint64_
     return ret;
 }
 
-__attribute__((constructor))
-static void nx_ca_pacing_init(void)
-{
-    /* 按运行时类探测，仅在加载了 CAWindowServerDisplay 的合成器进程内生效，不按进程名特判。 */
-    Class cls = NSClassFromString(@"CAWindowServerDisplay");
-    if (!cls)
-        return;
+} // namespace
 
-    g_get_opt_name = (CAGetDebugOptNameFn)dlsym(RTLD_DEFAULT, "CAGetDebugOptionEnvVariableName");
-    g_set_opt = (CASetDebugOptFn)dlsym(RTLD_DEFAULT, "CASetDebugOption");
-    if (g_get_opt_name && g_set_opt) {
-        for (uint32_t i = 0; i <= 0x101u; i++) {
-            const char *name = g_get_opt_name(i);
-            if (name && strcmp(name, "CA_FORCE_TRIPLE_BUFFERED_LATENCY") == 0) {
-                g_triple_idx = (int32_t)i;
-                break;
+extern "C" void nx_ca_pacing_activate(void)
+{
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        /* 仅在 'XGDR' selector 1 能力探测成功的显示合成器进程内激活，不在普通 QuartzCore 客户端触发。 */
+        Class cls = NSClassFromString(@"CAWindowServerDisplay");
+        if (!cls)
+            return;
+
+        g_get_opt_name = (CAGetDebugOptNameFn)dlsym(RTLD_DEFAULT, "CAGetDebugOptionEnvVariableName");
+        g_set_opt = (CASetDebugOptFn)dlsym(RTLD_DEFAULT, "CASetDebugOption");
+        if (g_get_opt_name && g_set_opt) {
+            for (uint32_t i = 0; i <= 0x101u; i++) {
+                const char *name = g_get_opt_name(i);
+                if (name && strcmp(name, "CA_FORCE_TRIPLE_BUFFERED_LATENCY") == 0) {
+                    g_triple_idx = (int32_t)i;
+                    break;
+                }
             }
         }
-    }
-    if (g_triple_idx >= 0) {
-        nx_sync_triple_option(clock_gettime_nsec_np(CLOCK_UPTIME_RAW), true);
-    } else {
-        nx_oslog_msg("ca-pacing: CA_FORCE_TRIPLE_BUFFERED_LATENCY not found (get=%p set=%p)",
-                     (void *)g_get_opt_name, (void *)g_set_opt);
-    }
+        if (g_triple_idx >= 0) {
+            nx_sync_triple_option(clock_gettime_nsec_np(CLOCK_UPTIME_RAW), true);
+        } else {
+            nx_oslog_msg("ca-pacing: CA_FORCE_TRIPLE_BUFFERED_LATENCY not found (get=%p set=%p)",
+                         (void *)g_get_opt_name, (void *)g_set_opt);
+        }
 
-    Method mBegin = class_getInstanceMethod(cls, sel_registerName("beginExternalUpdate:usingSoftwareRenderer:"));
-    Method mFinish = class_getInstanceMethod(cls, sel_registerName("finishExternalUpdate:withFlags:debugInfo:"));
-    if (mBegin && mFinish) {
-        g_orig_begin = (BeginExtUpdateIMP)method_setImplementation(mBegin, (IMP)nx_swiz_begin);
-        g_orig_finish = (FinishExtUpdateIMP)method_setImplementation(mFinish, (IMP)nx_swiz_finish);
-        nx_oslog_msg("ca-pacing: hooked CAWindowServerDisplay external update frame-stat (triple_idx=%d)",
-                     g_triple_idx);
-    } else {
-        nx_oslog_msg("ca-pacing: CAWindowServerDisplay selectors missing (begin=%p finish=%p)",
-                     (void *)mBegin, (void *)mFinish);
-    }
+        Method mBegin = class_getInstanceMethod(cls, sel_registerName("beginExternalUpdate:usingSoftwareRenderer:"));
+        Method mFinish = class_getInstanceMethod(cls, sel_registerName("finishExternalUpdate:withFlags:debugInfo:"));
+        if (mBegin && mFinish) {
+            g_orig_begin = (BeginExtUpdateIMP)method_setImplementation(mBegin, (IMP)nx_swiz_begin);
+            g_orig_finish = (FinishExtUpdateIMP)method_setImplementation(mFinish, (IMP)nx_swiz_finish);
+            nx_oslog_msg("ca-pacing: hooked CAWindowServerDisplay external update frame-stat (triple_idx=%d)",
+                         g_triple_idx);
+        } else {
+            nx_oslog_msg("ca-pacing: CAWindowServerDisplay selectors missing (begin=%p finish=%p)",
+                         (void *)mBegin, (void *)mFinish);
+        }
+    });
 }
-
-} // namespace

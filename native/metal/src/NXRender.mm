@@ -692,6 +692,8 @@ struct nx_batch_metrics {
     uint32_t copy_draws;
     uint32_t copy_kpix;
     uint32_t copy_skips;
+    uint32_t rt_sc_draws;
+    uint32_t rt_tot_draws;
     const char *top_ps;
     uint32_t top_ps_kpix;
     uint32_t top_ps_draws;
@@ -714,7 +716,8 @@ static void nx_record_batch_stat(const nx_batch_metrics &m)
     static uint64_t s_fup_n = 0, s_fup_kb = 0, s_cup_n = 0, s_cup_kb = 0, s_urb_skip = 0, s_urb_emit = 0;
     static uint64_t s_lin_kpix = 0, s_tile_kpix = 0, s_copy_draws = 0, s_copy_kpix = 0, s_copy_skips = 0;
     static uint32_t s_r[4] = {};
-    static uint64_t s_hv_n = 0, s_hv_wait = 0, s_hv_lin = 0, s_hv_tile = 0, s_hv_copy = 0, s_hv_ckpix = 0;
+    static uint64_t s_hv_n = 0, s_hv_wait = 0, s_hv_lin = 0, s_hv_tile = 0, s_hv_copy = 0, s_hv_ckpix = 0, s_hv_cskip = 0;
+    static uint64_t s_hv_rt_sc = 0, s_hv_rt_tot = 0;
     static HeavyEntry s_hv[8] = {};
     static unsigned s_hv_entries = 0;
 
@@ -729,7 +732,8 @@ static void nx_record_batch_stat(const nx_batch_metrics &m)
     if (m.reason < 4) s_r[m.reason]++;
 
     bool emit_hv = false;
-    uint64_t hv_n = 0, hv_wait = 0, hv_lin = 0, hv_tile = 0, hv_copy = 0, hv_ckpix = 0;
+    uint64_t hv_n = 0, hv_wait = 0, hv_lin = 0, hv_tile = 0, hv_copy = 0, hv_ckpix = 0, hv_cskip = 0;
+    uint64_t hv_rt_sc = 0, hv_rt_tot = 0;
     HeavyEntry hv_snap[8] = {};
     unsigned hv_entries = 0;
     if (m.wait_us >= 3000) {
@@ -739,6 +743,9 @@ static void nx_record_batch_stat(const nx_batch_metrics &m)
         s_hv_tile += m.tile_kpix;
         s_hv_copy += m.copy_draws;
         s_hv_ckpix += m.copy_kpix;
+        s_hv_cskip += m.copy_skips;
+        s_hv_rt_sc += m.rt_sc_draws;
+        s_hv_rt_tot += m.rt_tot_draws;
         const char *nm = (m.top_ps && m.top_ps[0]) ? m.top_ps : "?";
         unsigned slot = s_hv_entries;
         for (unsigned i = 0; i < s_hv_entries; i++) {
@@ -758,10 +765,12 @@ static void nx_record_batch_stat(const nx_batch_metrics &m)
         if (s_hv_n == 50) {
             emit_hv = true;
             hv_n = s_hv_n; hv_wait = s_hv_wait; hv_lin = s_hv_lin; hv_tile = s_hv_tile;
-            hv_copy = s_hv_copy; hv_ckpix = s_hv_ckpix;
+            hv_copy = s_hv_copy; hv_ckpix = s_hv_ckpix; hv_cskip = s_hv_cskip;
+            hv_rt_sc = s_hv_rt_sc; hv_rt_tot = s_hv_rt_tot;
             hv_entries = s_hv_entries;
             memcpy(hv_snap, s_hv, sizeof(hv_snap));
-            s_hv_n = s_hv_wait = s_hv_lin = s_hv_tile = s_hv_copy = s_hv_ckpix = 0;
+            s_hv_n = s_hv_wait = s_hv_lin = s_hv_tile = s_hv_copy = s_hv_ckpix = s_hv_cskip = 0;
+            s_hv_rt_sc = s_hv_rt_tot = 0;
             s_hv_entries = 0;
             memset(s_hv, 0, sizeof(s_hv));
         }
@@ -820,12 +829,14 @@ static void nx_record_batch_stat(const nx_batch_metrics &m)
                                     i ? ", " : "", hv_snap[i].name, hv_snap[i].count,
                                     (double)hv_snap[i].kpix / (double)hv_snap[i].count / 1024.0);
         }
-        nx_oslog_msg("wait-top: n=%llu avg_wait=%lluus px=%.1f/%.1fM cp=%.1f(%.1fM) top=[%s]",
+        nx_oslog_msg("wait-top: n=%llu avg_wait=%lluus px=%.1f/%.1fM cp=%.1f(%.1fM sk=%.1f sc=%llu/%llu) top=[%s]",
                      (unsigned long long)hv_n, (unsigned long long)(hv_wait / hv_n),
                      (double)hv_lin / (double)hv_n / 1024.0,
                      (double)hv_tile / (double)hv_n / 1024.0,
                      (double)hv_copy / (double)hv_n,
-                     (double)hv_ckpix / (double)hv_n / 1024.0, topBuf);
+                     (double)hv_ckpix / (double)hv_n / 1024.0,
+                     (double)hv_cskip / (double)hv_n,
+                     (unsigned long long)hv_rt_sc, (unsigned long long)hv_rt_tot, topBuf);
     }
 }
 
@@ -883,6 +894,8 @@ void nx_render_batch_reset(nx_render_batch *b)
     b->copy_draws = 0;
     b->copy_kpix = 0;
     b->copy_skips = 0;
+    b->rt_sc_draws = 0;
+    b->rt_tot_draws = 0;
     b->ps_n = 0;
     b->enc_ns = 0;
     b->instr_base = 0;
@@ -891,13 +904,17 @@ void nx_render_batch_reset(nx_render_batch *b)
     b->state_win = 0;
     b->urb_valid = false;
     b->sba_valid = false;
-    b->snap_valid = false;
-    b->snap_color_bo = NULL;
-    b->snap_color_sid = 0;
-    b->snap_color_level = 0;
-    b->snap_tex_bo = NULL;
-    b->snap_w = 0;
-    b->snap_h = 0;
+    for (unsigned i = 0; i < NX_BATCH_SNAP_SLOTS; i++) {
+        b->snaps[i].valid = false;
+        b->snaps[i].color_bo = NULL;
+        b->snaps[i].color_sid = 0;
+        b->snaps[i].color_level = 0;
+        b->snaps[i].tex_bo = NULL;
+        b->snaps[i].w = 0;
+        b->snaps[i].h = 0;
+        b->snap_lru[i] = 0;
+    }
+    b->snap_clock = 0;
 }
 
 void nx_render_batch_end(nx_render_batch *b)
@@ -959,6 +976,8 @@ int nx_render_batch_flush_async(nx_render_batch *b, nx_render_async_wait *outWai
     const uint32_t f_copy_draws = b->copy_draws;
     const uint32_t f_copy_kpix = b->copy_kpix;
     const uint32_t f_copy_skips = b->copy_skips;
+    const uint32_t f_rt_sc_draws = b->rt_sc_draws;
+    const uint32_t f_rt_tot_draws = b->rt_tot_draws;
     const char *f_top_ps = "";
     uint32_t f_top_kpix = 0, f_top_draws = 0;
     for (unsigned i = 0; i < b->ps_n; i++) {
@@ -1016,6 +1035,8 @@ int nx_render_batch_flush_async(nx_render_batch *b, nx_render_async_wait *outWai
         outWait->copy_draws = f_copy_draws;
         outWait->copy_kpix = f_copy_kpix;
         outWait->copy_skips = f_copy_skips;
+        outWait->rt_sc_draws = f_rt_sc_draws;
+        outWait->rt_tot_draws = f_rt_tot_draws;
         strncpy(outWait->top_ps, f_top_ps, sizeof(outWait->top_ps) - 1);
         outWait->top_ps[sizeof(outWait->top_ps) - 1] = '\0';
         outWait->top_ps_kpix = f_top_kpix;
@@ -1034,6 +1055,7 @@ int nx_render_batch_flush_async(nx_render_batch *b, nx_render_async_wait *outWai
         nx_batch_metrics m = { f_draws, f_bos, f_reason, f_up_n, f_up_kb, c_up_n, c_up_kb,
                                f_urb_skip, f_urb_emit, f_lin_kpix, f_tile_kpix,
                                f_copy_draws, f_copy_kpix, f_copy_skips,
+                               f_rt_sc_draws, f_rt_tot_draws,
                                f_top_ps, f_top_kpix, f_top_draws,
                                dt_us, f_enc_us, exec_us, 0, wait_us };
         nx_record_batch_stat(m);
@@ -1061,6 +1083,7 @@ int nx_render_async_wait_complete(const nx_render_async_wait *w, NSError **err)
     nx_batch_metrics m = { w->draws, w->bos, w->reason, w->fresh_up_n, w->fresh_up_kb,
                            w->cached_up_n, w->cached_up_kb, w->urb_skip, w->urb_emit,
                            w->lin_kpix, w->tile_kpix, w->copy_draws, w->copy_kpix, w->copy_skips,
+                           w->rt_sc_draws, w->rt_tot_draws,
                            w->top_ps, w->top_ps_kpix, w->top_ps_draws,
                            dt_us, w->enc_us, w->exec_us, q_us, wait_us };
     nx_record_batch_stat(m);
@@ -1707,6 +1730,17 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
         }
         return s_on.load(std::memory_order_relaxed) != 0;
     };
+    auto snap_coalesce_enabled = []() -> bool {
+        static std::atomic<uint64_t> s_last{0};
+        static std::atomic<int> s_on{1};
+        const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        uint64_t prev = s_last.load(std::memory_order_relaxed);
+        if (now - prev > 1000000000ull &&
+            s_last.compare_exchange_strong(prev, now, std::memory_order_relaxed)) {
+            s_on.store(access("/Library/XeGfx/nocoalesce", F_OK) != 0 ? 1 : 0, std::memory_order_relaxed);
+        }
+        return s_on.load(std::memory_order_relaxed) != 0;
+    };
     const bool skipVfStall = skip_vf_stall_enabled();
     const bool useDirtyCopy = dirty_copy_enabled();
     const bool useDirtyList = useDirtyCopy && dirty_list_enabled();
@@ -1716,22 +1750,77 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
                              rt.width <= 4096u && rt.height <= 4096u &&
                              lazy_snap_enabled();
     const bool useBatchSnap = useLazySnap && batch_snap_enabled();
+    const bool useSnapCoalesce = useLazySnap && snap_coalesce_enabled();
+    uint8_t coalescedStack[66]{};
+    struct HeapCoalesceGuard {
+        uint8_t *ptr = nullptr;
+        ~HeapCoalesceGuard() { free(ptr); }
+    } heapCoalesceGuard;
+    uint8_t *jobCoalesced = coalescedStack;
+    if (useSnapCoalesce && njobs > 66) {
+        heapCoalesceGuard.ptr = static_cast<uint8_t *>(calloc(njobs, 1));
+        if (heapCoalesceGuard.ptr)
+            jobCoalesced = heapCoalesceGuard.ptr;
+    }
+    const bool canCoalesceArray = useSnapCoalesce && (njobs <= 66 || heapCoalesceGuard.ptr != nullptr);
+    auto job_clip_rect = [&](const Job &jb, uint32_t &ox0, uint32_t &oy0, uint32_t &ox1, uint32_t &oy1) -> bool {
+        uint32_t x0 = jb.x, y0 = jb.y;
+        uint32_t x1 = std::min<uint32_t>(rt.width, jb.x + jb.w);
+        uint32_t y1 = std::min<uint32_t>(rt.height, jb.y + jb.h);
+        if (jb.scissor_enable) {
+            const uint32_t sx0 = (uint32_t)jb.scissor.x;
+            const uint32_t sy0 = (uint32_t)jb.scissor.y;
+            const uint32_t sx1 = (uint32_t)std::min<uint64_t>(rt.width, (uint64_t)jb.scissor.x + jb.scissor.width);
+            const uint32_t sy1 = (uint32_t)std::min<uint64_t>(rt.height, (uint64_t)jb.scissor.y + jb.scissor.height);
+            x0 = std::max(x0, sx0);
+            y0 = std::max(y0, sy0);
+            x1 = std::min(x1, sx1);
+            y1 = std::min(y1, sy1);
+        }
+        ox0 = x0; oy0 = y0; ox1 = x1; oy1 = y1;
+        return x1 > x0 && y1 > y0;
+    };
+    auto job_snap_pad = [&](const Job &jb) -> uint32_t {
+        if (!useSnapCoalesce || !jb.ps)
+            return kSnapPad;
+        /* 无任何 sampler（纯 txf 像素点读，如可编程混合）无需 ±64px 模糊邻域，取 2px 保护边。 */
+        if (jb.ps->_fs_bin.sampler_used_mask == 0) {
+            bool anyInline = false;
+            for (unsigned s = 0; s < NX_MAX_RENDER_SAMPLERS; s++) {
+                if (jb.ps->_inlineSamplers[s].present) { anyInline = true; break; }
+            }
+            if (!anyInline)
+                return 2u;
+        }
+        return kSnapPad;
+    };
     const uint32_t snapTilesX = useLazySnap ? ((rt.width + (1u << kSnapTileShift) - 1u) >> kSnapTileShift) : 0u;
     const uint32_t snapTilesY = useLazySnap ? ((rt.height + (1u << kSnapTileShift) - 1u) >> kSnapTileShift) : 0u;
     auto tile_mask = [](uint32_t tx0, uint32_t tx1) -> uint64_t {
         const uint32_t n = tx1 - tx0 + 1u;
         return (n >= 64u ? ~0ull : ((1ull << n) - 1ull)) << tx0;
     };
-    const bool batchSnapHit = useBatchSnap && batch->snap_valid &&
-                              batch->snap_color_bo == _colorTexture->_bo &&
-                              batch->snap_color_sid == color_sid &&
-                              batch->snap_color_level == _colorLevel &&
-                              batch->snap_w == rt.width && batch->snap_h == rt.height &&
-                              (!targetSnapshot || batch->snap_tex_bo == targetSnapshot->_bo);
+    int matchedSnapSlot = -1;
+    if (useBatchSnap) {
+        for (int si = 0; si < NX_BATCH_SNAP_SLOTS; si++) {
+            auto &e = batch->snaps[si];
+            if (e.valid && e.color_bo == _colorTexture->_bo &&
+                e.color_sid == color_sid && e.color_level == _colorLevel &&
+                e.w == rt.width && e.h == rt.height) {
+                if (!targetSnapshot || e.tex_bo == targetSnapshot->_bo) {
+                    matchedSnapSlot = si;
+                } else {
+                    e.valid = false; /* 同一 RT 换了不同 snapshot BO，作废旧条目 */
+                }
+                break;
+            }
+        }
+    }
+    const bool batchSnapHit = matchedSnapSlot >= 0;
     uint64_t dirtyRow[64]{};
     if (useLazySnap) {
         if (batchSnapHit) {
-            memcpy(dirtyRow, batch->snap_dirty, sizeof(dirtyRow));
+            memcpy(dirtyRow, batch->snaps[matchedSnapSlot].dirty, sizeof(dirtyRow));
         } else {
             const uint64_t fullRow = tile_mask(0, snapTilesX - 1u);
             for (uint32_t ty = 0; ty < snapTilesY; ty++)
@@ -1740,9 +1829,10 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
     }
     bool snapGpuSynced = false;
     bool snapCpuFallback = false;
+    bool colorDirtySinceFlush = false;
     const unsigned initialFlushes = batch->pending;
     (void)initialFlushes;
-    nx_bo *lastSnapTexBo = batchSnapHit ? batch->snap_tex_bo : NULL;
+    nx_bo *lastSnapTexBo = batchSnapHit ? batch->snaps[matchedSnapSlot].tex_bo : NULL;
     bool snapValid = false;
     struct NxDirtyRect { uint32_t x0, y0, x1, y1; };
     struct NxTileRect { uint32_t tx0, ty0, tx1, ty1; };
@@ -1835,6 +1925,9 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
     for (unsigned j = 0; j < njobs && ret == 0; j++) {
         const Job &job = jobs[j];
         if (job.reads_target) {
+            batch->rt_tot_draws++;
+            if (job.scissor_enable)
+                batch->rt_sc_draws++;
             const NSUInteger mipLevels = _colorTexture.mipmapLevelCount;
             /* 仅单级 RT 走 GPU 内批 copyPs；多级 mip 保持 CPU 精确拷贝。
              * 回归增量 dirty-rect copyPs（m3-fix48 已证明旧残影/闪烁/加深源于 64-draw 静默截断，
@@ -1851,101 +1944,158 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
                 unsigned nCopy = 0;
                 bool doScissor = false;
                 if (useLazySnap) {
-                    /* 计算当前 reads_target 绘制实际需要同步的目标区域（viewport ∩ scissor ± kSnapPad）。 */
-                    uint32_t nx0 = job.x, ny0 = job.y;
-                    uint32_t nx1 = std::min<uint32_t>(rt.width, job.x + job.w);
-                    uint32_t ny1 = std::min<uint32_t>(rt.height, job.y + job.h);
-                    if (job.scissor_enable) {
-                        const uint32_t sx0 = (uint32_t)job.scissor.x;
-                        const uint32_t sy0 = (uint32_t)job.scissor.y;
-                        const uint32_t sx1 = (uint32_t)std::min<uint64_t>(rt.width, (uint64_t)job.scissor.x + job.scissor.width);
-                        const uint32_t sy1 = (uint32_t)std::min<uint64_t>(rt.height, (uint64_t)job.scissor.y + job.scissor.height);
-                        nx0 = std::max(nx0, sx0);
-                        ny0 = std::max(ny0, sy0);
-                        nx1 = std::min(nx1, sx1);
-                        ny1 = std::min(ny1, sy1);
-                    }
-                    if (nx1 > nx0 && ny1 > ny0) {
-                        nx0 = nx0 > kSnapPad ? (nx0 - kSnapPad) : 0u;
-                        ny0 = ny0 > kSnapPad ? (ny0 - kSnapPad) : 0u;
-                        nx1 = std::min<uint32_t>(rt.width, nx1 + kSnapPad);
-                        ny1 = std::min<uint32_t>(rt.height, ny1 + kSnapPad);
-                        const uint32_t ntx0 = nx0 >> kSnapTileShift;
-                        const uint32_t ntx1 = std::min<uint32_t>(snapTilesX - 1u, (nx1 - 1u) >> kSnapTileShift);
-                        const uint32_t nty0 = ny0 >> kSnapTileShift;
-                        const uint32_t nty1 = std::min<uint32_t>(snapTilesY - 1u, (ny1 - 1u) >> kSnapTileShift);
-                        const uint64_t xMask = tile_mask(ntx0, ntx1);
-                        for (uint32_t ty = nty0; ty <= nty1; ty++) {
-                            uint64_t rem = dirtyRow[ty] & xMask;
-                            while (rem) {
-                                /* 按连续 bit run 切分，避免同行左右两端脏块合并后重拷整条空白横带。 */
-                                const uint32_t rtx0 = (uint32_t)__builtin_ctzll(rem);
-                                const uint64_t shifted = rem >> rtx0;
-                                const uint32_t runLen = (shifted == ~0ull) ? (64u - rtx0) : (uint32_t)__builtin_ctzll(~shifted);
-                                const uint32_t rtx1 = rtx0 + runLen - 1u;
-                                rem &= (runLen >= 64u) ? 0ull : ~(((1ull << runLen) - 1ull) << rtx0);
-
-                                bool merged = false;
-                                for (int ci = (int)nCopy - 1; ci >= 0; ci--) {
-                                    NxTileRect &prev = copyTiles[ci];
-                                    if (prev.ty1 + 1u != ty)
-                                        continue;
-                                    const bool same = (prev.tx0 == rtx0 && prev.tx1 == rtx1);
-                                    const bool close = (rtx0 <= prev.tx1 + 1u && prev.tx0 <= rtx1 + 1u);
-                                    const uint32_t ux0 = std::min(prev.tx0, rtx0);
-                                    const uint32_t ux1 = std::max(prev.tx1, rtx1);
-                                    const uint32_t newSpan = ux1 - ux0 + 1u;
-                                    const uint32_t prevSpan = prev.tx1 - prev.tx0 + 1u;
-                                    if (same || (close && newSpan <= prevSpan + 2u)) {
-                                        prev.tx0 = ux0;
-                                        prev.tx1 = ux1;
-                                        prev.ty1 = ty;
-                                        merged = true;
+                    if (canCoalesceArray && jobCoalesced[j]) {
+                        /* 已被更早同背景前瞻快照合并覆盖且期间无像素重叠写：零拷贝、零刷新。 */
+                        batch->copy_skips++;
+                    } else {
+                        /* 计算当前 reads_target 绘制实际需要同步的目标区域（viewport ∩ scissor ± pad）。 */
+                        uint32_t nx0 = 0, ny0 = 0, nx1 = 0, ny1 = 0;
+                        const bool hasClip = job_clip_rect(job, nx0, ny0, nx1, ny1);
+                        uint64_t copyMask[64]{};
+                        bool anyDirty = false;
+                        if (hasClip) {
+                            const uint32_t pad = job_snap_pad(job);
+                            const uint32_t rx0 = nx0 > pad ? (nx0 - pad) : 0u;
+                            const uint32_t ry0 = ny0 > pad ? (ny0 - pad) : 0u;
+                            const uint32_t rx1 = std::min<uint32_t>(rt.width, nx1 + pad);
+                            const uint32_t ry1 = std::min<uint32_t>(rt.height, ny1 + pad);
+                            const uint32_t ntx0 = rx0 >> kSnapTileShift;
+                            const uint32_t ntx1 = std::min<uint32_t>(snapTilesX - 1u, (rx1 - 1u) >> kSnapTileShift);
+                            const uint32_t nty0 = ry0 >> kSnapTileShift;
+                            const uint32_t nty1 = std::min<uint32_t>(snapTilesY - 1u, (ry1 - 1u) >> kSnapTileShift);
+                            const uint64_t xMask = tile_mask(ntx0, ntx1);
+                            for (uint32_t ty = nty0; ty <= nty1; ty++) {
+                                const uint64_t m = dirtyRow[ty] & xMask;
+                                if (m) {
+                                    copyMask[ty] = m;
+                                    anyDirty = true;
+                                }
+                            }
+                            /* 像素级前瞻快照合并：若当前绘制需快照，向后扫描与 j..k-1 写矩形无任何像素重叠的
+                             * 后续 reads_target 绘制，把它们所需的当前脏瓦片一并拷入 targetSnapshot，
+                             * 将连续 N 次独立快照+2N 次管线停顿合并为 1 次快照+2 次刷新。 */
+                            if (anyDirty && canCoalesceArray && j + 1u < njobs) {
+                                constexpr unsigned kMaxLookahead = 64;
+                                NxDirtyRect writtenAhead[kMaxLookahead]{};
+                                unsigned nWritten = 0;
+                                if (job.ps && job.ps->_blend.disable_mask != 0xf && !job.clear_rt1)
+                                    writtenAhead[nWritten++] = { nx0, ny0, nx1, ny1 };
+                                for (unsigned k = j + 1u; k < njobs && (k - j) <= kMaxLookahead; k++) {
+                                    const Job &jk = jobs[k];
+                                    if (jk.clear_rt1 || jk.writes_rt1 || jk.barrier_before)
                                         break;
+                                    uint32_t kx0 = 0, ky0 = 0, kx1 = 0, ky1 = 0;
+                                    const bool kHasClip = job_clip_rect(jk, kx0, ky0, kx1, ky1);
+                                    if (jk.reads_target) {
+                                        if (!kHasClip) {
+                                            jobCoalesced[k] = 1;
+                                            continue;
+                                        }
+                                        const uint32_t kpad = job_snap_pad(jk);
+                                        const uint32_t krx0 = kx0 > kpad ? (kx0 - kpad) : 0u;
+                                        const uint32_t kry0 = ky0 > kpad ? (ky0 - kpad) : 0u;
+                                        const uint32_t krx1 = std::min<uint32_t>(rt.width, kx1 + kpad);
+                                        const uint32_t kry1 = std::min<uint32_t>(rt.height, ky1 + kpad);
+                                        bool overlaps = false;
+                                        for (unsigned wi = 0; wi < nWritten; wi++) {
+                                            const NxDirtyRect &w = writtenAhead[wi];
+                                            if (krx0 < w.x1 && w.x0 < krx1 && kry0 < w.y1 && w.y0 < kry1) {
+                                                overlaps = true;
+                                                break;
+                                            }
+                                        }
+                                        if (overlaps)
+                                            break;
+                                        jobCoalesced[k] = 1;
+                                        const uint32_t ktx0 = krx0 >> kSnapTileShift;
+                                        const uint32_t ktx1 = std::min<uint32_t>(snapTilesX - 1u, (krx1 - 1u) >> kSnapTileShift);
+                                        const uint32_t kty0 = kry0 >> kSnapTileShift;
+                                        const uint32_t kty1 = std::min<uint32_t>(snapTilesY - 1u, (kry1 - 1u) >> kSnapTileShift);
+                                        const uint64_t kxMask = tile_mask(ktx0, ktx1);
+                                        for (uint32_t ty = kty0; ty <= kty1; ty++)
+                                            copyMask[ty] |= (dirtyRow[ty] & kxMask);
+                                    }
+                                    if (kHasClip && jk.ps && jk.ps->_blend.disable_mask != 0xf && !jk.clear_rt1) {
+                                        if (nWritten >= kMaxLookahead)
+                                            break;
+                                        writtenAhead[nWritten++] = { kx0, ky0, kx1, ky1 };
                                     }
                                 }
-                                if (merged)
-                                    continue;
-                                if (nCopy < kMaxDirtyRects) {
-                                    copyTiles[nCopy++] = { rtx0, ty, rtx1, ty };
-                                } else {
-                                    /* 达到上限时合并到面积增量最小的矩形，避免盲目拉通整行。 */
-                                    unsigned best = kMaxDirtyRects - 1u;
-                                    uint32_t bestDelta = UINT32_MAX;
-                                    for (unsigned ci = 0; ci < kMaxDirtyRects; ci++) {
-                                        const NxTileRect &cand = copyTiles[ci];
-                                        const uint32_t ux0 = std::min(cand.tx0, rtx0);
-                                        const uint32_t ux1 = std::max(cand.tx1, rtx1);
-                                        const uint32_t uy0 = cand.ty0;
-                                        const uint32_t uy1 = ty;
-                                        const uint32_t oldA = (cand.tx1 - cand.tx0 + 1u) * (cand.ty1 - cand.ty0 + 1u);
-                                        const uint32_t newA = (ux1 - ux0 + 1u) * (uy1 - uy0 + 1u);
-                                        const uint32_t delta = newA > oldA ? (newA - oldA) : 0u;
-                                        if (delta < bestDelta) {
-                                            bestDelta = delta;
-                                            best = ci;
+                            }
+                            if (anyDirty) {
+                                for (uint32_t ty = 0; ty < snapTilesY; ty++) {
+                                    uint64_t rem = copyMask[ty];
+                                    while (rem) {
+                                        /* 按连续 bit run 切分，避免同行左右两端脏块合并后重拷整条空白横带。 */
+                                        const uint32_t rtx0 = (uint32_t)__builtin_ctzll(rem);
+                                        const uint64_t shifted = rem >> rtx0;
+                                        const uint32_t runLen = (shifted == ~0ull) ? (64u - rtx0) : (uint32_t)__builtin_ctzll(~shifted);
+                                        const uint32_t rtx1 = rtx0 + runLen - 1u;
+                                        rem &= (runLen >= 64u) ? 0ull : ~(((1ull << runLen) - 1ull) << rtx0);
+
+                                        bool merged = false;
+                                        for (int ci = (int)nCopy - 1; ci >= 0; ci--) {
+                                            NxTileRect &prev = copyTiles[ci];
+                                            if (prev.ty1 + 1u != ty)
+                                                continue;
+                                            const bool same = (prev.tx0 == rtx0 && prev.tx1 == rtx1);
+                                            const bool close = (rtx0 <= prev.tx1 + 1u && prev.tx0 <= rtx1 + 1u);
+                                            const uint32_t ux0 = std::min(prev.tx0, rtx0);
+                                            const uint32_t ux1 = std::max(prev.tx1, rtx1);
+                                            const uint32_t newSpan = ux1 - ux0 + 1u;
+                                            const uint32_t prevSpan = prev.tx1 - prev.tx0 + 1u;
+                                            if (same || (close && newSpan <= prevSpan + 2u)) {
+                                                prev.tx0 = ux0;
+                                                prev.tx1 = ux1;
+                                                prev.ty1 = ty;
+                                                merged = true;
+                                                break;
+                                            }
+                                        }
+                                        if (merged)
+                                            continue;
+                                        if (nCopy < kMaxDirtyRects) {
+                                            copyTiles[nCopy++] = { rtx0, ty, rtx1, ty };
+                                        } else {
+                                            /* 达到上限时合并到面积增量最小的矩形，避免盲目拉通整行。 */
+                                            unsigned best = kMaxDirtyRects - 1u;
+                                            uint32_t bestDelta = UINT32_MAX;
+                                            for (unsigned ci = 0; ci < kMaxDirtyRects; ci++) {
+                                                const NxTileRect &cand = copyTiles[ci];
+                                                const uint32_t ux0 = std::min(cand.tx0, rtx0);
+                                                const uint32_t ux1 = std::max(cand.tx1, rtx1);
+                                                const uint32_t uy0 = cand.ty0;
+                                                const uint32_t uy1 = ty;
+                                                const uint32_t oldA = (cand.tx1 - cand.tx0 + 1u) * (cand.ty1 - cand.ty0 + 1u);
+                                                const uint32_t newA = (ux1 - ux0 + 1u) * (uy1 - uy0 + 1u);
+                                                const uint32_t delta = newA > oldA ? (newA - oldA) : 0u;
+                                                if (delta < bestDelta) {
+                                                    bestDelta = delta;
+                                                    best = ci;
+                                                }
+                                            }
+                                            NxTileRect &dst = copyTiles[best];
+                                            dst.tx0 = std::min(dst.tx0, rtx0);
+                                            dst.tx1 = std::max(dst.tx1, rtx1);
+                                            dst.ty1 = ty;
                                         }
                                     }
-                                    NxTileRect &dst = copyTiles[best];
-                                    dst.tx0 = std::min(dst.tx0, rtx0);
-                                    dst.tx1 = std::max(dst.tx1, rtx1);
-                                    dst.ty1 = ty;
+                                }
+                                for (unsigned i = 0; i < nCopy; i++) {
+                                    const uint32_t sx = copyTiles[i].tx0 << kSnapTileShift;
+                                    const uint32_t sy = copyTiles[i].ty0 << kSnapTileShift;
+                                    const uint32_t ex = std::min<uint32_t>(rt.width, (copyTiles[i].tx1 + 1u) << kSnapTileShift);
+                                    const uint32_t ey = std::min<uint32_t>(rt.height, (copyTiles[i].ty1 + 1u) << kSnapTileShift);
+                                    copyRects[i] = { sx, sy, ex, ey };
                                 }
                             }
                         }
-                        for (unsigned i = 0; i < nCopy; i++) {
-                            const uint32_t sx = copyTiles[i].tx0 << kSnapTileShift;
-                            const uint32_t sy = copyTiles[i].ty0 << kSnapTileShift;
-                            const uint32_t ex = std::min<uint32_t>(rt.width, (copyTiles[i].tx1 + 1u) << kSnapTileShift);
-                            const uint32_t ey = std::min<uint32_t>(rt.height, (copyTiles[i].ty1 + 1u) << kSnapTileShift);
-                            copyRects[i] = { sx, sy, ex, ey };
+                        if (nCopy == 0) {
+                            batch->copy_skips++;
+                        } else {
+                            doScissor = !(nCopy == 1 && copyRects[0].x0 == 0 && copyRects[0].y0 == 0 &&
+                                          copyRects[0].x1 == rt.width && copyRects[0].y1 == rt.height);
                         }
-                    }
-                    if (nCopy == 0) {
-                        batch->copy_skips++;
-                    } else {
-                        doScissor = !(nCopy == 1 && copyRects[0].x0 == 0 && copyRects[0].y0 == 0 &&
-                                      copyRects[0].x1 == rt.width && copyRects[0].y1 == rt.height);
                     }
                 } else if (useDirtyCopy && snapValid && nDirty == 0) {
                     batch->copy_skips++;
@@ -1988,6 +2138,27 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
                     }
                 }
                 if (nCopy > 0) {
+                    /* 仅当真正需要拷贝且此前有未刷新的 Color RT 写入时，才发射最小 RT+Tile+CS_STALL+TexInv flush。
+                     * 若 nCopy == 0（snapshot 命中跳过），零拷贝且零管线停顿。 */
+                    if (colorDirtySinceFlush && batch->pending) {
+                        ret = nx_cmd_render_color_flush(cb);
+                        if (ret != 0) {
+                            nx_fail(err, @"NativeXe: pre-snapshot color flush failed");
+                            break;
+                        }
+                        colorDirtySinceFlush = false;
+                    }
+                    /* 若两个不同 RT 复用了 _snapshotCache 中同一张 targetSnapshot BO，作废对方条目防止串读。 */
+                    if (useBatchSnap && targetSnapshot) {
+                        for (int si = 0; si < NX_BATCH_SNAP_SLOTS; si++) {
+                            auto &e = batch->snaps[si];
+                            if (e.valid && e.tex_bo == targetSnapshot->_bo &&
+                                !(e.color_bo == _colorTexture->_bo && e.color_sid == color_sid &&
+                                  e.color_level == _colorLevel && e.w == rt.width && e.h == rt.height)) {
+                                e.valid = false;
+                            }
+                        }
+                    }
                     uint32_t copyFmt = rt.format;
                     if (copyFmt == NX_CMD_FMT_BGRA8_SRGB) copyFmt = NX_CMD_RT_BGRA8;
                     else if (copyFmt == NX_CMD_FMT_RGBA8_SRGB) copyFmt = NX_CMD_RT_RGBA8;
@@ -2009,6 +2180,7 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
                             ret = flush_batch(batch->slice >= NX_RENDER_STATE_SLICES ? 2u : 1u);
                             if (ret != 0)
                                 break;
+                            colorDirtySinceFlush = false;
                         }
                         add_batch_bo(_colorTexture->_bo, true, false, color_sid, color_up_kind);
                         add_batch_bo(targetSnapshot->_bo, true);
@@ -2057,7 +2229,7 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
                             (batch->pending ? NX_CMD_DRAW_NO_PIPELINE_SELECT : 0u) |
                             (batch->sba_valid ? NX_CMD_DRAW_SKIP_SBA_BTPA : 0u) |
                             (copy_skip_urb ? NX_CMD_DRAW_SKIP_URB_ALLOC : 0u) |
-                            ((ci + 1u < nCopy) ? NX_CMD_DRAW_NO_END_STALL : 0u);
+                            ((ci + 1u < nCopy) ? NX_CMD_DRAW_NO_END_STALL : NX_CMD_DRAW_COLOR_ONLY_FLUSH);
                         cd.texture_bti[0] = copyPs->_fs_bin.texture_bti[0];
                         ret = nx_cmd_render_draw(cb, &cd);
                         if (ret != 0) {
@@ -2115,6 +2287,7 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
                 ret = flush_batch(3u);
                 if (ret != 0)
                     break;
+                colorDirtySinceFlush = false;
                 [dev nx_drainWaitQueue];
                 // All preceding jobs have completed their flush and GEM_WAIT.
                 const auto *src = (const uint8_t *)_colorTexture->_cpu +
@@ -2172,6 +2345,7 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
             ret = flush_batch(batch->slice >= NX_RENDER_STATE_SLICES ? 2u : 1u);
             if (ret != 0)
                 break;
+            colorDirtySinceFlush = false;
         }
         const uint64_t jvs = nx_bo_gpu_addr(job.ps->_vs_bo);
         const uint64_t jps = nx_bo_gpu_addr(job.ps->_fs_bo);
@@ -2425,6 +2599,7 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
                 ret = flush_batch(1u);
                 if (ret != 0)
                     break;
+                colorDirtySinceFlush = false;
             }
         }
         if (job.clear_rt1)
@@ -2460,16 +2635,18 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
         state.instr_pages = batch->instr_pages;
         const uint32_t vs_urb = d.pipe.vs.urb_entry_size ? d.pipe.vs.urb_entry_size : 1u;
         const bool skip_urb = batch->urb_valid && batch->last_vs_urb_size == vs_urb;
-        const bool next_reads_target = job.clear_rt1 || useMRT1 ||
-            ((j + 1 < njobs) && (jobs[j + 1].reads_target || jobs[j + 1].reads_rt1 ||
+        /* reads_target 的预拷贝 flush 已延后到 nCopy > 0 时按需发射 nx_cmd_render_color_flush，
+         * 这里仅对 RT1/MRT、显式 barrier 与 stencil 写入保留尾部 flush。 */
+        const bool next_needs_flush = job.clear_rt1 || useMRT1 ||
+            ((j + 1 < njobs) && (jobs[j + 1].reads_rt1 ||
                                  jobs[j + 1].writes_rt1 || jobs[j + 1].barrier_before)) ||
-            (hasStencil && d.ds.stencil_write); /* 仅在写入 Stencil8 时刷新（如 path_edges_vertex），纯模板测试无需全管线停顿 */
+            (hasStencil && d.ds.stencil_write);
         d.batch_flags = NX_CMD_DRAW_NO_FABRIC_FLUSH |
             (batch->pending ? NX_CMD_DRAW_NO_PIPELINE_SELECT : 0u) |
             (batch->sba_valid ? NX_CMD_DRAW_SKIP_SBA_BTPA : 0u) |
             (skip_urb ? NX_CMD_DRAW_SKIP_URB_ALLOC : 0u) |
             (skipVfStall ? NX_CMD_DRAW_SKIP_VF_STALL : 0u) |
-            (next_reads_target ? 0u : NX_CMD_DRAW_NO_END_STALL);
+            (next_needs_flush ? 0u : NX_CMD_DRAW_NO_END_STALL);
         ret = nx_cmd_render_draw(cb, &d);
         if (ret != 0) {
             char rerr[160] = {};
@@ -2501,8 +2678,12 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
             }
             const uint32_t rw = rx1 > rx0 ? (rx1 - rx0) : 0u;
             const uint32_t rh = ry1 > ry0 ? (ry1 - ry0) : 0u;
-            if (rw > 0 && rh > 0 && d.blend.disable_mask != 0xf && !job.clear_rt1)
+            if (rw > 0 && rh > 0 && d.blend.disable_mask != 0xf && !job.clear_rt1) {
                 add_dirty_rect(rx0, ry0, rx1, ry1);
+                colorDirtySinceFlush = !next_needs_flush;
+            } else if (next_needs_flush) {
+                colorDirtySinceFlush = false;
+            }
             const uint32_t dkpix = (uint32_t)(((uint64_t)rw * (uint64_t)rh + 512ull) >> 10);
             if (rt.tiled) batch->tile_kpix += dkpix; else batch->lin_kpix += dkpix;
             const char *pname = (job.ps->_fragmentFunction && job.ps->_fragmentFunction->_name)
@@ -2593,14 +2774,41 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
     }
 
     if (ret == 0 && useBatchSnap && !snapCpuFallback && (snapGpuSynced || batchSnapHit) && lastSnapTexBo) {
-        batch->snap_valid = true;
-        batch->snap_color_bo = _colorTexture->_bo;
-        batch->snap_color_sid = color_sid;
-        batch->snap_color_level = _colorLevel;
-        batch->snap_tex_bo = lastSnapTexBo;
-        batch->snap_w = rt.width;
-        batch->snap_h = rt.height;
-        memcpy(batch->snap_dirty, dirtyRow, sizeof(dirtyRow));
+        int dstSlot = -1;
+        for (int si = 0; si < NX_BATCH_SNAP_SLOTS; si++) {
+            auto &e = batch->snaps[si];
+            if (e.valid && e.color_bo == _colorTexture->_bo &&
+                e.color_sid == color_sid && e.color_level == _colorLevel &&
+                e.w == rt.width && e.h == rt.height) {
+                dstSlot = si;
+                break;
+            }
+        }
+        if (dstSlot < 0) {
+            uint32_t oldest = UINT32_MAX;
+            for (int si = 0; si < NX_BATCH_SNAP_SLOTS; si++) {
+                if (!batch->snaps[si].valid) {
+                    dstSlot = si;
+                    break;
+                }
+                if (batch->snap_lru[si] < oldest) {
+                    oldest = batch->snap_lru[si];
+                    dstSlot = si;
+                }
+            }
+        }
+        if (dstSlot >= 0) {
+            auto &e = batch->snaps[dstSlot];
+            e.valid = true;
+            e.color_bo = _colorTexture->_bo;
+            e.color_sid = color_sid;
+            e.color_level = _colorLevel;
+            e.tex_bo = lastSnapTexBo;
+            e.w = rt.width;
+            e.h = rt.height;
+            memcpy(e.dirty, dirtyRow, sizeof(dirtyRow));
+            batch->snap_lru[dstSlot] = ++batch->snap_clock;
+        }
     }
     batch->enc_ns += (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t_enc0);
     return ret;

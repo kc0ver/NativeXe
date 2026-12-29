@@ -85,7 +85,9 @@ int main(void)
             return 1;
         }
         id<MTLCommandBuffer> bad = [queue commandBuffer];
-        [[bad computeCommandEncoder] endEncoding];
+        id<MTLComputeCommandEncoder> bad_enc = [bad computeCommandEncoder];
+        [bad_enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+        [bad_enc endEncoding];
         if (send(bad, submit) || bad.status != MTLCommandBufferStatusError || !bad.error) {
             fprintf(stderr, "m3_submit_state: SPI did not report the encoder error\n");
             return 1;

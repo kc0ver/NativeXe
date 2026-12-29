@@ -190,6 +190,8 @@ static bool nx_process_allowed(const char *me)
                0x7d51, _urbSizeKb);
     _execQueue = dispatch_queue_create("org.nativexe.exec", DISPATCH_QUEUE_SERIAL);
     _waitQueue = dispatch_queue_create("org.nativexe.wait", DISPATCH_QUEUE_SERIAL);
+    dispatch_queue_set_specific(_execQueue, (__bridge void *)_execQueue, (__bridge void *)_execQueue, NULL);
+    dispatch_queue_set_specific(_waitQueue, (__bridge void *)_waitQueue, (__bridge void *)_waitQueue, NULL);
     for (uint32_t s = 0; s < NX_RENDER_SCRATCH_SLOTS; s++)
         _renderSlotFree[s] = dispatch_semaphore_create(1);
     // Hardware timeline syncobj wait is enabled by default (XeGfx.kext _idr_preload
@@ -211,8 +213,15 @@ static bool nx_process_allowed(const char *me)
 
 - (void)nx_drainWaitQueue
 {
-    if (_waitQueue)
+    if (_waitQueue && dispatch_get_specific((__bridge void *)_waitQueue) != (__bridge void *)_waitQueue)
         dispatch_sync(_waitQueue, ^{});
+}
+
+- (void)nx_drainAllQueues
+{
+    if (_execQueue && dispatch_get_specific((__bridge void *)_execQueue) != (__bridge void *)_execQueue)
+        dispatch_sync(_execQueue, ^{});
+    [self nx_drainWaitQueue];
 }
 
 - (void)dealloc

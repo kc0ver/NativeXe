@@ -86,8 +86,8 @@ extern "C" int nx_cmd_blt_copy(nx_cmd_buf *c, const nx_cmd_blt_copy_params *p)
     const uint32_t dst_unit = p->dst.tiled ? 4u : 1u;
     const uint32_t src_qpitch = (p->src.tiled ? ((p->src.height + 31u) & ~31u) : ((p->src.height + 3u) & ~3u)) >> 2;
     const uint32_t dst_qpitch = (p->dst.tiled ? ((p->dst.height + 31u) & ~31u) : ((p->dst.height + 3u) & ~3u)) >> 2;
-    /* gen125 XY_BLOCK_COPY_BLT MOCS 为 6-bit index 左移 1 位；未指定时默认使用 3<<1（L3 WB/UC）。 */
-    const uint32_t mocs = p->mocs ? p->mocs : (3u << 1);
+    /* gen125 XY_BLOCK_COPY_BLT MOCS 为 6-bit index 左移 1 位；对齐 Mesa 26.2.5 isl.c MTL/ARL blitter MOCS (9<<1)。 */
+    const uint32_t mocs = p->mocs ? p->mocs : (9u << 1);
 
     GFX125_XY_BLOCK_COPY_BLT blt = { GFX125_XY_BLOCK_COPY_BLT_header };
     blt.ColorDepth = color_depth;

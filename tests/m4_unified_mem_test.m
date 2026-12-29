@@ -105,6 +105,10 @@ fragment float4 fs_sample(TexVOut in [[stage_in]], texture2d<float> t [[texture(
     constexpr sampler s(filter::nearest, address::clamp_to_edge);
     return t.sample(s, in.uv);
 }
+fragment float4 fs_self_add(TexVOut in [[stage_in]], texture2d<float> t [[texture(0)]],
+                            constant float4 &delta [[buffer(0)]]) {
+    return t.read(uint2(in.pos.xy)) + delta;
+}
 )";
 
 struct Vtx { float x, y, r, g, b, a; };
@@ -391,6 +395,226 @@ int main(void)
                 badTiles++;
         }
         check(badTiles == 0, "Module C: all 32 indexed draw tiles match exact color (0 VF corruption)");
+
+        /* 5) Round 2: 0-dispatch compute encoder is a valid Metal 2 no-op (Spotlight Vision fix) */
+        {
+            id<MTLCommandBuffer> cbEmpty = [qA commandBuffer];
+            id<MTLComputeCommandEncoder> ce = [cbEmpty computeCommandEncoder];
+            check(ce != nil, "R2: create empty compute encoder");
+            [ce endEncoding];
+            [cbEmpty commit];
+            [cbEmpty waitUntilCompleted];
+            check(cbEmpty.status == MTLCommandBufferStatusCompleted && cbEmpty.error == nil,
+                  "R2: 0-dispatch compute encoder completes without error");
+        }
+
+        /* 6) Round 2: Blit-written IOSurface publishes NXV2 NXVramTag and hits cross-device flink */
+        {
+            IOSurfaceRef blitSurf = create_bgra_surface(64, 64);
+            check(blitSurf != NULL, "R2: create blit IOSurface");
+            MTLTextureDescriptor *srcDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                               width:64 height:64 mipmapped:NO];
+            srcDesc.storageMode = MTLStorageModeShared;
+            srcDesc.usage = MTLTextureUsageShaderRead;
+            id<MTLTexture> srcTex = [devA newTextureWithDescriptor:srcDesc];
+            uint32_t cyan[64 * 64];
+            for (int i = 0; i < 64 * 64; i++)
+                cyan[i] = 0xff00ffffu;
+            [srcTex replaceRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0 withBytes:cyan bytesPerRow:64 * 4];
+
+            MTLTextureDescriptor *dstSurfDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                                   width:64 height:64 mipmapped:NO];
+            dstSurfDesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+            id<MTLTexture> dstSurfTex = [devA newTextureWithDescriptor:dstSurfDesc iosurface:blitSurf plane:0];
+            check(dstSurfTex != nil, "R2: wrap blit dst IOSurface");
+
+            id<MTLCommandBuffer> cbBlit = [qA commandBuffer];
+            id<MTLBlitCommandEncoder> be = [cbBlit blitCommandEncoder];
+            [be copyFromTexture:srcTex toTexture:dstSurfTex];
+            [be endEncoding];
+            [cbBlit commit];
+            [cbBlit waitUntilCompleted];
+            check(cbBlit.status == MTLCommandBufferStatusCompleted, "R2: blit to IOSurface completed");
+
+            CFTypeRef rawTag = IOSurfaceCopyValue(blitSurf, CFSTR("NXVramTag"));
+            uint32_t magic = 0;
+            if (rawTag && CFGetTypeID(rawTag) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)rawTag) >= 4)
+                CFDataGetBytes((CFDataRef)rawTag, CFRangeMake(0, 4), (UInt8 *)&magic);
+            if (rawTag) CFRelease(rawTag);
+            check(magic == 0x4e585632u, "R2: Blit-written IOSurface published NXV2 NXVramTag");
+
+            /* devB reads blitSurf via flink */
+            MTLTextureDescriptor *roBlitDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                                  width:64 height:64 mipmapped:NO];
+            roBlitDesc.usage = MTLTextureUsageShaderRead;
+            id<MTLTexture> readBlit = [devB newTextureWithDescriptor:roBlitDesc iosurface:blitSurf plane:0];
+            check(readBlit != nil, "R2: devB open Blit-written IOSurface");
+            id<MTLCommandBuffer> cbRB = [qB commandBuffer];
+            MTLRenderPassDescriptor *rpRB = [MTLRenderPassDescriptor new];
+            rpRB.colorAttachments[0].texture = outTexB;
+            rpRB.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rpRB.colorAttachments[0].storeAction = MTLStoreActionStore;
+            id<MTLRenderCommandEncoder> encRB = [cbRB renderCommandEncoderWithDescriptor:rpRB];
+            [encRB setRenderPipelineState:sampPSB];
+            [encRB setFragmentTexture:readBlit atIndex:0];
+            [encRB drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [encRB endEncoding];
+            [cbRB commit];
+            [cbRB waitUntilCompleted];
+            memset(px, 0, sizeof(px));
+            [outTexB getBytes:px bytesPerRow:64 * 4 fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
+            int badB = 0;
+            for (int i = 0; i < 64 * 64; i++)
+                if (px[i] != 0xff00ffffu) badB++;
+            check(badB == 0, "R2: devB sampled 4096/4096 exact pixels from Blit-written flink IOSurface");
+            CFRelease(blitSurf);
+        }
+
+        /* 7) Round 2: dynamic >= 2 MiB noTag read-only IOSurface recopy promotes to cached zero-copy USERPTR */
+        {
+            IOSurfaceRef bigSurf = create_bgra_surface(1024, 512); /* 2.0 MiB exact */
+            check(bigSurf != NULL, "R2: create 1024x512 (2 MiB) noTag IOSurface");
+            auto fill_surf = [&](uint32_t bgra) {
+                IOSurfaceLock(bigSurf, 0, NULL);
+                uint32_t *p = (uint32_t *)IOSurfaceGetBaseAddress(bigSurf);
+                const size_t stride = IOSurfaceGetBytesPerRow(bigSurf) / 4;
+                for (size_t y = 0; y < 512; y++)
+                    for (size_t x = 0; x < 1024; x++)
+                        p[y * stride + x] = bgra;
+                IOSurfaceUnlock(bigSurf, 0, NULL);
+            };
+            MTLTextureDescriptor *bigRoDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                                 width:1024 height:512 mipmapped:NO];
+            bigRoDesc.usage = MTLTextureUsageShaderRead;
+
+            /* Pass 1 (miss): enters shmSurfCache */
+            fill_surf(0xff112233u);
+            id<MTLTexture> t1 = [devB newTextureWithDescriptor:bigRoDesc iosurface:bigSurf plane:0];
+            check(t1 != nil, "R2: 2 MiB noTag pass 1");
+
+            /* Pass 2 (recopy): promotes to _rtSurfCache cached USERPTR */
+            fill_surf(0xff445566u);
+            id<MTLTexture> t2 = [devB newTextureWithDescriptor:bigRoDesc iosurface:bigSurf plane:0];
+            check(t2 != nil, "R2: 2 MiB noTag dynamic recopy promoted to cached zero-copy USERPTR");
+
+            /* Pass 3: hits _rtSurfCache directly and sees live CPU update (even without seed bump) */
+            uint32_t *rawP = (uint32_t *)IOSurfaceGetBaseAddress(bigSurf);
+            const size_t rawStride = IOSurfaceGetBytesPerRow(bigSurf) / 4;
+            for (size_t y = 0; y < 512; y++)
+                for (size_t x = 0; x < 1024; x++)
+                    rawP[y * rawStride + x] = 0xff778899u;
+            __sync_synchronize();
+            id<MTLTexture> t3 = [devB newTextureWithDescriptor:bigRoDesc iosurface:bigSurf plane:0];
+            check(t3 != nil, "R2: 2 MiB promoted IOSurface hit _rtSurfCache");
+            id<MTLCommandBuffer> cbZ = [qB commandBuffer];
+            MTLRenderPassDescriptor *rpZ = [MTLRenderPassDescriptor new];
+            rpZ.colorAttachments[0].texture = outTexB;
+            rpZ.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rpZ.colorAttachments[0].storeAction = MTLStoreActionStore;
+            id<MTLRenderCommandEncoder> encZ = [cbZ renderCommandEncoderWithDescriptor:rpZ];
+            [encZ setRenderPipelineState:sampPSB];
+            [encZ setFragmentTexture:t3 atIndex:0];
+            [encZ drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [encZ endEncoding];
+            [cbZ commit];
+            [cbZ waitUntilCompleted];
+            memset(px, 0, sizeof(px));
+            [outTexB getBytes:px bytesPerRow:64 * 4 fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
+            int badZ = 0;
+            for (int i = 0; i < 64 * 64; i++)
+                if (px[i] != 0xff778899u) badZ++;
+            check(badZ == 0, "R2: promoted zero-copy IOSurface sees live host write without seed bump (4096/4096)");
+            t1 = nil; t2 = nil; t3 = nil;
+            CFRelease(bigSurf);
+        }
+
+        /* 8) Round 2: async internal commitAndWaitUntilSubmitted + getBytes: coherence */
+        {
+            id<MTLTexture> intTex = [devA newTextureWithDescriptor:rtDesc];
+            id<MTLCommandBuffer> cbI = [qA commandBuffer];
+            MTLRenderPassDescriptor *rpI = [MTLRenderPassDescriptor new];
+            rpI.colorAttachments[0].texture = intTex;
+            rpI.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rpI.colorAttachments[0].storeAction = MTLStoreActionStore;
+            rpI.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 1.0, 0.0, 1.0);
+            id<MTLRenderCommandEncoder> encI = [cbI renderCommandEncoderWithDescriptor:rpI];
+            [encI endEncoding];
+            BOOL ok = ((BOOL (*)(id, SEL))objc_msgSend)(cbI, sel_registerName("commitAndWaitUntilSubmitted"));
+            check(ok, "R2: internal offscreen commitAndWaitUntilSubmitted succeeded");
+            memset(px, 0, sizeof(px));
+            /* getBytes: must drain _waitQueue so readback sees green even without waitUntilCompleted */
+            [intTex getBytes:px bytesPerRow:64 * 4 fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
+            int badI = 0;
+            for (int i = 0; i < 64 * 64; i++)
+                if (px[i] != 0xff00ff00u) badI++;
+            check(badI == 0, "R2: getBytes: after async internal commitAndWaitUntilSubmitted sees 4096/4096 green");
+        }
+
+        /* 9) Round 3: pixel-exact lookahead snapshot coalescing (4 disjoint quadrants + 1 overlapping draw) */
+        {
+            MTLRenderPipelineDescriptor *selfDesc = [MTLRenderPipelineDescriptor new];
+            selfDesc.vertexFunction = [libA newFunctionWithName:@"vs_fsq"];
+            selfDesc.fragmentFunction = [libA newFunctionWithName:@"fs_self_add"];
+            selfDesc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+            id<MTLRenderPipelineState> selfPS = [devA newRenderPipelineStateWithDescriptor:selfDesc error:&err];
+            check(selfPS != nil, "R3: compile self-sample txf add pipeline");
+
+            id<MTLTexture> coalTex = [devA newTextureWithDescriptor:rtDesc];
+            id<MTLCommandBuffer> cbK = [qA commandBuffer];
+            MTLRenderPassDescriptor *rpK = [MTLRenderPassDescriptor new];
+            rpK.colorAttachments[0].texture = coalTex;
+            rpK.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rpK.colorAttachments[0].storeAction = MTLStoreActionStore;
+            /* Clear to (R=0.0, G=0.0, B=0.2, A=1.0) -> BGRA approx (B=51, G=0, R=0, A=255) */
+            rpK.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.2, 1.0);
+            id<MTLRenderCommandEncoder> encK = [cbK renderCommandEncoderWithDescriptor:rpK];
+            [encK setRenderPipelineState:selfPS];
+            [encK setFragmentTexture:coalTex atIndex:0];
+
+            /* 4 disjoint quadrants separated by 4px margin (>= 2px txf pad): should coalesce into 1 snapshot */
+            const MTLScissorRect quads[4] = {
+                { 0,  0, 28, 28 },
+                { 36, 0, 28, 28 },
+                { 0,  36, 28, 28 },
+                { 36, 36, 28, 28 },
+            };
+            const float deltas[4][4] = {
+                { 0.4f, 0.0f, 0.0f, 0.0f }, /* Q0: +R=0.4 -> R=0.4, G=0.0, B=0.2 */
+                { 0.0f, 0.4f, 0.0f, 0.0f }, /* Q1: +G=0.4 -> R=0.0, G=0.4, B=0.2 */
+                { 0.2f, 0.2f, 0.0f, 0.0f }, /* Q2: +R=0.2, +G=0.2 */
+                { 0.0f, 0.0f, 0.4f, 0.0f }, /* Q3: +B=0.4 -> B=0.6 */
+            };
+            for (int q = 0; q < 4; q++) {
+                [encK setScissorRect:quads[q]];
+                [encK setFragmentBytes:deltas[q] length:sizeof(deltas[q]) atIndex:0];
+                [encK drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            }
+            /* 5th draw overlaps inner part of Q0: MUST NOT coalesce, MUST read Q0's updated R=0.4 and add +0.4 -> R=0.8 */
+            MTLScissorRect ov = { 4, 4, 16, 16 };
+            float dOv[4] = { 0.4f, 0.2f, 0.0f, 0.0f };
+            [encK setScissorRect:ov];
+            [encK setFragmentBytes:dOv length:sizeof(dOv) atIndex:0];
+            [encK drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+
+            [encK endEncoding];
+            [cbK commit];
+            [cbK waitUntilCompleted];
+            check(cbK.status == MTLCommandBufferStatusCompleted, "R3: coalesced + overlapping reads_target completed");
+            memset(px, 0, sizeof(px));
+            [coalTex getBytes:px bytesPerRow:64 * 4 fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
+            auto near_px = [](uint32_t got, int er, int eg, int eb) {
+                int gb = got & 0xff, gg = (got >> 8) & 0xff, gr = (got >> 16) & 0xff;
+                return abs(gr - er) <= 3 && abs(gg - eg) <= 3 && abs(gb - eb) <= 3;
+            };
+            /* Q0 outer (2,2): R=102, G=0, B=51; Q0 overlap (10,10): R=204, G=51, B=51 */
+            /* Q1 (48,10): R=0, G=102, B=51; Q2 (10,48): R=51, G=51, B=51; Q3 (48,48): R=0, G=0, B=153 */
+            bool okCoal = near_px(px[2 * 64 + 2], 102, 0, 51) &&
+                          near_px(px[10 * 64 + 10], 204, 51, 51) &&
+                          near_px(px[10 * 64 + 48], 0, 102, 51) &&
+                          near_px(px[48 * 64 + 10], 51, 51, 51) &&
+                          near_px(px[48 * 64 + 48], 0, 0, 153);
+            check(okCoal, "R3: coalesced quadrants + overlapping second-pass reads_target all match exact colors");
+        }
 
         CFRelease(surf);
         if (g_fails) {

@@ -157,9 +157,10 @@ int main(void)
         }
         failures += nx_check_value(buf, n, 4, "after cb4");
 
-        /* 4) execution error: Error status, non-nil error, handler still called, queue still works. */
+        /* 4) execution error: dispatch without pipeline -> Error status, non-nil error, handler still called. */
         id<MTLCommandBuffer> bad = [queue commandBuffer];
         id<MTLComputeCommandEncoder> bad_enc = [bad computeCommandEncoder];
+        [bad_enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
         [bad_enc endEncoding];
         __block int bad_handler_called = 0;
         [bad addCompletedHandler:^(id<MTLCommandBuffer> b) { (void)b; bad_handler_called = 1; }];
@@ -188,7 +189,9 @@ int main(void)
         }
 
         id<MTLCommandBuffer> bad_spi = [queue commandBuffer];
-        [[bad_spi computeCommandEncoder] endEncoding];
+        id<MTLComputeCommandEncoder> bad_spi_enc = [bad_spi computeCommandEncoder];
+        [bad_spi_enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+        [bad_spi_enc endEncoding];
         if (((BOOL (*)(id, SEL))objc_msgSend)(bad_spi, submit) ||
             bad_spi.status != MTLCommandBufferStatusError || bad_spi.error == nil) {
             fprintf(stderr, "m3_async_submit: SPI failed to report the encoder error\n");

@@ -33,7 +33,7 @@ constexpr uint64_t kNxVaStart = 0x200000ull;      // 2 MiB（1 MiB 对齐）
 constexpr uint64_t kNxVaAlign = 0x100000ull;      // 1 MiB（Tile4 深度/模板 surface 要求 1 MiB 对齐）
 constexpr uint64_t kNxVaLimit = 1ull << 48;       // 48-bit ppGTT
 constexpr int64_t kNxWaitTimeoutNs = 5'000'000'000ll;
-constexpr size_t kNxBoPoolMaxCount = 256;
+constexpr size_t kNxBoPoolMaxCount = 1024;
 constexpr size_t kNxBoPoolMaxBytes = 256ull << 20;
 constexpr size_t kNxBoPoolMaxItem = 24ull << 20;
 

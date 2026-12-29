@@ -359,6 +359,7 @@ typedef struct nx_cmd_index_buffer {
 #define NX_CMD_DRAW_NO_END_STALL       (1u << 3) /* 批内下一笔不采样本 draw 目标：跳过尾部 RT/HDC/Depth/Untyped stall */
 #define NX_CMD_DRAW_SKIP_URB_ALLOC     (1u << 4) /* 批内 VS urb_entry_size 与上一笔相同：跳过重复的 3DSTATE_URB_ALLOC_* */
 #define NX_CMD_DRAW_SKIP_VF_STALL      (1u << 5) /* 跳过每 draw 的 VF cache CS stall（VF/L3RO invalidate 已在批首 SBA 后及 render_barrier 发射） */
+#define NX_CMD_DRAW_COLOR_ONLY_FLUSH   (1u << 6) /* 仅刷新 Color RT + TileCache 并失效 texture cache（无 Depth/HDC/Untyped/DC，对齐 ANV COLOR_ATTACHMENT_WRITE） */
 
 typedef struct nx_cmd_draw_3d {
     const nx_cmd_state_mem *state;
@@ -404,6 +405,9 @@ int nx_cmd_render_last_error(char *buf, size_t len);
 
 /* 在合并的 render batch 内两个 encoder 之间插轻量 RT/depth/HDC/untyped + texture cache 失效 barrier。 */
 int nx_cmd_render_barrier(nx_cmd_buf *c);
+
+/* 仅针对纯 Color RT 写后采样的最小 PIPE_CONTROL（RT+TileCache+CS_STALL 再 TextureCacheInvalidate）。 */
+int nx_cmd_render_color_flush(nx_cmd_buf *c);
 
 /* 结束 render pass 的收尾刷新（当前 nx_cmd_render_draw 已在每次 draw 末尾发过，
  * 留作 M3 多 draw 后只发一次 flush 的入口）。 */

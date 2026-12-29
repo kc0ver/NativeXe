@@ -43,6 +43,8 @@ bool nx_ws_kernel_waits(void)
         /* 能力探测：内核 'XGDR' selector 1 仅对显示合成器在 surface_gpu_on=1 时返回 0，
          * 其他进程或关闭时返回 -ENOTSUP，无需按进程名特判。 */
         const int on = (nx_ws_surface_mark(0, 0) == 0) ? 1 : 0;
+        if (on == 1)
+            nx_ca_pacing_activate();
         const int prev = g_nx_ws_marks_on.exchange(on, std::memory_order_relaxed);
         if (prev != on && (prev >= 0 || on == 1)) {
             nx_oslog_msg("wsmark: %s",
@@ -165,12 +167,31 @@ static void nx_vram_tag_publish(NXCommandBuffer *cb)
         }
     };
     for (id enc in cb->_encoders) {
-        if (![enc isKindOfClass:[NXRenderCommandEncoder class]])
-            continue;
-        NXRenderCommandEncoder *re = (NXRenderCommandEncoder *)enc;
-        publish_tex(re->_colorTexture);
-        publish_tex(re->_colorTexture1);
+        if ([enc isKindOfClass:[NXRenderCommandEncoder class]]) {
+            NXRenderCommandEncoder *re = (NXRenderCommandEncoder *)enc;
+            publish_tex(re->_colorTexture);
+            publish_tex(re->_colorTexture1);
+        } else if ([enc isKindOfClass:[NXBlitCommandEncoder class]]) {
+            NXBlitCommandEncoder *be = (NXBlitCommandEncoder *)enc;
+            for (NXTexture *t in be->_writtenTextures)
+                publish_tex(t);
+        }
     }
+}
+
+static bool nx_cb_needs_sync_completion(NXCommandBuffer *cb)
+{
+    if (!cb || !cb->_encoders.count)
+        return false;
+    for (id enc in cb->_encoders) {
+        if (![enc isKindOfClass:[NXRenderCommandEncoder class]])
+            return true;
+        NXRenderCommandEncoder *re = (NXRenderCommandEncoder *)enc;
+        if ((re->_colorTexture && re->_colorTexture->_surface) ||
+            (re->_colorTexture1 && re->_colorTexture1->_surface))
+            return true;
+    }
+    return false;
 }
 
 } // namespace
@@ -542,8 +563,10 @@ static void nx_vram_tag_publish(NXCommandBuffer *cb)
 - (int)nx_executeWithError:(NSError **)err
 {
     if (_dispatches.count == 0) {
-        nx_fail(err, @"NativeXe: compute encoder without dispatch");
-        return -EINVAL;
+        /* Metal 2 规范：空 compute encoder 为合法 no-op（例如仅用于 fence/barrier 或未编码 dispatch 的回退），
+         * 不可返回错误污染整个 command buffer。 */
+        nx_log_msg("compute encoder without dispatch (no-op)");
+        return 0;
     }
     for (NXComputeDispatch *d in _dispatches) {
         _pipeline = d->_pipeline;
@@ -1156,10 +1179,12 @@ static void nx_vram_tag_publish(NXCommandBuffer *cb)
 - (BOOL)commitAndWaitUntilSubmitted
 {
     [self commit];
-    // WindowServer 且内核开启 debug.nvaccel_surface_gpu_on=1 时，commit 已通过 'XGDR'
-    // selector 1 标记了目标 IOSurface，由 XeGfxAccel 异步翻页线程等 ready，主线程只需等到
-    // Scheduled（既实现 CPU/GPU 流水线重叠，又天然将 in-flight 深度限制为 1 帧）。
-    if (_wsKernelWaits)
+    // 1) 显示合成器（_wsKernelWaits=YES）：commit 已通过 'XGDR' selector 1 标记目标 IOSurface，
+    //    由 XeGfxAccel 异步翻页线程等 ready，主线程只等 Scheduled。
+    // 2) 非合成器客户端的纯内部离屏 render pass（不写 IOSurface，如 RenderBox 多 pass 图标渲染）：
+    //    同样只等 Scheduled，允许 CPU 编码下一 pass 与 GPU 执行重叠；
+    //    写 IOSurface / compute / blit / event 时仍等 Completed，保证跨进程可见性（I-119）与 NXVramTag 发布。
+    if (_wsKernelWaits || !nx_cb_needs_sync_completion(self))
         [self waitUntilScheduled];
     else
         [self waitUntilCompleted];

@@ -205,21 +205,21 @@ int nx_pack_emit(nx_cmd_buf *c, size_t length, const T &st, Pack pack)
 
 int nx_pipe_control(nx_cmd_buf *c, bool cs_stall, bool hdc, bool rt, bool depth,
                     bool untyped, bool state_inv, bool const_inv, bool tex_inv,
-                    bool inst_inv, bool vf_inv = false)
+                    bool inst_inv, bool vf_inv = false, bool dc_flush = true)
 {
     const bool any_flush = hdc || rt || depth || untyped;
     const bool any_inv = state_inv || const_inv || tex_inv || inst_inv || vf_inv;
     if (any_flush && any_inv) {
         /* Intel PRM / Mesa ANV: flush 是流水化的，invalidate 立刻在 Top-of-Pipe 生效；
          * 两者放在同一条 PIPE_CONTROL 里会提前失效 texture/state cache。先发 CS stall +
-         * 写缓存 flush（含 Tile/DC），再单独发 invalidate。不改动 PostSync/DepthStall。 */
+         * 写缓存 flush，再单独发 invalidate。不改动 PostSync/DepthStall。 */
         struct GFX125_PIPE_CONTROL fl = { GFX125_PIPE_CONTROL_header };
         fl.CommandStreamerStallEnable = true;
         fl.HDCPipelineFlushEnable = hdc;
         fl.RenderTargetCacheFlushEnable = rt;
         fl.DepthCacheFlushEnable = depth;
         fl.UntypedDataPortCacheFlushEnable = untyped;
-        fl.DCFlushEnable = true;
+        fl.DCFlushEnable = dc_flush;
         fl.TileCacheFlushEnable = (rt || depth);
         fl.PostSyncOperation = NoWrite;
         int ret = nx_pack_emit(c, GFX125_PIPE_CONTROL_length, fl, GFX125_PIPE_CONTROL_pack);
@@ -1838,6 +1838,8 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
      * 完整 DC/Tile/LLC/L3Fabric flush 由批末尾 nx_cmd_render_end 统一发出。 */
     if (d->batch_flags & NX_CMD_DRAW_NO_END_STALL) {
         ret = 0;
+    } else if (d->batch_flags & NX_CMD_DRAW_COLOR_ONLY_FLUSH) {
+        ret = nx_cmd_render_color_flush(c);
     } else if (d->batch_flags & NX_CMD_DRAW_NO_FABRIC_FLUSH) {
         ret = nx_pipe_control(c, true, true, true, true, true, false, false, true, false);
     } else {
@@ -1861,7 +1863,14 @@ extern "C" int nx_cmd_render_barrier(nx_cmd_buf *c)
 {
     if (!c)
         return -EINVAL;
-    return nx_pipe_control(c, true, true, true, true, true, false, false, true, false, true);
+    return nx_pipe_control(c, true, true, true, true, true, false, false, true, false, true, true);
+}
+
+extern "C" int nx_cmd_render_color_flush(nx_cmd_buf *c)
+{
+    if (!c)
+        return -EINVAL;
+    return nx_pipe_control(c, true, false, true, false, false, false, false, true, false, false, false);
 }
 
 extern "C" int nx_cmd_render_end(nx_cmd_buf *c)

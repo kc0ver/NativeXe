@@ -68,6 +68,9 @@ struct CmdWalk {
     uint32_t pipe_control = 0;
     uint32_t pc_vf_inv = 0;
     uint32_t pc_vf_cs_stall = 0;
+    uint32_t pc_rt_tile = 0;
+    uint32_t pc_tex_inv = 0;
+    uint32_t pc_heavy_flush = 0;
     uint32_t bb_end = 0;
     bool unknown = false;
 };
@@ -147,6 +150,13 @@ CmdWalk walk_cmd(const nx_cmd_buf *c, bool expect_blt)
     static const BitLoc pc_vf = find_pc_bit([](auto &p) { p.VFCacheInvalidationEnable = true; });
     static const BitLoc pc_l3ro = find_pc_bit([](auto &p) { p.L3ReadOnlyCacheInvalidationEnable = true; });
     static const BitLoc pc_cs = find_pc_bit([](auto &p) { p.CommandStreamerStallEnable = true; });
+    static const BitLoc pc_rt = find_pc_bit([](auto &p) { p.RenderTargetCacheFlushEnable = true; });
+    static const BitLoc pc_tile = find_pc_bit([](auto &p) { p.TileCacheFlushEnable = true; });
+    static const BitLoc pc_tex = find_pc_bit([](auto &p) { p.TextureCacheInvalidationEnable = true; });
+    static const BitLoc pc_dc = find_pc_bit([](auto &p) { p.DCFlushEnable = true; });
+    static const BitLoc pc_hdc = find_pc_bit([](auto &p) { p.HDCPipelineFlushEnable = true; });
+    static const BitLoc pc_depth = find_pc_bit([](auto &p) { p.DepthCacheFlushEnable = true; });
+    static const BitLoc pc_untyped = find_pc_bit([](auto &p) { p.UntypedDataPortCacheFlushEnable = true; });
 
     /* Extract exact bit positions via genxml packer (no hand-coded bit positions). */
     static const struct { uint32_t dw, mask; } clip_np = []() {
@@ -234,14 +244,23 @@ CmdWalk walk_cmd(const nx_cmd_buf *c, bool expect_blt)
             w.compute_walker++;
         else if (cmd_id == h_pc) {
             w.pipe_control++;
-            const bool has_vf = pc_vf.mask && len > pc_vf.dw && (dw[i + pc_vf.dw] & pc_vf.mask);
-            const bool has_l3 = pc_l3ro.mask && len > pc_l3ro.dw && (dw[i + pc_l3ro.dw] & pc_l3ro.mask);
-            const bool has_cs = pc_cs.mask && len > pc_cs.dw && (dw[i + pc_cs.dw] & pc_cs.mask);
+            auto has_bit = [&](const BitLoc &b) {
+                return b.mask && len > b.dw && (dw[i + b.dw] & b.mask) != 0;
+            };
+            const bool has_vf = has_bit(pc_vf);
+            const bool has_l3 = has_bit(pc_l3ro);
+            const bool has_cs = has_bit(pc_cs);
             if (has_vf && has_l3) {
                 w.pc_vf_inv++;
                 if (has_cs)
                     w.pc_vf_cs_stall++;
             }
+            if (has_bit(pc_rt) && has_bit(pc_tile) && has_cs)
+                w.pc_rt_tile++;
+            if (has_bit(pc_tex))
+                w.pc_tex_inv++;
+            if (has_bit(pc_dc) || has_bit(pc_hdc) || has_bit(pc_depth) || has_bit(pc_untyped))
+                w.pc_heavy_flush++;
         } else if (expect_blt && (h & 0xffc00000u) == h_blt)
             w.blt_copy++;
         else if ((h & 0xff800000u) == h_mi_flush)
@@ -426,6 +445,22 @@ void test_render_invariants()
     check(nx_cmd_render_barrier(cb) == 0, "nx_cmd_render_barrier returns 0");
     CmdWalk w_bar = walk_cmd(cb, false);
     check(w_bar.pc_vf_inv == 1, "M4-T2 guard: render_barrier invalidates VF+L3RO cache");
+
+    nx_cmd_reset(cb);
+    check(nx_cmd_render_color_flush(cb) == 0, "nx_cmd_render_color_flush returns 0");
+    CmdWalk w_cf = walk_cmd(cb, false);
+    check(w_cf.pipe_control == 2 && w_cf.pc_rt_tile == 1 && w_cf.pc_tex_inv == 1 && w_cf.pc_heavy_flush == 0,
+          "M4-T2 R2 guard: color_flush emits RT+Tile+CS_STALL then TexInv with 0 DC/HDC/Depth/Untyped");
+
+    nx_cmd_reset(cb);
+    d = make_base_draw(&st);
+    d.batch_flags = NX_CMD_DRAW_NO_FABRIC_FLUSH | NX_CMD_DRAW_NO_PIPELINE_SELECT |
+                    NX_CMD_DRAW_SKIP_SBA_BTPA | NX_CMD_DRAW_SKIP_URB_ALLOC |
+                    NX_CMD_DRAW_SKIP_VF_STALL | NX_CMD_DRAW_COLOR_ONLY_FLUSH;
+    check(nx_cmd_render_draw(cb, &d) == 0, "mid-batch draw with COLOR_ONLY_FLUSH returns 0");
+    CmdWalk w_cdf = walk_cmd(cb, false);
+    check(w_cdf.pipe_control == 2 && w_cdf.pc_rt_tile == 1 && w_cdf.pc_tex_inv == 1 && w_cdf.pc_heavy_flush == 0,
+          "M4-T2 R2 guard: NX_CMD_DRAW_COLOR_ONLY_FLUSH emits light color flush only");
 
     /* 6) Invalid inputs rejected */
     nx_cmd_reset(cb);

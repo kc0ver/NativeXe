@@ -53,6 +53,8 @@ int nx_log_enabled(void);
 extern "C" BOOL nx_install_protocol_stub(Class cls, Protocol *proto, SEL sel);
 // 协议里也没有的私有 SPI（如 WindowServer 的 setCompletionQueue:）的最终兜底：装返回 0 的 no-op。
 extern "C" BOOL nx_install_catchall_stub(Class cls, SEL sel);
+// 仅在 'XGDR' selector 1 能力探测成功的显示合成器进程内激活 CoreAnimation 三重缓冲与帧统计。
+extern "C" void nx_ca_pacing_activate(void);
 
 // 内部辅助：把 NSError 写回 out 并返回 nil。
 id nx_fail(NSError **out, NSString *msg);
@@ -132,6 +134,7 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt);
     uint8_t _shmSlowStrikes[128];
     uint32_t _shmSlowNext;
     uint64_t _shmBypassHits;
+    uint64_t _shmZeroPromotes;
 }
 - (id)nx_newLibraryWithData:(NSData *)bytes error:(NSError **)err;
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
@@ -148,6 +151,7 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt);
                               batchBytes:(size_t)batchBytes
                                    error:(NSError **)err;
 - (void)nx_drainWaitQueue;
+- (void)nx_drainAllQueues;
 - (NXRenderPipelineState *)nx_copyPipelineWithError:(NSError **)err;
 - (NXRenderPipelineState *)nx_clearPipelineWithColorFormat:(MTLPixelFormat)colorFormat
                                                 writeColor:(BOOL)writeColor
@@ -228,6 +232,7 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt);
     MTLPixelFormat _pixelFormat;
     BOOL _isShmem;          /* YES = GEM_CREATE staging BO（无 GEM_USERPTR） */
     BOOL _isFlink;          /* YES = GEM_OPEN 跨进程零拷贝共享 BO（释放延后到 _waitQueue） */
+    BOOL _isReadOnlyZero;   /* YES = 动态大尺寸无 tag 只读 IOSurface 晋升的缓存 USERPTR */
     BOOL _vramTagPublished; /* YES = 已向该 IOSurface 发布稳定的 NXVramTag */
     uint32_t _flinkName;
     uint32_t _offset;       /* flink 共享 BO 的页内起始偏移 */
@@ -489,6 +494,8 @@ struct nx_render_async_wait {
     uint32_t copy_draws;
     uint32_t copy_kpix;
     uint32_t copy_skips;
+    uint32_t rt_sc_draws;
+    uint32_t rt_tot_draws;
     char top_ps[48];
     uint32_t top_ps_kpix;
     uint32_t top_ps_draws;
@@ -521,6 +528,8 @@ struct nx_render_batch {
     uint32_t copy_draws;
     uint32_t copy_kpix;
     uint32_t copy_skips;
+    uint32_t rt_sc_draws;
+    uint32_t rt_tot_draws;
     const char *ps_names[8];
     uint32_t ps_kpix[8];
     uint32_t ps_draws[8];
@@ -532,15 +541,21 @@ struct nx_render_batch {
     uint32_t state_win;
     bool urb_valid;
     bool sba_valid;
-    /* P2.2b: 批内跨 encoder 复用 targetSnapshot 脏瓦片位图（避免每个 encoder 重置全屏 dirtyRow）。 */
-    bool snap_valid;
-    nx_bo *snap_color_bo;
-    uint32_t snap_color_sid;
-    NSUInteger snap_color_level;
-    nx_bo *snap_tex_bo;
-    uint32_t snap_w;
-    uint32_t snap_h;
-    uint64_t snap_dirty[64];
+    /* P2.2c: 批内跨 encoder 多 RT LRU 复用 targetSnapshot 脏瓦片位图（8 槽，避免主屏与离屏毛玻璃交替冲毁 dirtyRow）。 */
+#define NX_BATCH_SNAP_SLOTS 8
+    struct nx_batch_snap_entry {
+        bool valid;
+        nx_bo *color_bo;
+        uint32_t color_sid;
+        NSUInteger color_level;
+        nx_bo *tex_bo;
+        uint32_t w;
+        uint32_t h;
+        uint64_t dirty[64];
+    };
+    nx_batch_snap_entry snaps[NX_BATCH_SNAP_SLOTS];
+    uint32_t snap_lru[NX_BATCH_SNAP_SLOTS];
+    uint32_t snap_clock;
 };
 int nx_render_batch_begin(NXDevice *dev, nx_render_batch *b, NSError **err);
 void nx_render_batch_reset(nx_render_batch *b);
@@ -559,6 +574,7 @@ int nx_render_async_wait_complete(const nx_render_async_wait *w, NSError **err);
     NSString *_label;
     NSMutableArray *_operations;
     NSMutableSet<NSNumber *> *_writtenSurfaceIDs;
+    NSMutableArray<NXTexture *> *_writtenTextures;
     NSError *_error;
     BOOL _ended;
 }

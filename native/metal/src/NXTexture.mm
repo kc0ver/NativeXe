@@ -9,6 +9,8 @@
 #include <atomic>
 #include <emmintrin.h>
 #include <errno.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <os/lock.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -305,6 +307,48 @@ static bool nx_vram_tag_enabled(void)
         enabled.store(access("/Library/XeGfx/novramtag", F_OK) != 0 ? 1 : 0, std::memory_order_relaxed);
     }
     return enabled.load(std::memory_order_relaxed) != 0;
+}
+
+static bool nx_shm_zero_promote_enabled(void)
+{
+    static std::atomic<uint64_t> last_chk{0};
+    static std::atomic<int> enabled{1};
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t prev = last_chk.load(std::memory_order_relaxed);
+    if (now - prev > 1000000000ull &&
+        last_chk.compare_exchange_strong(prev, now, std::memory_order_relaxed)) {
+        enabled.store(access("/Library/XeGfx/noshmzero", F_OK) != 0 ? 1 : 0, std::memory_order_relaxed);
+    }
+    return enabled.load(std::memory_order_relaxed) != 0;
+}
+
+/* 确认 [aligned, aligned + size) 全部虚拟内存区均具备读写权限，防止对只读映射调 GEM_USERPTR 触发 EFAULT。 */
+static bool nx_vm_range_writable(const void *aligned, size_t size)
+{
+    if (!aligned || !size)
+        return false;
+    mach_vm_address_t cur = (mach_vm_address_t)(uintptr_t)aligned;
+    const mach_vm_address_t end = cur + (mach_vm_address_t)size;
+    if (end <= cur)
+        return false;
+    while (cur < end) {
+        mach_vm_address_t addr = cur;
+        mach_vm_size_t regSize = 0;
+        natural_t depth = 16;
+        vm_region_submap_info_data_64_t info{};
+        mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+        kern_return_t kr = mach_vm_region_recurse(mach_task_self(), &addr, &regSize, &depth,
+                                                  (vm_region_recurse_info_t)&info, &count);
+        if (kr != KERN_SUCCESS || regSize == 0 || addr > cur)
+            return false;
+        if ((info.protection & (VM_PROT_READ | VM_PROT_WRITE)) != (VM_PROT_READ | VM_PROT_WRITE))
+            return false;
+        const mach_vm_address_t regEnd = addr + regSize;
+        if (regEnd <= cur)
+            return false;
+        cur = regEnd;
+    }
+    return true;
 }
 
 static void nx_stream_copy_wc(void *dst, const void *src, size_t n)
@@ -816,13 +860,15 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
      *   3. 支持 /Library/XeGfx/{nosurfpin,noshmstage,noshmseed,novramtag} 1 秒热关。 */
     const uint32_t sid = IOSurfaceGetID(surface);
     bool sidInRtCache = false;
+    const bool zeroPromoteOn = nx_shm_zero_promote_enabled();
     if (sid != 0 && (desc.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) == 0 &&
         dev->_rtSurfCacheBytes > 0) {
         os_unfair_lock_lock(&dev->_rtSurfCacheLock);
         for (NXSurfaceBO *e in dev->_rtSurfCache) {
             if (e->_surfaceID == sid && e->_plane == plane &&
                 e->_aligned == aligned && e->_size == size) {
-                sidInRtCache = true;
+                if (!e->_isReadOnlyZero || zeroPromoteOn)
+                    sidInRtCache = true;
                 break;
             }
         }
@@ -838,13 +884,14 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
                               !nx_shm_sid_bypassed(dev, sid, (uint32_t)desc.width, (uint32_t)desc.height,
                                                    bpr, (uint32_t)desc.pixelFormat);
     const bool wantFlink = isReadOnlySurf && nx_shm_stage_enabled() && nx_vram_tag_enabled();
+    bool promoteReadOnly = false;
     if (wantFlink || wantShmStage) {
         const size_t copyBytes = copyBytesRaw;
         const size_t stageSize = (copyBytes + 4095u) & ~(size_t)4095u;
         const uint32_t curSeed = IOSurfaceGetSeed(surface);
         const bool useSeed = nx_shm_seed_enabled();
         auto logShmStat = [&]() {
-            uint64_t o_h = 0, o_sk = 0, o_rc = 0, o_m = 0, o_fr = 0, o_byp = 0;
+            uint64_t o_h = 0, o_sk = 0, o_rc = 0, o_m = 0, o_fr = 0, o_byp = 0, o_zp = 0;
             uint64_t o_fh = 0, o_fo = 0, o_fnt = 0, o_fmm = 0, o_fof = 0;
             uint64_t o_lu = 0, o_cu = 0, o_uu = 0, o_cb = 0, o_mx = 0, o_cn = 0;
             uint32_t o_lw = 0, o_lh = 0, o_lf = 0;
@@ -855,6 +902,7 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
             if (logIt) {
                 o_h = dev->_shmHits; o_sk = dev->_shmSeedSkips; o_rc = dev->_shmRecopies;
                 o_m = dev->_shmMisses; o_fr = dev->_shmFreeReuses; o_byp = dev->_shmBypassHits;
+                o_zp = dev->_shmZeroPromotes;
                 o_fh = dev->_shmFlinkHits; o_fo = dev->_shmFlinkOpens;
                 o_fnt = dev->_shmFlinkNoTag; o_fmm = dev->_shmFlinkMetaMiss; o_fof = dev->_shmFlinkOpenFail;
                 o_lu = dev->_shmLockUs; o_cu = dev->_shmCopyUs; o_uu = dev->_shmUnlockUs;
@@ -865,12 +913,13 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
             os_unfair_lock_unlock(&dev->_shmSurfCacheLock);
             if (logIt) {
                 const uint64_t div = o_cn ? o_cn : 1;
-                nx_oslog_msg("shm-stat: hits=%llu(skip=%llu recopy=%llu flink=%llu/%llu fmiss=%llu/%llu/%llu) "
+                nx_oslog_msg("shm-stat: hits=%llu(skip=%llu recopy=%llu flink=%llu/%llu fmiss=%llu/%llu/%llu zp=%llu) "
                              "miss=%llu reuse=%llu byp=%llu held=%zu bytes=%zuMB "
                              "avg(lock=%llu cp=%llu ul=%llu)us max=%lluus(%ux%u f=%u) avg=%.1fMB",
                              (unsigned long long)o_h, (unsigned long long)o_sk, (unsigned long long)o_rc,
                              (unsigned long long)o_fh, (unsigned long long)o_fo,
                              (unsigned long long)o_fnt, (unsigned long long)o_fmm, (unsigned long long)o_fof,
+                             (unsigned long long)o_zp,
                              (unsigned long long)o_m, (unsigned long long)o_fr, (unsigned long long)o_byp,
                              o_cnt, o_mb,
                              (unsigned long long)(o_lu / div), (unsigned long long)(o_cu / div), (unsigned long long)(o_uu / div),
@@ -1046,7 +1095,16 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
             os_unfair_lock_unlock(&dev->_shmSurfCacheLock);
         }
 
-        if (wantShmStage && !hit) {
+        /* 动态 >= 2 MiB 的无 NXVramTag 只读表面（如 CPU/SwiftShader 渲染的 2880x1580 应用窗口）
+         * 首次 seed 变化触发 recopy 时，验证全部页可写后晋升到 _rtSurfCache 复用 GEM_USERPTR 零拷贝，
+         * 免去后续每帧 2.5–5.8 ms 主线程 CPU 拷贝与重复 wire（/Library/XeGfx/noshmzero 可 1s 热关）。 */
+        if (wantShmStage && !hit && needRecopy && copyBytes >= (2u << 20) &&
+            zeroPromoteOn && nx_rt_surfpin_enabled() &&
+            nx_vm_range_writable(aligned, size)) {
+            promoteReadOnly = true;
+        }
+
+        if (wantShmStage && !hit && !promoteReadOnly) {
             char serr[256] = {};
             bool reused = false;
             nx_bo *sbo = nx_shm_alloc_bo(dev, stageSize, &reused, serr, sizeof(serr));
@@ -1171,7 +1229,7 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
     }
 
     const bool wantCache = sid != 0 &&
-                           (sidInRtCache ||
+                           (sidInRtCache || promoteReadOnly ||
                             ((desc.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0)) &&
                            nx_rt_surfpin_enabled();
     NXSurfaceBO *cached = nil;
@@ -1253,6 +1311,7 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
                 cached->_aligned = aligned;
                 cached->_size = size;
                 cached->_allocSize = alloc;
+                cached->_isReadOnlyZero = promoteReadOnly ? YES : NO;
                 NSMutableArray *evicted = nil;
                 os_unfair_lock_lock(&dev->_rtSurfCacheLock);
                 if (!dev->_rtSurfCache)
@@ -1260,7 +1319,7 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
                 [dev->_rtSurfCache insertObject:cached atIndex:0];
                 dev->_rtSurfCacheBytes += alloc;
                 while (dev->_rtSurfCache.count > 1 &&
-                       (dev->_rtSurfCache.count > 32 || dev->_rtSurfCacheBytes > (192u << 20))) {
+                       (dev->_rtSurfCache.count > 64 || dev->_rtSurfCacheBytes > (384u << 20))) {
                     NXSurfaceBO *old = [dev->_rtSurfCache lastObject];
                     dev->_rtSurfCacheBytes -= old->_allocSize;
                     if (!evicted)
@@ -1269,6 +1328,17 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
                     [dev->_rtSurfCache removeLastObject];
                 }
                 os_unfair_lock_unlock(&dev->_rtSurfCacheLock);
+                if (promoteReadOnly) {
+                    os_unfair_lock_lock(&dev->_shmSurfCacheLock);
+                    dev->_shmZeroPromotes++;
+                    const uint64_t zp = dev->_shmZeroPromotes;
+                    os_unfair_lock_unlock(&dev->_shmSurfCacheLock);
+                    if (zp <= 8 || (zp % 50) == 0) {
+                        nx_oslog_msg("shm-zero-promote: sid=%u %lux%lu %.1fMB bpr=%zu -> rtSurfCache (#%llu)",
+                                     sid, (unsigned long)desc.width, (unsigned long)desc.height,
+                                     (double)copyBytesRaw / 1048576.0, bpr, (unsigned long long)zp);
+                    }
+                }
                 (void)evicted;
             }
         }
@@ -1544,6 +1614,8 @@ void nx_tile4_copy_tiled_to_linear(uint8_t *dstLin, uint32_t dstPitch,
   bytesPerImage:(NSUInteger)bytesPerImage fromRegion:(MTLRegion)region
      mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice
 {
+    if (_device)
+        [_device nx_drainAllQueues];
     const uint8_t *src = [self nx_regionAddress:region mipmapLevel:level slice:slice
                                     bytesPerRow:bytesPerRow bytesPerImage:bytesPerImage];
     if (!pixelBytes || !src)
