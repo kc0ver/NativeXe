@@ -78,7 +78,7 @@
   - 跨进程零拷贝共享优先走 `NXVramTag` + `flink`（`'N' 0x44/0x45`）；
   - `WindowServer` 的 `RenderTarget` `IOSurface` 走定向 LRU 缓存，只读客户端 `IOSurface` 走 `WB` `shm` staging 缓存 + `IOSurfaceRef` 保活 + `IOSurfaceGetSeed` 脏跳过；
   - 批内颜色附件自采样通过 `64×64` 懒同步脏瓦片位图（`dirtyRow`）按需快照。
-- **进程可见性**：`NXDevice initWithAcceleratorPort:` 读取 `/Library/GPUBundles/nvmtl-allow.txt`（`-name` 拒绝、`!name` 仅 armed 时放行、`*` 通配），`NX_TEST_PLUGIN` 进程内测试自动放行。主线 1 根治内核崩机后目标彻底取消白名单限制。
+- **进程可见性**：`NXDevice initWithAcceleratorPort:` 读取 `/Library/GPUBundles/nvmtl-allow.txt`（`-name` 拒绝、`!name` 仅 armed 时放行、`*` 通配），`NX_TEST_PLUGIN` 进程内测试自动放行。M4 主线 1 已完结（2026-12-29），真机现以 `!*` 全系统放行（含 `SecurityAgent`）。
 
 ## 4. 同步与显示呈现
 

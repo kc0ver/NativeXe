@@ -58,9 +58,9 @@
 
 ---
 
-## 5. 待根治问题：主线 1（内核稳定性与白名单解除）
+## 5. 主线 1 完结沉淀（内核稳定性与全系统无白名单，2026-12-29 全部根治）
 
-当前阻碍取消 `/Library/GPUBundles/nvmtl-allow.txt` 白名单的 3 个内核/系统级根因：
+原阻碍取消 `/Library/GPUBundles/nvmtl-allow.txt` 白名单的内核与系统级根因已全部修复并经真机全系统 `!*` 放行验收通过：
 
 ### 5.1 `pmap_recycle_page: page 0x1800xxxxx is referenced @pmap.c:1511`（历史 11 次 panic）— **已修复并真机压测通过（2026-12-29）**
 - **内核反汇编证实**：`/System/Library/Kernels/kernel` 中 `_pmap_recycle_page` 对正常托管 RAM 页唯一触发条件为 **`pv_head_table[pn].pmap != NULL`**（物理页回收回空闲链表时，仍有某个用户态 `pmap` 持有该页 PTE）。
@@ -76,12 +76,13 @@
 - **修复**：在 `xkpi/src/lkpi/linux_idr.c`（覆盖上游）中于 `sched_pin()` 前判定 `can_sleep`，需补货时先解锁并 `sched_unpin()` 批量分配后再重新 pin 装入；同步加固 `shim/src/fbsd/xg_mem.c`（`XG_NW_CAP` 512→1024、`curthread->td_critnest != 0` 绝不回退阻塞 `IOMalloc`）。
 - **真机验证**：`m4_ktest_syncobj` 累计 **2,304,000** 次 8 线程高频 `SYNCOBJ_CREATE/DESTROY`（独立 fd + `--shared-fd` + 与 VM 压测并发）`errs=0`、`misses=0`；`m4_timeline_probe`、`m4_backend_timeline` 以及默认启用 timeline 下的 `m1_metal_compute`、`m2_triangle`、`m3_async_submit`、`m3_tex_draw` 全量 `PASS`。`NXDevice` 已恢复默认启用 timeline syncobj（`NX_USE_TIMELINE=0` 可回退 `GEM_WAIT`）。
 
-### 5.3 `SecurityAgent` 登录崩溃 — **已定位根因并单进程实机修复验证通过（2026-12-29）**
+### 5.3 `SecurityAgent` 登录崩溃与全系统放行兼容性 — **已根治并真机全系统验收通过（2026-12-29）**
 - **主崩溃根因（`LoginUIKit → AvatarKit -[AVTView initWithFrame:options:] → VFX+0x1652dc`，`SIGSEGV` at `0x18`）**：
   - 反汇编 `VFX+0x1651da` / `VFX+0x146608` 与 `Metal.framework!MTLCopyDeviceForRegistryID` 证实：`VFX` 以 `MTLCopyDeviceForRegistryID([device registryID])` 作为全局 `weakToStrongObjectsMapTable` 的键缓存 `VFXMTLDeviceContext`。
   - 旧版 `NXDevice.mm` 硬编码 `- (uint64_t)registryID { return 0x7d51; }`（误用 PCI Device ID 覆盖了 `MTLIOAccelDevice` 的真实 IOKit `IORegistryEntryID`，如 `0x100000867`），导致 `MTLCopyDeviceForRegistryID(0x7d51)` 必定返回 `nil`；`[mapTable setObject:ctx forKey:nil]` 静默未 retain，紧接着 `objc_release(ctx)` 立即释放对象并清零 `isa`，下一条 `[ctx incrementUsageCount]` 读 `*(0 + 0x18)` 触发 100% `SIGSEGV`。
 - **伴随根因（`RenderBox precondition failure`）**：`NXTexture.mm` 缺失 `-setPurgeableState:`（落入 `NXProtocolStub` 返回非法枚举值 `0`，而合法 `MTLPurgeableState` 为 `1..4`），且 `resourceOptions` 未对 `_storageMode` 左移 `MTLResourceStorageModeShift`。
-- **修复与验证**：`NXDevice.mm` 改为返回 `[super registryID]`（兜底 `IORegistryEntryGetRegistryEntryID(_accelPort, &rid)`）；`NXTexture.mm` 补齐 `setPurgeableState:`（返回 `MTLPurgeableStateNonVolatile`）、`heap` / `isAliasable` / `makeAliasable` 并修正 `resourceOptions` 移位。单进程探针 `tests/m4_avt_vfx_probe.m` 在旧 bundle 上稳定复现 `exit=139 (SIGSEGV)`，在新插件上 `dev.registryID == 0x100000867`、`MTLCopyDeviceForRegistryID` 非空、`AVTView` 完整加载 3 份系统 `.metallib`（1,701 函数）并构造成功（`0` stub 告警、`PASS`）。待将新 `NXMTLDriver.bundle` 安装至 `/Library/GPUBundles/` 后即可按用户确认放开白名单。
+- **OpenGL-over-Metal 兼容性（`AppleMetalOpenGLRenderer` / `WKWebView`）**：`NXProtocolStub` 的 catch-all stub 曾误拦截 `originalObject` 并返回 `nil`，导致 `GLDDeviceRec::initWithDisplayMask` 将有效 `NXDevice` 覆写为 `nil` 并 `strdup(NULL)` 崩溃；现拒绝拦截 `originalObject`/`baseObject` 并为 `NXDevice` 补齐 `vendorName = @"Intel"`。
+- **全系统实机验收**：新 `NXMTLDriver.bundle` 安装至 `/Library/GPUBundles/` 并将 `/Library/GPUBundles/nvmtl-allow.txt` 放开为 `!*` 后，系统态 `m4_avt_vfx_probe --system` 与 `CGLQueryRendererInfo` 均 `PASS`；重启 `WindowServer` 后 `SecurityAgent` 正常登录、25+ 系统与应用进程稳定运行，`clash-verge` 等 `WKWebView` 应用不再闪退，0 kernel panic。
 
 ---
 

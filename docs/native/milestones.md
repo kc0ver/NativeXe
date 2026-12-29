@@ -45,14 +45,14 @@
 
 放弃零散单应用打补丁模式，聚焦以下三条解决本质问题的主线：
 
-#### 主线 1：根治 `XeGfx.kext` 内核崩溃底座，移除白名单/黑名单（最高优先）
-- **目标**：从内核根因消除随机 panic，让系统能**撤掉 `/Library/GPUBundles/nvmtl-allow.txt` 的 7 进程白名单**，进入全系统无白名单 GPU 加速开发环境。
+#### 主线 1：根治 `XeGfx.kext` 内核崩溃底座，移除白名单/黑名单 — **已完结（2026-12-29）**
+- **目标**：从内核根因消除随机 panic，撤掉 `/Library/GPUBundles/nvmtl-allow.txt` 的 7 进程白名单，进入全系统无白名单 GPU 加速开发环境。
 - **核心任务**：
-  1. **统一内核源码树**（已完成，2026-12-29）：已将 `/Users/xiake/src/wtl-scratch` 有效改动合入本仓库 `shim/` / `xkpi/`。
-  2. **根治 `pmap_recycle_page` panic**（已完成，2026-12-29）：改为 backing `IOBufferMemoryDescriptor` + `IOMultiMemoryDescriptor` 映射、`xg_fd` 关闭排空、`GEM_USERPTR` 同步 wait/flush 与重叠 hold 链表，经 `m4_ktest_vm_stress` 真机并发压测通过。
-  3. **根治 `idr_preload` `preemption_level 1` panic**（已完成，2026-12-29）：覆盖修复 `xkpi/src/lkpi/linux_idr.c` 并加固 `xg_mem.c`，经 `m4_ktest_syncobj` 230 万次压测通过，已恢复默认启用 timeline syncobj。
-  4. **排查并解决 `SecurityAgent` 登录崩溃**（已完成单进程验证，2026-12-29）：修复 `NXDevice.registryID` 硬编码 `0x7d51` 导致 `VFX` 调用 `MTLCopyDeviceForRegistryID` 返回 `nil` 触发 UAF `SIGSEGV`，并补齐 `NXTexture setPurgeableState:` / `resourceOptions` 移位消除 `RenderBox precondition failure`；`tests/m4_avt_vfx_probe.m` 单进程复现旧崩溃并验证新插件 `AVTView` 全通。待装入新 `NXMTLDriver.bundle` 后即可撤除白名单做全系统桌面验收。
-- **验收**：无白名单/全系统 GPU 加速状态下连续稳定运行 + 多应用并发压力测试零 kernel panic；`NX_USE_TIMELINE=1` 默认开启无 `preemption_level` panic。
+  1. **统一内核源码树**（已完成）：已将 `/Users/xiake/src/wtl-scratch` 有效改动合入本仓库 `shim/` / `xkpi/`。
+  2. **根治 `pmap_recycle_page` panic**（已完成）：改为 backing `IOBufferMemoryDescriptor` + `IOMultiMemoryDescriptor` 映射、`xg_fd` 关闭排空、`GEM_USERPTR` 同步 wait/flush 与重叠 hold 链表，经 `m4_ktest_vm_stress` 真机并发压测通过。
+  3. **根治 `idr_preload` `preemption_level 1` panic**（已完成）：覆盖修复 `xkpi/src/lkpi/linux_idr.c` 并加固 `xg_mem.c`，经 `m4_ktest_syncobj` 230 万次压测通过，已恢复默认启用 timeline syncobj。
+  4. **根治 `SecurityAgent` 及全系统放行兼容性**（已完成）：修复 `NXDevice.registryID` 硬编码 `0x7d51` 导致 `VFX` 调用 `MTLCopyDeviceForRegistryID` 返回 `nil` 触发 UAF `SIGSEGV`，补齐 `NXTexture setPurgeableState:` / `resourceOptions` 移位消除 `RenderBox precondition failure`，并修复 `NXProtocolStub` 误拦截 `originalObject`/`baseObject` 与 `vendorName` 缺失引发的 `AppleMetalOpenGLRenderer` (`CGLQueryRendererInfo`) 崩溃。
+- **验收（PASS，2026-12-29 真机）**：新 `XeGfx.kext`（UUID `80B8EEE0-796F-39C9-A30C-B83A74235A5F`）+ 新 `NXMTLDriver.bundle`（默认 timeline syncobj）在 `/Library/GPUBundles/nvmtl-allow.txt = !*` 全系统放行状态下成功登录并稳定运行，`SecurityAgent` 与 25+ 系统/用户进程零崩溃、零 kernel panic，`debug.nvaccel_iop_zc_flips` 100% 零拷贝翻页。
 
 #### 主线 2：全桌面 60fps 定量归因与通用内存架构重构（紧随主线 1）
 - **目标**：解决打开 App 菜单、顶部控制中心及常规应用交互掉帧，消除进程名特判，让所有 Metal 客户端共享同一套高效内存与同步模型。
