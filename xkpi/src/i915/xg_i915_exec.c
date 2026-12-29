@@ -20,6 +20,8 @@
 #include "gt/intel_gtt.h"
 #include "i915_gem_gtt.h"
 
+#include "gt/intel_gt_regs.h"
+#include "gt/intel_rps.h"
 #include "xg_i915.h"
 
 static struct drm_i915_private *
@@ -210,13 +212,192 @@ xg_i915_reserve_bootfb(unsigned long long offset, unsigned long long size)
 
 	if ((i915 = xg_i915_find(&pdev)) == NULL)
 		return (-ENODEV);
-	if (drm_mm_node_allocated(&node))
+	if (drm_mm_node_allocated(&node)) {
+		pci_dev_put(pdev);
 		return (0);
+	}
 	ggtt = to_gt(i915)->ggtt;
 	offset = round_down(offset, I915_GTT_PAGE_SIZE);
 	size = round_up(size, I915_GTT_PAGE_SIZE);
 	mutex_lock(&ggtt->vm.mutex);
 	err = i915_gem_gtt_reserve(&ggtt->vm, NULL, &node, size, offset, I915_COLOR_UNEVICTABLE, PIN_NOEVICT);
 	mutex_unlock(&ggtt->vm.mutex);
+	pci_dev_put(pdev);
 	return (err);
+}
+
+/*
+ * Zero-copy scanout (xezcflip): a few GGTT slots whose PTEs the accelerator points at a compositor frame's own pages,
+ * then writes PLANE_SURF itself. Based on Mountainatic/ArrowWhatever patches 0008/0009 (PolyForm Noncommercial).
+ */
+static struct drm_mm_node xg_flip_node[XG_FLIP_MAX_SLOTS];
+static unsigned int xg_flip_slots;
+static unsigned long long xg_flip_bytes;
+
+/* reserve up to `slots` slots of `surface_bytes` each below the GuC top (the plane addresses 32 bits); 0 or -errno */
+int
+xg_flip_init(unsigned long long surface_bytes, unsigned int slots, unsigned long long *ggtt_out,
+    unsigned int *count_out)
+{
+	struct drm_i915_private *i915;
+	struct pci_dev *pdev;
+	struct i915_ggtt *ggtt;
+	unsigned long long size;
+	unsigned int i, done = 0;
+	int err = 0;
+
+	if (ggtt_out == NULL || count_out == NULL || surface_bytes == 0)
+		return (-EINVAL);
+	if ((i915 = xg_i915_find(&pdev)) == NULL)
+		return (-ENODEV);
+	size = round_up(surface_bytes, I915_GTT_PAGE_SIZE);
+	if (xg_flip_slots != 0) {	/* already reserved: same slots if they are big enough */
+		if (xg_flip_bytes < size) {
+			pci_dev_put(pdev);
+			return (-ENOSPC);
+		}
+		for (i = 0; i < xg_flip_slots; i++)
+			ggtt_out[i] = xg_flip_node[i].start;
+		*count_out = xg_flip_slots;
+		pci_dev_put(pdev);
+		return (0);
+	}
+	if (slots > XG_FLIP_MAX_SLOTS)
+		slots = XG_FLIP_MAX_SLOTS;
+	ggtt = to_gt(i915)->ggtt;
+	mutex_lock(&ggtt->vm.mutex);
+	for (i = 0; i < slots; i++) {
+		err = i915_gem_gtt_insert(&ggtt->vm, NULL, &xg_flip_node[i], size, I915_GTT_PAGE_SIZE,
+		    I915_COLOR_UNEVICTABLE, 0x80000000ULL, 0xfee00000ULL, PIN_NOEVICT);
+		if (err)
+			break;
+		ggtt_out[i] = xg_flip_node[i].start;
+		done++;
+	}
+	mutex_unlock(&ggtt->vm.mutex);
+	pci_dev_put(pdev);
+	if (done == 0)
+		return (err != 0 ? err : -ENOSPC);
+	xg_flip_slots = done;
+	xg_flip_bytes = size;
+	*count_out = done;
+	return (0);
+}
+
+/* Flip slots are read only by the display engine, never through the GT's TLBs. ggtt->invalidate on a GuC platform
+ * also sends a GuC TLB invalidation and sleeps for its reply, and insert_page does that once PER PAGE (5063 pages for
+ * a 2880x1800 frame): WindowServer blocked behind it for most of every second. Write the PTEs directly and flush the
+ * GGTT write-combine buffer once (gen8_ggtt_invalidate's write), which is all the display needs. */
+static void
+xg_flip_flush(struct i915_ggtt *ggtt)
+{
+	wmb();
+	intel_uncore_write_fw(ggtt->vm.gt->uncore, GFX_FLSH_CNTL_GEN6, GFX_FLSH_CNTL_EN);
+}
+
+/* point a slot's PTEs at these 4 KiB physical pages, then one TLB invalidate for the slot */
+int
+xg_flip_map(unsigned int slot, unsigned long long surface_bytes, const unsigned long long *phys,
+    unsigned int npages)
+{
+	struct drm_i915_private *i915;
+	struct pci_dev *pdev;
+	struct i915_ggtt *ggtt;
+	unsigned int i, need, pat;
+
+	if (slot >= xg_flip_slots || phys == NULL || surface_bytes == 0 || surface_bytes > xg_flip_bytes)
+		return (-EINVAL);
+	if ((i915 = xg_i915_find(&pdev)) == NULL)
+		return (-ENODEV);
+	need = (unsigned int)(round_up(surface_bytes, I915_GTT_PAGE_SIZE) >> 12);
+	if (npages < need) {
+		pci_dev_put(pdev);
+		return (-EINVAL);
+	}
+	ggtt = to_gt(i915)->ggtt;
+	pat = i915_gem_get_pat_index(i915, I915_CACHE_NONE);	/* system memory, scanned by the display */
+	{
+		gen8_pte_t __iomem *pte = (gen8_pte_t __iomem *)ggtt->gsm + (xg_flip_node[slot].start >> 12);
+		for (i = 0; i < need; i++)
+			writeq(ggtt->vm.pte_encode((dma_addr_t)(phys[i] & ~0xfffULL), pat, 0), &pte[i]);
+	}
+	xg_flip_flush(ggtt);
+	pci_dev_put(pdev);
+	return (0);
+}
+
+/* the slot's PTEs back to the scratch page, so a stale frame cannot be scanned out */
+int
+xg_flip_unmap(unsigned int slot, unsigned long long surface_bytes)
+{
+	struct drm_i915_private *i915;
+	struct pci_dev *pdev;
+	struct i915_ggtt *ggtt;
+
+	if (slot >= xg_flip_slots || surface_bytes == 0 || surface_bytes > xg_flip_bytes)
+		return (-EINVAL);
+	if ((i915 = xg_i915_find(&pdev)) == NULL)
+		return (-ENODEV);
+	ggtt = to_gt(i915)->ggtt;
+	if (ggtt->vm.scratch_range != NULL)
+		ggtt->vm.scratch_range(&ggtt->vm, xg_flip_node[slot].start, round_up(surface_bytes, I915_GTT_PAGE_SIZE));
+	xg_flip_flush(ggtt);
+	pci_dev_put(pdev);
+	return (0);
+}
+
+/*
+ * SLPC GT clock control (ArrowWhatever 0023/0035): because WindowServer waits on plugin surface marks rather than
+ * i915 fences, i915 waitboost never fires and GuC SLPC pins the Arc 140T at RP1 (~800 MHz instead of 2350 MHz).
+ * Exposing actual / min / max MHz lets XeGfxAccel raise the floor on late frames and restore it after idle.
+ */
+int
+xg_i915_gt_act_mhz(void)
+{
+	struct pci_dev *pdev = NULL;
+	struct drm_i915_private *i915 = xg_i915_find(&pdev);
+	int mhz;
+
+	if (!i915)
+		return (-ENODEV);
+	mhz = (int)intel_rps_read_actual_frequency(&to_gt(i915)->rps);
+	pci_dev_put(pdev);
+	return (mhz);
+}
+
+int
+xg_i915_gt_min_mhz(int set_mhz)
+{
+	struct pci_dev *pdev = NULL;
+	struct drm_i915_private *i915 = xg_i915_find(&pdev);
+	struct intel_rps *rps;
+	int err, cur;
+
+	if (!i915)
+		return (-ENODEV);
+	rps = &to_gt(i915)->rps;
+	if (set_mhz > 0) {
+		err = intel_rps_set_min_frequency(rps, (u32)set_mhz);
+		if (err) {
+			pci_dev_put(pdev);
+			return (err);
+		}
+	}
+	cur = (int)intel_rps_get_min_frequency(rps);
+	pci_dev_put(pdev);
+	return (cur);
+}
+
+int
+xg_i915_gt_max_mhz(void)
+{
+	struct pci_dev *pdev = NULL;
+	struct drm_i915_private *i915 = xg_i915_find(&pdev);
+	int mhz;
+
+	if (!i915)
+		return (-ENODEV);
+	mhz = (int)intel_rps_get_max_frequency(&to_gt(i915)->rps);
+	pci_dev_put(pdev);
+	return (mhz);
 }

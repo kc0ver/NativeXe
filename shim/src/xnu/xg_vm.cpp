@@ -6,18 +6,23 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOMultiMemoryDescriptor.h>
+#include <IOKit/IOSubMemoryDescriptor.h>
 #include <mach/vm_param.h>
 #include "xg_vm_xnu.h"
 #include <libkern/OSAtomic.h>
 #include <sys/proc.h>
 extern "C" int xg_printf(const char *, ...) __attribute__((__format__(__printf__, 1, 2)));
 static SInt32 xg_vm_hold_logs;
+static SInt32 xg_vm_map_logs;
+static SInt32 xg_vm_unmap_logs;
 
 /* osfmk/i386/pmap.h: the bounds of XNU's direct map; exported by the kernel but not declared in the SDK */
 
 struct xg_vm_xmem {
 	IOMemoryDescriptor *md;
 	IOMemoryMap *map;
+	task_t map_task;	/* non-owning identity check for user mappings */
 	bool prepared;		/* md is wired (a user page hold): complete() before the release */
 };
 
@@ -62,9 +67,12 @@ xg_vm_x_alloc(unsigned long long size, unsigned long long physmask, int cache, v
 	IOByteCount len = 0;
 	addr64_t p;
 
-	/* MapperNone: physmask and the returned address are host physical, not VT-d addresses */
+	/* MapperNone: physmask and the returned address are host physical, not VT-d addresses.
+	 * kIOMemoryKernelUserShared: these managed RAM pages may be mapped into both kernel_task and user tasks
+	 * through their own vm_object (never via kIOMemoryTypePhysical64 / device_pager). */
 	bmd = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIODirectionInOut |
-	    kIOMemoryPhysicallyContiguous | kIOMemoryMapperNone | xg_vm_cacheopt(cache), size, physmask);
+	    kIOMemoryPhysicallyContiguous | kIOMemoryMapperNone | kIOMemoryKernelUserShared | xg_vm_cacheopt(cache),
+	    size, physmask);
 	if (bmd == nullptr)
 		return nullptr;
 	p = bmd->getPhysicalSegment(0, &len, kIOMemoryMapperNone);
@@ -150,7 +158,92 @@ xg_vm_map_ranges(task_t task, const unsigned long long *pa, const unsigned long 
 		return nullptr;
 	}
 	*addr = map->getAddress();
-	return xg_vm_xnew(md, map);
+	xg_vm_xmem_t xm = xg_vm_xnew(md, map);
+	if (xm != nullptr && task != kernel_task)
+		xm->map_task = task;
+	return xm;
+}
+
+extern "C" xg_vm_xmem_t
+xg_vm_x_map_user_descs(const struct xg_vm_xseg *segs, unsigned int n, int cache, int writable,
+    unsigned long long *uaddr)
+{
+	task_t task = current_task();
+	IOMemoryDescriptor *md = nullptr;
+	IOMemoryMap *map = nullptr;
+	mach_vm_size_t total = 0;
+
+	if (task == kernel_task || segs == nullptr || n == 0 || uaddr == nullptr)
+		return nullptr;
+
+	for (unsigned int i = 0; i < n; i++) {
+		if (segs[i].xm == nullptr || segs[i].xm->md == nullptr || segs[i].len == 0)
+			return nullptr;
+		IOByteCount mdlen = segs[i].xm->md->getLength();
+		if (segs[i].off >= mdlen || segs[i].len > mdlen - segs[i].off)
+			return nullptr;
+		total += segs[i].len;
+	}
+
+	if (n == 1) {
+		IOMemoryDescriptor *bmd = segs[0].xm->md;
+		if (segs[0].off == 0 && segs[0].len == bmd->getLength()) {
+			bmd->retain();
+			md = bmd;
+		} else {
+			md = IOSubMemoryDescriptor::withSubRange(bmd, (IOByteCount)segs[0].off,
+			    (IOByteCount)segs[0].len, kIODirectionInOut);
+		}
+	} else {
+		IOMemoryDescriptor **list = (IOMemoryDescriptor **)IOMallocZero(n * sizeof(*list));
+		if (list == nullptr)
+			return nullptr;
+		unsigned int built = 0;
+		for (; built < n; built++) {
+			IOMemoryDescriptor *bmd = segs[built].xm->md;
+			if (segs[built].off == 0 && segs[built].len == bmd->getLength()) {
+				bmd->retain();
+				list[built] = bmd;
+			} else {
+				list[built] = IOSubMemoryDescriptor::withSubRange(bmd, (IOByteCount)segs[built].off,
+				    (IOByteCount)segs[built].len, kIODirectionInOut);
+				if (list[built] == nullptr)
+					break;
+			}
+		}
+		if (built == n)
+			md = IOMultiMemoryDescriptor::withDescriptors(list, n, kIODirectionInOut, false);
+		for (unsigned int i = 0; i < built; i++)
+			list[i]->release();
+		IOFree(list, n * sizeof(*list));
+	}
+
+	if (md == nullptr)
+		return nullptr;
+
+	map = md->createMappingInTask(task, 0,
+	    kIOMapAnywhere | xg_vm_cacheopt(cache) | (writable ? 0 : kIOMapReadOnly), 0, total);
+	if (map == nullptr) {
+		if (OSIncrementAtomic(&xg_vm_map_logs) < 16)
+			xg_printf("xegfx: vm: map_user_descs(%u segs, %llu B, cache=%d, rw=%d) failed pid=%d\n",
+			    n, (unsigned long long)total, cache, writable, proc_selfpid());
+		md->release();
+		return nullptr;
+	}
+
+	*uaddr = map->getAddress();
+	xg_vm_xmem_t xm = xg_vm_xnew(md, map);
+	if (xm != nullptr)
+		xm->map_task = task;
+	return xm;
+}
+
+extern "C" int
+xg_vm_x_map_same_task(xg_vm_xmem_t xm)
+{
+	if (xm == nullptr || xm->map_task == nullptr)
+		return 0;
+	return xm->map_task == current_task() ? 1 : 0;
 }
 
 extern "C" xg_vm_xmem_t
@@ -233,8 +326,12 @@ xg_vm_x_release(xg_vm_xmem_t xm)
 {
 	if (xm == nullptr)
 		return;
-	if (xm->map)
+	if (xm->map) {
+		IOReturn ur = xm->map->unmap();
+		if (ur != kIOReturnSuccess && OSIncrementAtomic(&xg_vm_unmap_logs) < 16)
+			xg_printf("xegfx: vm: map->unmap() returned 0x%x pid=%d\n", ur, proc_selfpid());
 		xm->map->release();
+	}
 	if (xm->md) {
 		if (xm->prepared)
 			xm->md->complete();

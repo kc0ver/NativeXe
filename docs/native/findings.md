@@ -62,18 +62,19 @@
 
 当前阻碍取消 `/Library/GPUBundles/nvmtl-allow.txt` 白名单的 3 个内核/系统级根因：
 
-### 5.1 `pmap_recycle_page: page 0x1800xxxxx is referenced @pmap.c:1511`（历史 11 次 panic）
+### 5.1 `pmap_recycle_page: page 0x1800xxxxx is referenced @pmap.c:1511`（历史 11 次 panic）— **已修复并真机压测通过（2026-12-29）**
 - **内核反汇编证实**：`/System/Library/Kernels/kernel` 中 `_pmap_recycle_page` 对正常托管 RAM 页唯一触发条件为 **`pv_head_table[pn].pmap != NULL`**（物理页回收回空闲链表时，仍有某个用户态 `pmap` 持有该页 PTE）。
 - **已排除原因**：运行中 `XeGfx.kext` 的 4 KiB 投毒检测（`quarantine`）经 5,889 万次释放 `bad=0`，排除释放后野指针/DMA 写坏页。
-- **现场证据（`watch180`）**：`0x180000000`–`0x18003f000` 是 XNU 热空闲页池，`XeGfx.kext` 高频经此分配/映射/pin 页；一旦遗留异常 `pv_list` 状态，后续分到该页的任意无关进程（如 `vmmap`、`mdworker_shared`、`kernel_task`）在释放该页时即 panic。
-- **两条核心嫌疑路径**：
-  1. `xg_vm_x_map_user`（`shim/src/xnu/xg_vm.cpp`、`xkpi/src/i915/xg_i915_map.c`）：用 `IOMemoryDescriptor::withAddressRanges(kIOMemoryTypePhysical64)` 把 `IOBufferMemoryDescriptor` 分配的**托管 RAM** 当设备 MMIO 映入用户 `pmap`，存在 `pv_head_table` 生命周期与并发/进程退出竞态（同时解释历史 `Zone: maps / VM map nodes` UAF）。
-  2. `xg_vm_x_hold_user`（`GEM_USERPTR`，`shim/src/fbsd/xg_vm.c`）：XNU 缺失 `mmu_notifier`，用户进程 unmap/销毁 `IOSurface` 后内核异步线程（`pid=0`）滞后 `1s+` 才执行 `md->complete()`，高频 `USERPTR`（如 `m3-fix32` 与未缓存的 `Antigravity Helper`）均在 ~2 分钟内稳定复现 panic。
-- **源码树现状**：当前运行中的 `XeGfx.kext` 编自 `/Users/xiake/src/wtl-scratch/`（比本仓库 `shim/`/`xkpi/` 多出 `flink` `'N' 0x44/0x45`、`watch180`/`quarantine` 与部分 `xg_vm.c` 补丁），进入主线 1 时先统一合入本仓库。
+- **源码树已统一**：已将 `/Users/xiake/src/wtl-scratch/` 中的有效改动（`flink` `'N' 0x44/0x45`、`zcflip`、`debug.xegfx_gt_{act,min}`、`xg_vm.c` 补丁及 3 处 `pci_dev_put` 泄漏修复）合入本仓库，剔除 `watch180`/4 KiB quarantine。
+- **双根因与修复**：
+  1. **路径 A（`xg_vm_x_map_user` + `xg_fd` close 竞态）**：旧实现用 `IOMemoryDescriptor::withAddressRanges(kIOMemoryTypePhysical64)` 将 `IOBufferMemoryDescriptor` 分配的**托管 RAM** 走 `device_pager` 映入用户 `pmap`（不持有底层 `vm_object` 引用却写入 `pv_head_table`）；现改为在 `xg_vm_x_alloc` 启用 `kIOMemoryKernelUserShared`，通过 `xg_vm_backing_of_pa` + `IOSubMemoryDescriptor::withSubRange` + `IOMultiMemoryDescriptor::withDescriptors(..., asReference=false)` 经真实 `vm_object` 映射，并补充 `map_task` 校验、`xg_vm_x_release` 显式 `map->unmap()` 以及 `xg_fd.c` 的 `XI_CLOSING` + `xi_busy` 活跃 ioctl 排空机制。
+  2. **路径 B（`GEM_USERPTR` / `xg_vm_x_hold_user`）**：XNU 缺失 `mmu_notifier`，用户进程 `GEM_CLOSE` 或退出后 i915 异步 `free_work` 滞后执行 `md->complete()`。现于 `xg_gem_close()` 对 userptr BO 先 `i915_gem_object_wait` 再同步 `i915_gem_flush_free_objects()`，并在 `xg_fd_dev_close` 末尾新增 `xg_fd_map_post_close` 同步冲刷；`XG_RUN_USER` 升级为维护重叠 `xg_vm_hold_ref` 链表并修复 `xg_vm_run_destroy` / `xg_vm_phys_to_kva` 竞态。
+- **真机验证（`XeGfx.kext` UUID `80B8EEE0-796F-39C9-A30C-B83A74235A5F`）**：`m4_ktest_vm_stress` 全量并发 soak（`mmap` 4 KiB..16 MiB WC/WB 1,659 次 + 160 次 `fork`/`vmmap`、`close` 500 轮竞态、`userptr` anon 17,704 + `IOSurface` 17,704 + 双 fd 重叠 4,426 + 553 次子进程带未完成 GPU batch 直接 `_exit(0)`）全部 `PASS`（`errs=0`、`nowait reserve misses=0`、`dmesg` 0 告警、0 panic）。
 
-### 5.2 `_idr_preload` `preemption_level 1` panic
-- 触发链：`DRM_IOCTL_SYNCOBJ_CREATE` → `_idr_preload` 在关抢占状态下调用可阻塞 `IOMallocZero`（`Kernel-2026-12-29-153848.panic`）。
-- 当前用户态以 `NX_USE_TIMELINE=1` 默认关闭暂避；主线 1 需在 `shim/` 内核侧根治后恢复默认启用 timeline syncobj。
+### 5.2 `_idr_preload` `preemption_level 1` panic — **已修复并真机压测通过（2026-12-29）**
+- **根因**：`DRM_IOCTL_SYNCOBJ_CREATE` → `idr_preload()` 在 `sched_pin()`（XNU 上为 `critical_enter`，`preemption_level = 1`）内调用 `M_WAITOK` 分配（`IOMallocZero`），触发 `lck_spin_sleep_with_inheritor → thread_block_reason (preemption_level 1)` panic（`Kernel-2026-12-29-153848.panic`）。
+- **修复**：在 `xkpi/src/lkpi/linux_idr.c`（覆盖上游）中于 `sched_pin()` 前判定 `can_sleep`，需补货时先解锁并 `sched_unpin()` 批量分配后再重新 pin 装入；同步加固 `shim/src/fbsd/xg_mem.c`（`XG_NW_CAP` 512→1024、`curthread->td_critnest != 0` 绝不回退阻塞 `IOMalloc`）。
+- **真机验证**：`m4_ktest_syncobj` 累计 **2,304,000** 次 8 线程高频 `SYNCOBJ_CREATE/DESTROY`（独立 fd + `--shared-fd` + 与 VM 压测并发）`errs=0`、`misses=0`；`m4_timeline_probe`、`m4_backend_timeline` 以及 `NX_USE_TIMELINE=1` 下的 `m1_metal_compute`、`m2_triangle`、`m3_async_submit`、`m3_tex_draw` 全量 `PASS`。后续可按主线 1 计划恢复默认启用 timeline syncobj。
 
 ### 5.3 `SecurityAgent` 登录崩溃
 - 症状：`LoginUIKit → AvatarKit -[AVTView initWithFrame:options:] → VFX` 触发 `SIGSEGV`（伴随 `RenderBox precondition failure`）。根治前严禁在白名单放行 `SecurityAgent`。

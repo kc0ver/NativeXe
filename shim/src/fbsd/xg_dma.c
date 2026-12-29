@@ -303,6 +303,9 @@ struct kobjop_desc backlight_get_status_desc = {
 struct kobjop_desc backlight_get_info_desc = {
 	0, { &backlight_get_info_desc, (kobjop_t)xg_dma_kobj_error }
 };
+struct kobjop_desc fb_getinfo_desc = {
+	0, { &fb_getinfo_desc, (kobjop_t)xg_dma_kobj_error }
+};
 
 struct xg_dma_bl {
 	TAILQ_ENTRY(xg_dma_bl) link;

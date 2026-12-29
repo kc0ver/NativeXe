@@ -43,22 +43,13 @@ Unverified on hardware: overwrite mappings in `kernel_map` on Tahoe, and IOKit p
 
 `vm_pager_allocate` makes swap (shmem), phys and SG objects. Swap objects have no backing store, so a missing page is zero filled (`vm_page_grab_valid`). `cdev_pager_allocate` / `cdev_pager_lookup` keep device objects in a list by handle, under an sx lock that also covers the constructor and the final release, so a lookup never revives an object at refcount zero. `vm_object_deallocate` runs the pager destructor and frees the pages; wired pages lose the object reference and are freed by their last unwire. Object page tries are FreeBSD's `vm_radix`, and the pctrie code is FreeBSD's `kern/subr_pctrie.c` compiled in place (only its SMR lock-free lookups are cut out; nothing in the GPU stack uses them).
 
-## User memory (X5)
+## User memory (X5 / M4)
 
-None of this exists yet, and each entry point fails cleanly instead of panicking, because userspace can reach them:
+User GEM mappings and userptr holds are active and verified on `8086:7D51` (macOS 26.7.3):
 
-- `vm_mmap_object` (DRM mmap through the cdev pager) returns ENODEV, `vm_map_find` (legacy `I915_GEM_MMAP`) returns `KERN_NO_SPACE`.
-- `vm_fault_quick_hold_pages` returns -1 and `pmap_extract_and_hold` NULL, so userptr and `get_user_pages` fail with EFAULT.
-- `pmap_page_is_mapped` is false and `pmap_remove_all` does nothing, which is true while no user mappings exist.
-
-What GEM mmap needs from the XNU side:
-
-1. Mapping. XNU has no kext API for a lazily faulted device pager, so the cdev pager object is populated eagerly: call `cdev_pg_populate` (MGTDEVICE, i915's `vm_fault` path) or `cdev_pg_fault` (DEVICE) for every page of the range at mmap time, collect the physical addresses, build an `IOMemoryDescriptor` over them (`kIOMemoryTypePhysical64`) and map it with `createMappingInTask(current_task(), kIOMapAnywhere | cache)`, the cache mode from the object's `memattr` (WC for GTT and WC mmaps). Swap objects (`vm_map_find`) map their wired shmem pages the same way.
-2. Lifetime. The `IOMemoryMap` has to live until the process unmaps, and the pages must not be freed while it exists. That needs a per-mapping record holding the map, a reference on the VM object and a wiring on each page, released from a hook when the task unmaps or exits (the DRM node's close or an `IOUserClient` teardown, depending on how the fd area exposes the node).
-3. Invalidation. `zap_vma_ptes`, `unmap_mapping_range` and i915's fence and GTT revocation call `pmap_remove_all` / `cdev_mgtdev_pager_free_pages` to drop user PTEs. With eager mappings this means redirecting or tearing down the `IOMemoryMap` (`IOMemoryMap::redirect` or `unmap`) and making `pmap_page_is_mapped` report the mapping.
-4. Faults. Lazy faults (needed for GTT mmaps whose backing moves) would need a real XNU memory object pager, which kexts cannot create. Eager mapping plus redirect on revocation is the plan; the fallback is mapping the object through an `IOUserClient::clientMemoryForType` path in the fd area.
-
-User page holds (userptr) need `IOMemoryDescriptor::withAddressRange(addr, len, dir, current_task())` plus `prepare()` to wire, a per-hold run in the page trie so `PHYS_TO_VM_PAGE` finds the pages, and `complete()` when the last page is unwired.
+1. **Managed RAM GEM mmap (`xg_vm_x_map_user_descs`)**: Do **not** map managed RAM allocated by `IOBufferMemoryDescriptor` via `kIOMemoryTypePhysical64` (which uses XNU's `device_pager` without retaining the backing `vm_object`, leaving stale `pv_head_table` entries that panic in `_pmap_recycle_page`). Instead, `xg_vm_x_alloc` allocates with `kIOMemoryKernelUserShared`, `xg_vm_backing_of_pa` resolves each page's backing `IOBufferMemoryDescriptor`, and `xg_vm_x_map_user_descs` builds `IOSubMemoryDescriptor::withSubRange` + `IOMultiMemoryDescriptor::withDescriptors(..., asReference=false)` mapped with `createMappingInTask(current_task(), kIOMapAnywhere | cache)` over the real `vm_object`.
+2. **Mapping lifetime & fd close draining**: Each `xg_vm_xmap` records `map_task`; `xg_map_munmap` verifies task ownership (`xg_vm_x_map_same_task`), and `xg_vm_x_release` explicitly calls `xm->map->unmap()` before `release()`. `xg_fd_dev_close` transitions the clone instance to `XI_CLOSING` and drains all active `xi_busy` ioctl callers before tearing down maps and calling `fdrop`.
+3. **User page holds (`GEM_USERPTR`)**: `xg_vm_x_hold_user` pins user memory with `IOMemoryDescriptor::withAddressRange(addr, len, dir, current_task())` + `prepare()`. `XG_RUN_USER` tracks all overlapping holds in a per-run `holds` list (supporting cross-process / multi-fd `IOSurface` sharing). Because XNU has no `mmu_notifier`, `xg_gem_close()` waits for GPU completion on userptr BOs and synchronously calls `i915_gem_flush_free_objects()`, and `xg_fd_map_post_close` flushes pending frees synchronously on fd close / process exit before `exit1()` tears down `vm_map`.
 
 ## Known limits
 

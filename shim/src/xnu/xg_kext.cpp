@@ -155,6 +155,25 @@ XeGfxResident::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, v
 		*(int *)p4 = xg_fd_remote_ioctl((int)(uintptr_t)p1, (unsigned long)p2, (unsigned long long)(uintptr_t)p3);
 		return kIOReturnSuccess;
 	}
+	/* "xgFlipInit" (surface bytes, slots wanted, u64 *ggtt out, unsigned *count out) / "xgFlipMap" (slot, phys page
+	 * array, npages, surface bytes) / "xgFlipUnmap" (slot, surface bytes): zero-copy scanout; the accelerator writes
+	 * PLANE_SURF, this side owns the GGTT slots and PTEs. Idle until XeGfxAccel runs with xezcflip=1. */
+	if (name && name->isEqualTo("xgFlipInit") && p3 && p4)
+		return xg_flip_init((unsigned long long)(uintptr_t)p1, (unsigned int)(uintptr_t)p2, (unsigned long long *)p3,
+		    (unsigned int *)p4) == 0 ? kIOReturnSuccess : kIOReturnError;
+	if (name && name->isEqualTo("xgFlipMap") && p2)
+		return xg_flip_map((unsigned int)(uintptr_t)p1, (unsigned long long)(uintptr_t)p4, (const unsigned long long *)p2,
+		    (unsigned int)(uintptr_t)p3) == 0 ? kIOReturnSuccess : kIOReturnError;
+	if (name && name->isEqualTo("xgFlipUnmap"))
+		return xg_flip_unmap((unsigned int)(uintptr_t)p1, (unsigned long long)(uintptr_t)p2) == 0 ? kIOReturnSuccess : kIOReturnError;
+	/* "xgGtMin" (int set_mhz or 0 to read, int *min_out, int *max_out): SLPC min frequency boost for late compositor frames */
+	if (name && name->isEqualTo("xgGtMin") && p2) {
+		const int r = xg_i915_gt_min_mhz((int)(intptr_t)p1);
+		*(int *)p2 = r;
+		if (p3)
+			*(int *)p3 = xg_i915_gt_max_mhz();
+		return r < 0 ? kIOReturnError : kIOReturnSuccess;
+	}
 	/* "xgTrace" (const char *line): XeGfxAccel's state, stored with the console trace (thread context only) */
 	if (name && name->isEqualTo("xgTrace") && p1 && gLogLock) {
 		IOInterruptState is = IOSimpleLockLockDisableInterrupt(gLogLock);
@@ -777,12 +796,41 @@ SYSCTL_PROC(_debug, OID_AUTO, xegfx_log, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_L
 SYSCTL_STRING(_debug, OID_AUTO, xegfx_env, CTLFLAG_RW | CTLFLAG_LOCKED, xg_env, sizeof(xg_env),
     "tunables for the stages, name=value pairs");
 
+static int
+xegfx_gt_act_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+	int v = xg_i915_gt_act_mhz();
+	if (v < 0)
+		v = 0;
+	return SYSCTL_OUT(req, &v, sizeof(v));
+}
+
+static int
+xegfx_gt_min_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+	int v = xg_i915_gt_min_mhz(0);
+	if (v < 0)
+		v = 0;
+	int err = sysctl_handle_int(nullptr, &v, 0, req);
+	if (err || !req->newptr)
+		return err;
+	int r = xg_i915_gt_min_mhz(v);
+	return r < 0 ? -r : 0;
+}
+
+SYSCTL_PROC(_debug, OID_AUTO, xegfx_gt_act, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, xegfx_gt_act_sysctl, "I",
+    "actual GPU GT clock frequency in MHz (0 = RC6 asleep)");
+SYSCTL_PROC(_debug, OID_AUTO, xegfx_gt_min, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, xegfx_gt_min_sysctl, "I",
+    "SLPC minimum GPU GT clock frequency in MHz (write MHz to raise/lower floor)");
+
 static struct sysctl_oid *const gOids[] = {
 	&sysctl__debug_xegfx_stage, &sysctl__debug_xegfx_results, &sysctl__debug_xegfx_fd, &sysctl__debug_xegfx_mem, &sysctl__debug_xegfx_running,
 	&sysctl__debug_xegfx_progress, &sysctl__debug_xegfx_wdog, &sysctl__debug_xegfx_env, &sysctl__debug_xegfx_log,
 	&sysctl__debug_xegfx_hold,
 	&sysctl__debug_xegfx_trace,
 	&sysctl__debug_xegfx_spin,
+	&sysctl__debug_xegfx_gt_act,
+	&sysctl__debug_xegfx_gt_min,
 };
 
 /* Linux's struct va_format, the argument of "%pV" */

@@ -100,6 +100,8 @@ bash tests/build_m1.sh
 | `m4_caps_probe` | 探测 `8086:7D51` 上 `HAS_EXEC_TIMELINE_FENCES`、`DRM_CAP_SYNCOBJ_TIMELINE`、`GEM_CREATE_EXT_SET_PAT(3)`、`GEM_FLINK` | **PASS（2026-12-26 真机）**：全部返回 `1` / `OK` |
 | `m4_timeline_probe` | 裸 ioctl 验证 `TIMELINE_FENCES` + `SYNCOBJ_TIMELINE_WAIT`（无 `GEM_WAIT`）与跨引擎 `RENDER → BLT` 依赖 | **PASS（2026-12-26 真机）**：`exec=15–47 µs / wait=100–212 µs`、`cross-engine=0xbbbb0006` |
 | `m4_backend_timeline` | 通过 `nx_backend.h` 验证 `nx_timeline_*` 与跨引擎 `RENDER → BLT` 依赖 | **PASS（2026-12-26 真机）**：`RENDER->BLT wait=128us q=2 readback=0xbbbb0002` |
+| `m4_ktest_syncobj` | 8 线程高频 `DRM_IOCTL_SYNCOBJ_CREATE/DESTROY`（独立 fd 与 `--shared-fd`），验证 `_idr_preload` `preemption_level 1` 修复 | **PASS（2026-12-29 真机，`XeGfx` UUID `80B8EEE0`）**：累计 2,304,000 次 create/destroy `errs=0`，`nowait reserve misses=0`，0 panic |
+| `m4_ktest_vm_stress` | 单进程内核 VM 压测：`mmap`（4 KiB..16 MiB WC/WB + 并发 `fork`/`vmmap`）、`close`（并发 mmap/close 竞态）、`userptr`（anon + `IOSurface` + 双 fd 重叠 + 子进程带未完成 GPU batch 直接 `_exit(0)`） | **PASS（2026-12-29 真机，`XeGfx` UUID `80B8EEE0`）**：60s 并发 soak `mmap ops=1659 forks=160 vmmaps=16`、`close races=500`、`userptr mmap_ops=17704 surf_ops=17704 dual_ops=4426`（含 553 次子进程 `_exit`），`errs=0`，0 panic |
 | `m4_perf` | 记录桌面帧率与 CPU 时间 | GPU 帧率 ≥ 60 fps（120 Hz 面板），CPU 占用不高于上游 Vulkan 路径 |
 
 ## 约定

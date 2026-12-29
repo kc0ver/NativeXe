@@ -13,7 +13,10 @@
 #include <linux/slab.h>
 
 #include <drm/drm_file.h>
+#include <drm/drm_gem.h>
 #include <drm/drm_vma_manager.h>
+
+#include "drm_internal.h"
 
 #include "i915_drv.h"
 #include "gem/i915_gem_mman.h"
@@ -38,6 +41,8 @@ struct xg_drm_munmap {
 
 #define XG_DRM_IOCTL_MMAP	_IOWR('N', 0x40, struct xg_drm_mmap)
 #define XG_DRM_IOCTL_MUNMAP	_IOW('N', 0x41, struct xg_drm_munmap)
+#define XG_DRM_IOCTL_GEM_FLINK	_IOWR('N', 0x44, struct drm_gem_flink)
+#define XG_DRM_IOCTL_GEM_OPEN	_IOWR('N', 0x45, struct drm_gem_open)
 #define XG_PROT_WRITE		0x2	/* PROT_WRITE on Darwin and FreeBSD */
 
 struct xg_map {
@@ -53,6 +58,7 @@ static DEFINE_MUTEX(xg_maps_lock);
 
 extern int (*xg_fd_map_ioctl)(void *lfile, void *key, unsigned long cmd, void *data);
 extern void (*xg_fd_map_close)(void *key);
+extern void (*xg_fd_map_post_close)(void);
 
 static void
 xg_map_free(struct xg_map *m)
@@ -63,28 +69,32 @@ xg_map_free(struct xg_map *m)
 	kfree(m);
 }
 
-/* physical ranges for [skip, skip + size) of the object's pages, neighbours merged */
+/*
+ * Backing IOBufferMemoryDescriptor segments for [skip, skip + size) of the object's pages,
+ * coalescing adjacent slices that belong to the same underlying run/IOBMD.
+ * Never falls back to kIOMemoryTypePhysical64 (device_pager) for managed RAM.
+ */
 static int
-xg_map_ranges(struct sg_table *sgt, u64 skip, u64 size, u64 **pap, u64 **lenp, unsigned int *np)
+xg_map_descs(struct sg_table *sgt, u64 skip, u64 size, struct xg_vm_xseg **segsp, unsigned int *np)
 {
 	struct scatterlist *sg;
+	struct xg_vm_xseg *segs;
 	unsigned int i, n = 0;
-	u64 *pa, *len;
+	unsigned int max_segs;
 
-	pa = kcalloc(sgt->orig_nents, sizeof(*pa), GFP_KERNEL);
-	len = kcalloc(sgt->orig_nents, sizeof(*len), GFP_KERNEL);
-	if (pa == NULL || len == NULL) {
-		kfree(pa);
-		kfree(len);
+	max_segs = (unsigned int)(size >> PAGE_SHIFT);
+	if (max_segs == 0)
+		return -EINVAL;
+	segs = kcalloc(max_segs, sizeof(*segs), GFP_KERNEL);
+	if (segs == NULL)
 		return -ENOMEM;
-	}
+
 	for_each_sg(sgt->sgl, sg, sgt->orig_nents, i) {
 		u64 p, l = sg->length;
 
 		if (sg_page(sg) == NULL) {
-			kfree(pa);
-			kfree(len);
-			return -ENODEV;	/* stolen memory has no pages to hand out */
+			kfree(segs);
+			return -ENODEV;	/* stolen memory has no backing IOBMD pages */
 		}
 		p = page_to_phys(sg_page(sg)) + sg->offset;
 		if (skip >= l) {
@@ -95,23 +105,40 @@ xg_map_ranges(struct sg_table *sgt, u64 skip, u64 size, u64 **pap, u64 **lenp, u
 		l -= skip;
 		skip = 0;
 		l = min(l, size);
-		if (n > 0 && pa[n - 1] + len[n - 1] == p)
-			len[n - 1] += l;
-		else {
-			pa[n] = p;
-			len[n++] = l;
+
+		while (l > 0) {
+			xg_vm_xmem_t bxm = NULL;
+			unsigned long long boff = 0, rlen = 0, chunk;
+			int err = xg_vm_backing_of_pa(p, &bxm, &boff, &rlen);
+			if (err != 0 || bxm == NULL || boff >= rlen) {
+				kfree(segs);
+				return -ENODEV;
+			}
+			chunk = min_t(unsigned long long, l, rlen - boff);
+			if (n > 0 && segs[n - 1].xm == bxm && segs[n - 1].off + segs[n - 1].len == boff) {
+				segs[n - 1].len += chunk;
+			} else {
+				if (n >= max_segs) {
+					kfree(segs);
+					return -ENOMEM;
+				}
+				segs[n].xm = bxm;
+				segs[n].off = boff;
+				segs[n].len = chunk;
+				n++;
+			}
+			p += chunk;
+			l -= chunk;
+			size -= chunk;
 		}
-		size -= l;
 		if (size == 0)
 			break;
 	}
-	if (size != 0) {
-		kfree(pa);
-		kfree(len);
+	if (size != 0 || n == 0) {
+		kfree(segs);
 		return -EINVAL;
 	}
-	*pap = pa;
-	*lenp = len;
+	*segsp = segs;
 	*np = n;
 	return 0;
 }
@@ -125,8 +152,9 @@ xg_map_mmap(struct file *filp, void *key, struct xg_drm_mmap *a)
 	struct drm_i915_gem_object *obj = NULL;
 	struct i915_mmap_offset *mmo = NULL;
 	struct xg_map *m;
+	struct xg_vm_xseg *segs;
 	unsigned int n;
-	u64 *pa, *len, skip;
+	u64 skip;
 	int cache, err;
 
 	if (a->size == 0 || (a->offset | a->size) & ~PAGE_MASK)
@@ -176,21 +204,20 @@ xg_map_mmap(struct file *filp, void *key, struct xg_drm_mmap *a)
 	}
 	if ((err = i915_gem_object_pin_pages_unlocked(obj)) != 0)
 		goto put;
-	if ((err = xg_map_ranges(obj->mm.pages, skip, a->size, &pa, &len, &n)) != 0)
+	if ((err = xg_map_descs(obj->mm.pages, skip, a->size, &segs, &n)) != 0)
 		goto unpin;
 	m = kzalloc(sizeof(*m), GFP_KERNEL);
 	if (m == NULL) {
 		err = -ENOMEM;
-		goto ranges;
+		goto descs;
 	}
-	m->xm = xg_vm_x_map_user(pa, len, n, cache, (a->prot & XG_PROT_WRITE) != 0, &m->addr);
+	m->xm = xg_vm_x_map_user_descs(segs, n, cache, (a->prot & XG_PROT_WRITE) != 0, &m->addr);
 	if (m->xm == NULL) {
 		kfree(m);
 		err = -ENOMEM;
-		goto ranges;
+		goto descs;
 	}
-	kfree(pa);
-	kfree(len);
+	kfree(segs);
 	m->key = key;
 	m->size = a->size;
 	m->obj = obj;	/* keeps the reference and the page pin */
@@ -199,9 +226,8 @@ xg_map_mmap(struct file *filp, void *key, struct xg_drm_mmap *a)
 	mutex_unlock(&xg_maps_lock);
 	a->addr = m->addr;
 	return 0;
-ranges:
-	kfree(pa);
-	kfree(len);
+descs:
+	kfree(segs);
 unpin:
 	i915_gem_object_unpin_pages(obj);
 put:
@@ -216,7 +242,7 @@ xg_map_munmap(void *key, struct xg_drm_munmap *a)
 
 	mutex_lock(&xg_maps_lock);
 	list_for_each_entry(m, &xg_maps, link)
-		if (m->key == key && m->addr == a->addr && m->size == a->size) {
+		if (m->key == key && m->addr == a->addr && m->size == a->size && xg_vm_x_map_same_task(m->xm)) {
 			list_del(&m->link);
 			found = m;
 			break;
@@ -247,6 +273,52 @@ xg_pciinfo(struct file *filp, struct drm_pciinfo *pi)
 	return 0;
 }
 
+/*
+ * Synchronous userptr flush on GEM_CLOSE: XNU has no mmu_notifier, so leaving userptr
+ * objects on i915->mm.free_work lets userspace unmap/destroy an IOSurface before the
+ * kernel workqueue calls md->complete() (UPL commit). Wait for active GPU work and
+ * flush free_list synchronously on the closing thread.
+ */
+static int
+xg_gem_close(struct file *filp, struct drm_gem_close *args)
+{
+	struct drm_file *priv = filp->private_data;
+	struct drm_device *dev = priv->minor->dev;
+	struct drm_i915_gem_object *obj;
+	bool is_userptr = false;
+	int err;
+
+	obj = i915_gem_object_lookup(priv, args->handle);
+	if (obj != NULL) {
+		is_userptr = i915_gem_object_is_userptr(obj);
+		if (is_userptr)
+			(void)i915_gem_object_wait(obj, I915_WAIT_ALL, msecs_to_jiffies(5000));
+		i915_gem_object_put(obj);
+	}
+	err = drm_gem_close_ioctl(dev, args, priv);
+	if (err == 0 && is_userptr)
+		i915_gem_flush_free_objects(to_i915(dev));
+	return err;
+}
+
+static void
+xg_map_post_close(void)
+{
+	struct pci_dev *pdev = NULL;
+	struct drm_i915_private *i915 = NULL;
+
+	while ((pdev = lkpi_pci_get_device(PCI_VENDOR_ID_INTEL, PCI_ANY_ID, pdev)) != NULL) {
+		if (pdev_to_i915(pdev) != NULL) {
+			i915 = pdev_to_i915(pdev);
+			break;
+		}
+	}
+	if (i915 != NULL) {
+		i915_gem_flush_free_objects(i915);
+		pci_dev_put(pdev);
+	}
+}
+
 static int
 xg_map_ioctl(void *lfile, void *key, unsigned long cmd, void *data)
 {
@@ -258,9 +330,17 @@ xg_map_ioctl(void *lfile, void *key, unsigned long cmd, void *data)
 		err = xg_map_munmap(key, data);
 	else if (cmd == DRM_IOCTL_GET_PCIINFO)
 		err = xg_pciinfo(lfile, data);
+	else if (cmd == DRM_IOCTL_GEM_CLOSE)
+		err = xg_gem_close(lfile, data);
 	else if (cmd == XG_DRM_IOCTL_BO_EXPORT_FENCE || cmd == XG_DRM_IOCTL_BO_IMPORT_FENCE)
 		err = xg_drm_bo_fence(((struct file *)lfile)->private_data, cmd == XG_DRM_IOCTL_BO_EXPORT_FENCE, data);
-	else
+	else if (cmd == XG_DRM_IOCTL_GEM_FLINK) {
+		struct drm_file *priv = ((struct file *)lfile)->private_data;
+		err = drm_gem_flink_ioctl(priv->minor->dev, data, priv);
+	} else if (cmd == XG_DRM_IOCTL_GEM_OPEN) {
+		struct drm_file *priv = ((struct file *)lfile)->private_data;
+		err = drm_gem_open_ioctl(priv->minor->dev, data, priv);
+	} else
 		return ENOTTY;	/* not ours: the drm ioctl path gets it */
 	return -err;		/* the shim speaks FreeBSD errno */
 }
@@ -284,5 +364,6 @@ void
 xg_i915_map_init(void)
 {
 	xg_fd_map_close = xg_map_close;
+	xg_fd_map_post_close = xg_map_post_close;
 	xg_fd_map_ioctl = xg_map_ioctl;
 }

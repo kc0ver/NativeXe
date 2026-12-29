@@ -39,6 +39,21 @@ xg_vm_xmem_t xg_vm_x_map_kernel(const unsigned long long *pa, const unsigned lon
 xg_vm_xmem_t xg_vm_x_map_user(const unsigned long long *pa, const unsigned long long *len, unsigned int n, int cache,
     int writable, unsigned long long *uaddr);
 
+/* one backing descriptor slice (from an IOBufferMemoryDescriptor owned by a shim page run) */
+struct xg_vm_xseg {
+	xg_vm_xmem_t		xm;
+	unsigned long long	off;
+	unsigned long long	len;
+};
+/* map n backing descriptor segments, in order, into current_task() without device_pager; *uaddr gets the address */
+xg_vm_xmem_t xg_vm_x_map_user_descs(const struct xg_vm_xseg *segs, unsigned int n, int cache, int writable,
+    unsigned long long *uaddr);
+/* non-zero when current_task() matches the task that created this user mapping */
+int xg_vm_x_map_same_task(xg_vm_xmem_t xm);
+/* FreeBSD-side helper (xg_vm.c): look up the backing IOBMD handle and byte offset for a shim-owned RAM page */
+int xg_vm_backing_of_pa(unsigned long long pa, xg_vm_xmem_t *xmp, unsigned long long *offp,
+    unsigned long long *run_lenp);
+
 /* physical address behind a wired kernel VA, 0 when none; may block (it wires the page for the lookup) */
 unsigned long long xg_vm_x_kextract(const void *va);
 unsigned long long xg_vm_x_memsize(void);

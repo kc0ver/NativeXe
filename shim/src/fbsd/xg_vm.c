@@ -87,7 +87,13 @@ struct vt_device *main_vd = &xg_vm_vd;
 /* one IOKit wiring of a user range; every page run made from it holds a reference, the last one unwires the range */
 struct xg_vm_hold {
 	volatile u_int	refs;
+	bool		writable;
 	xg_vm_xmem_t	xm;
+};
+
+struct xg_vm_hold_ref {
+	struct xg_vm_hold_ref *next;
+	struct xg_vm_hold *hold;
 };
 
 struct xg_vm_run {
@@ -97,7 +103,8 @@ struct xg_vm_run {
 	int		kind;
 	xg_vm_xmem_t	xm;
 	char		*kva;		/* the IOKit allocation's kernel mapping */
-	struct xg_vm_hold *hold;	/* USER */
+	struct xg_vm_hold *hold;	/* USER: first wiring */
+	struct xg_vm_hold_ref *holds;	/* USER: additional overlapping wirings (protected by xg_vm_mtx) */
 	struct vm_page	pages[];
 };
 
@@ -452,13 +459,35 @@ xg_vm_run_find(vm_paddr_t pa)
 	return (r);
 }
 
+int
+xg_vm_backing_of_pa(unsigned long long pa, xg_vm_xmem_t *xmp, unsigned long long *offp,
+    unsigned long long *run_lenp)
+{
+	struct xg_vm_run *r;
+	int err = -ENODEV;
+
+	xg_vm_init();
+	mtx_lock(&xg_vm_mtx);
+	r = XG_VM_RUN_PCTRIE_LOOKUP_LE(&xg_vm_runs, pa);
+	if (r != NULL && pa < r->pa + ptoa(r->npages) &&
+	    (r->kind == XG_RUN_PAGES || r->kind == XG_RUN_KMEM) && r->xm != NULL) {
+		*xmp = r->xm;
+		*offp = pa - r->pa;
+		*run_lenp = ptoa(r->npages);
+		err = 0;
+	}
+	mtx_unlock(&xg_vm_mtx);
+	return (err);
+}
+
 /*
  * The user page run at pa with a new wiring, NULL when there is none. A run whose last wiring is gone is being freed
  * (vm_page_unwire drops the count before vm_page_free removes the run), so it must not be wired again: *dying says to
- * wait for it to leave the table.
+ * wait for it to leave the table. Every distinct overlapping hold (including cross-process shared IOSurface holds)
+ * stays attached to r until r is destroyed.
  */
 static struct xg_vm_run *
-xg_vm_run_wire_user(vm_paddr_t pa, bool *dying)
+xg_vm_run_wire_user(vm_paddr_t pa, struct xg_vm_hold *h, struct xg_vm_hold_ref **hrp, bool *dying)
 {
 	struct xg_vm_run *r;
 	u_int x;
@@ -468,15 +497,37 @@ xg_vm_run_wire_user(vm_paddr_t pa, bool *dying)
 	r = XG_VM_RUN_PCTRIE_LOOKUP_LE(&xg_vm_runs, pa);
 	if (r != NULL && pa >= r->pa + ptoa(r->npages))
 		r = NULL;
-	if (r != NULL && r->kind == XG_RUN_USER) {
-		x = atomic_load_int(&r->pages[0].ref_count);
-		do {
-			if (VPRC_WIRE_COUNT(x) == 0) {
-				*dying = true;
-				r = NULL;
-				break;
+	if (r != NULL) {
+		if (r->kind != XG_RUN_USER) {
+			/* Never return a kernel/fictitious run as a user wiring. */
+			r = NULL;
+		} else {
+			x = atomic_load_int(&r->pages[0].ref_count);
+			do {
+				if (VPRC_WIRE_COUNT(x) == 0) {
+					*dying = true;
+					r = NULL;
+					break;
+				}
+			} while (!atomic_fcmpset_int(&r->pages[0].ref_count, &x, x + 1));
+			if (r != NULL && h != NULL && h != r->hold) {
+				bool have = false;
+				for (struct xg_vm_hold_ref *cur = r->holds; cur != NULL; cur = cur->next) {
+					if (cur->hold == h) {
+						have = true;
+						break;
+					}
+				}
+				if (!have && hrp != NULL && *hrp != NULL) {
+					struct xg_vm_hold_ref *hr = *hrp;
+					*hrp = NULL;
+					atomic_add_int(&h->refs, 1);
+					hr->hold = h;
+					hr->next = r->holds;
+					r->holds = hr;
+				}
 			}
-		} while (!atomic_fcmpset_int(&r->pages[0].ref_count, &x, x + 1));
+		}
 	}
 	mtx_unlock(&xg_vm_mtx);
 	return (r);
@@ -498,14 +549,43 @@ xg_vm_run_destroy(struct xg_vm_run *r)
 
 	if (r->kind == XG_RUN_PAGES && (k = xg_vm_kmap_take((vm_offset_t)r->kva, XG_KM_PAGES)) != NULL)
 		free(k, M_XGVM);
-	mtx_lock(&xg_vm_mtx);
-	XG_VM_RUN_PCTRIE_REMOVE(&xg_vm_runs, r->pa);
-	mtx_unlock(&xg_vm_mtx);
 	if (r->kind == XG_RUN_USER) {
+		struct xg_vm_pmap *p;
+		struct xg_vm_kmap *pk = NULL;
+		struct xg_vm_hold_ref *holds, *hr;
+
+		/* Remove run and any PHYS_TO_DMAP kernel alias atomically under one lock hold. */
+		mtx_lock(&xg_vm_mtx);
+		XG_VM_RUN_PCTRIE_REMOVE(&xg_vm_runs, r->pa);
+		holds = r->holds;
+		r->holds = NULL;
+		p = XG_VM_PMAP_PCTRIE_LOOKUP(&xg_vm_pmaps, r->pa);
+		if (p != NULL) {
+			XG_VM_PMAP_PCTRIE_REMOVE(&xg_vm_pmaps, r->pa);
+			pk = xg_vm_kmap_find_locked((vm_offset_t)p->kva);
+			if (pk != NULL && pk->kind == XG_KM_PMAP)
+				XG_VM_KMAP_PCTRIE_REMOVE(&xg_vm_kmaps, pk->kva);
+			else
+				pk = NULL;
+		}
+		mtx_unlock(&xg_vm_mtx);
+		if (p != NULL) {
+			xg_vm_x_release(p->xm);
+			free(p, M_XGVM);
+			free(pk, M_XGVM);
+		}
+		while ((hr = holds) != NULL) {
+			holds = hr->next;
+			xg_vm_hold_put(hr->hold);
+			free(hr, M_XGVM);
+		}
 		xg_vm_hold_put(r->hold);
 		free(r, M_XGVM);
 		return;
 	}
+	mtx_lock(&xg_vm_mtx);
+	XG_VM_RUN_PCTRIE_REMOVE(&xg_vm_runs, r->pa);
+	mtx_unlock(&xg_vm_mtx);
 	if (r->kind != XG_RUN_FICT)
 		atomic_subtract_long(&xg_vm_npages, r->npages);
 	xg_vm_x_release(r->xm);
@@ -1479,15 +1559,16 @@ fail:
 	return (NULL);
 }
 
-/* release the qenter mappings that lie wholly in [va, va + n pages); overwritten PTEs need no unmapping */
+/* release the qenter mappings that overlap [va, va + n pages); overwritten PTEs need no unmapping */
 static void
 xg_vm_subs_drop(struct xg_vm_kmap *k, vm_offset_t va, int n)
 {
 	struct xg_vm_sub **pp, *s, *dead = NULL;
+	vm_offset_t end = va + ptoa(n);
 
 	mtx_lock(&xg_vm_mtx);
 	for (pp = &k->subs; (s = *pp) != NULL;) {
-		if (s->va >= va && s->va + ptoa(s->npages) <= va + ptoa(n)) {
+		if (s->va < end && s->va + ptoa(s->npages) > va) {
 			*pp = s->next;
 			s->next = dead;
 			dead = s;
@@ -1791,7 +1872,8 @@ vm_fault_quick_hold_pages(vm_map_t map, vm_offset_t addr, vm_size_t len, vm_prot
 		return (-1);
 	}
 	h->refs = 1;	/* this function's own; dropped at the end */
-	h->xm = xg_vm_x_hold_user(start, (unsigned int)n, (prot & VM_PROT_WRITE) != 0, pa);
+	h->writable = (prot & VM_PROT_WRITE) != 0;
+	h->xm = xg_vm_x_hold_user(start, (unsigned int)n, h->writable ? 1 : 0, pa);
 	if (h->xm == NULL) {
 		free(h, M_XGVM);
 		free(pa, M_XGVM);
@@ -1799,11 +1881,14 @@ vm_fault_quick_hold_pages(vm_map_t map, vm_offset_t addr, vm_size_t len, vm_prot
 	}
 	for (i = 0; i < n; i++) {
 		struct xg_vm_run *r;
+		struct xg_vm_hold_ref *hr = malloc(sizeof(*hr), M_XGVM, M_WAITOK | M_ZERO);
 
+		if (hr == NULL)
+			goto fail;
 		for (;;) {
 			bool dying;
 
-			if ((r = xg_vm_run_wire_user(pa[i], &dying)) != NULL)
+			if ((r = xg_vm_run_wire_user(pa[i], h, &hr, &dying)) != NULL)
 				break;
 			if (dying) {
 				pause("xgvmusr", 1);
@@ -1816,12 +1901,15 @@ vm_fault_quick_hold_pages(vm_map_t map, vm_offset_t addr, vm_size_t len, vm_prot
 					if (atomic_fetchadd_int(&logs, 1) < 8)
 						printf("xegfx: userptr hold: page %d of 0x%lx (+%d) is a shim page (run kind %d), not user memory\n",
 						    i, (unsigned long)start, n, (int)r->kind);
+					free(hr, M_XGVM);
 					goto fail;
 				}
 				continue;	/* a user run appeared since the lookup above */
 			}
-			if ((r = xg_vm_run_new(1, XG_RUN_USER)) == NULL)
+			if ((r = xg_vm_run_new(1, XG_RUN_USER)) == NULL) {
+				free(hr, M_XGVM);
 				goto fail;
+			}
 			r->pa = pa[i];
 			r->hold = h;
 			xg_vm_page_init(&r->pages[0], pa[i], VM_MEMATTR_DEFAULT);
@@ -1832,6 +1920,7 @@ vm_fault_quick_hold_pages(vm_map_t map, vm_offset_t addr, vm_size_t len, vm_prot
 			atomic_subtract_int(&h->refs, 1);	/* another hold inserted this page first: wire that one */
 			free(r, M_XGVM);
 		}
+		free(hr, M_XGVM);	/* NULL if consumed by xg_vm_run_wire_user */
 		ma[i] = &r->pages[0];
 	}
 	free(pa, M_XGVM);
@@ -1923,19 +2012,31 @@ uma_zcache_create(const char *name, int size, uma_ctor ctor, uma_dtor dtor, uma_
 void *
 xg_vm_phys_to_kva(vm_paddr_t pa)
 {
-	struct xg_vm_run *r = xg_vm_run_find(pa);
+	struct xg_vm_run *r;
 	struct xg_vm_pmap *p, *n;
 	struct xg_vm_kmap *k;
 	vm_paddr_t page = trunc_page(pa);
-	void *kva;
+	void *kva = NULL;
+	bool was_user = false;
+	bool user_died = false;
 
-	if (r != NULL && r->kva != NULL)
-		return (r->kva + (pa - r->pa));
+	xg_vm_init();
 	mtx_lock(&xg_vm_mtx);
-	p = XG_VM_PMAP_PCTRIE_LOOKUP(&xg_vm_pmaps, page);
+	r = XG_VM_RUN_PCTRIE_LOOKUP_LE(&xg_vm_runs, pa);
+	if (r != NULL && pa < r->pa + ptoa(r->npages)) {
+		if (r->kva != NULL)
+			kva = r->kva + (pa - r->pa);
+		else if (r->kind == XG_RUN_USER)
+			was_user = true;
+	}
+	if (kva == NULL) {
+		p = XG_VM_PMAP_PCTRIE_LOOKUP(&xg_vm_pmaps, page);
+		if (p != NULL)
+			kva = (char *)p->kva + (pa & PAGE_MASK);
+	}
 	mtx_unlock(&xg_vm_mtx);
-	if (p != NULL)
-		return ((char *)p->kva + (pa & PAGE_MASK));
+	if (kva != NULL)
+		return (kva);
 	/* first CPU access to a page the shim did not allocate: a one-page IOKit mapping, kept (this may block) */
 	if (curthread->td_critnest != 0)
 		printf("xegfx: vm: PHYS_TO_DMAP(0x%lx) maps a page inside a critical section\n", (u_long)pa);
@@ -1945,29 +2046,51 @@ xg_vm_phys_to_kva(vm_paddr_t pa)
 		panic("xegfx: vm: cannot map physical page 0x%lx", (u_long)page);
 	n->pa = page;
 	n->kva = kva;
-	mtx_lock(&xg_vm_mtx);
-	p = XG_VM_PMAP_PCTRIE_LOOKUP(&xg_vm_pmaps, page);
-	if (p == NULL && XG_VM_PMAP_PCTRIE_INSERT(&xg_vm_pmaps, n) == 0) {
-		p = n;
-		n = NULL;
-	}
-	mtx_unlock(&xg_vm_mtx);
-	if (n != NULL) {		/* raced with another mapper, or no trie node: use theirs or fail */
-		xg_vm_x_release(n->xm);
-		free(n, M_XGVM);
-		free(k, M_XGVM);
-		if (p == NULL)
-			panic("xegfx: vm: no memory to record the mapping of 0x%lx", (u_long)page);
-		return ((char *)p->kva + (pa & PAGE_MASK));
-	}
 	k->kva = (uint64_t)kva;
 	k->size = PAGE_SIZE;
 	k->kind = XG_KM_PMAP;
 	k->pa = page;
 	k->xm = NULL;		/* owned by the pmap entry */
-	if (xg_vm_kmap_insert(k) != 0)
-		free(k, M_XGVM);	/* the mapping still works; only DMAP_TO_PHYS falls back to IOKit */
-	return ((char *)p->kva + (pa & PAGE_MASK));
+	mtx_lock(&xg_vm_mtx);
+	r = XG_VM_RUN_PCTRIE_LOOKUP_LE(&xg_vm_runs, pa);
+	if (r != NULL && pa < r->pa + ptoa(r->npages) && r->kva != NULL) {
+		kva = r->kva + (pa - r->pa);
+		p = NULL;
+	} else if (was_user && (r == NULL || pa >= r->pa + ptoa(r->npages) || r->kind != XG_RUN_USER ||
+	    VPRC_WIRE_COUNT(atomic_load_int(&r->pages[0].ref_count)) == 0)) {
+		/* USER run was torn down while mapping: never insert a stale entry into xg_vm_pmaps */
+		user_died = true;
+		p = NULL;
+		kva = NULL;
+	} else {
+		p = XG_VM_PMAP_PCTRIE_LOOKUP(&xg_vm_pmaps, page);
+		if (p == NULL && XG_VM_PMAP_PCTRIE_INSERT(&xg_vm_pmaps, n) == 0) {
+			if (XG_VM_KMAP_PCTRIE_INSERT(&xg_vm_kmaps, k) == 0)
+				k = NULL;
+			p = n;
+			n = NULL;
+		}
+		if (p != NULL)
+			kva = (char *)p->kva + (pa & PAGE_MASK);
+		else
+			kva = NULL;
+	}
+	mtx_unlock(&xg_vm_mtx);
+	if (k != NULL)
+		free(k, M_XGVM);
+	if (n != NULL) {		/* raced with another mapper, a run appeared/died, or no trie node */
+		xg_vm_x_release(n->xm);
+		free(n, M_XGVM);
+		if (user_died) {
+			static volatile u_int died_logs;
+			if (atomic_fetchadd_int(&died_logs, 1) < 16)
+				printf("xegfx: vm: PHYS_TO_DMAP(0x%lx) raced with USER run destroy\n", (u_long)page);
+			return (NULL);
+		}
+		if (kva == NULL)
+			panic("xegfx: vm: no memory to record the mapping of 0x%lx", (u_long)page);
+	}
+	return (kva);
 }
 
 vm_paddr_t

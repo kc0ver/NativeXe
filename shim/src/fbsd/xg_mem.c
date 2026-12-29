@@ -7,6 +7,7 @@
 #include <sys/systm.h>
 #include <sys/kernel.h>
 #include <sys/malloc.h>
+#include <sys/proc.h>
 #include <vm/vm.h>
 #include <vm/uma.h>
 #include <machine/atomic.h>
@@ -29,8 +30,8 @@ size_t malloc_usable_size(const void *addr);
  * classes up from a context that may sleep.
  */
 #define XG_NW_CLASSES	7		/* 64 .. 4096 bytes including the header */
-#define XG_NW_CAP	512
-#define XG_NW_LOW	128
+#define XG_NW_CAP	1024
+#define XG_NW_LOW	256
 struct xg_nw_class {
 	volatile u_int	lock;
 	int		count;
@@ -177,15 +178,29 @@ void *
 (malloc)(size_t size, struct malloc_type *type, int flags)
 {
 	struct xg_hdr *h;
+	bool nw_ready = atomic_load_acq_int(&xg_nw_state) == 2;
+	bool atomic_ctx = nw_ready && curthread->td_critnest != 0;
 
 	if (size > SIZE_MAX - XG_HDR)
 		return (NULL);
-	if ((flags & M_NOWAIT) && atomic_load_acq_int(&xg_nw_state) == 2 &&
+	if (((flags & M_NOWAIT) || atomic_ctx) && nw_ready &&
 	    (h = xg_nw_take(size + XG_HDR)) != NULL) {
 		if (flags & M_ZERO)
 			memset(h, 0, size + XG_HDR);
 		h->pool = (uint32_t)xg_nw_class_of(size + XG_HDR) + 1;
+		if (atomic_ctx && (flags & M_NOWAIT) == 0) {
+			static volatile u_int crit_wait_logs;
+			if (atomic_fetchadd_int(&crit_wait_logs, 1) < 16)
+				printf("xegfx: mem: M_WAITOK malloc(%zu, %s) in critnest %d from %p (used reserve)\n",
+				    size, type ? type->ks_shortdesc : "?", curthread->td_critnest,
+				    __builtin_return_address(0));
+		}
 	} else {
+		if (atomic_ctx && (flags & M_NOWAIT)) {
+			/* Never fall through to potentially-blocking IOMalloc with preemption off. */
+			xg_nw_kick();
+			return (NULL);
+		}
 		if ((flags & M_NOWAIT) == 0 && xg_nw_state == 0)
 			xg_nw_start();
 		/* still IOMalloc for M_NOWAIT before the reserve exists and above 4 KiB */

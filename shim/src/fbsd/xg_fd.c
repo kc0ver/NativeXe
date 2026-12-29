@@ -866,10 +866,11 @@ static const struct fileops xg_fd_devfileops = {
  * it XI_OPEN with its own struct file, d_close frees it. Allocation is round robin so a late DEVFS_CLONE_FREE for
  * an old instance cannot hit a fresh one.
  */
-enum { XI_FREE, XI_LOOKUP, XI_OPENING, XI_OPEN };
+enum { XI_FREE, XI_LOOKUP, XI_OPENING, XI_OPEN, XI_CLOSING };
 struct xg_fd_inst {
 	int		xi_state;
 	int		xi_pid;		/* opener, owner of the private table */
+	int		xi_busy;	/* active ioctl/rw/poll calls on this instance */
 	struct xg_fd_cdev *xi_cdev;
 	struct file	*xi_fp;
 	int		xi_stamp;	/* ticks when a lookup reserved it */
@@ -953,19 +954,22 @@ xg_fd_inst_alloc(int slot)
 void
 xg_fd_diag(char *buf, unsigned long len)
 {
-	int st[4] = { 0 }, i, used;
+	int st[5] = { 0 }, i, used;
 	void *owner = xg_fd_lock_owner;
 	const char *where = xg_fd_lock_where;
 
 	/* lock-free on purpose: this runs while the lock may be stuck */
-	for (i = 0; i < XG_FD_NINST; i++)
-		st[xg_fd_insts[i].xi_state & 3]++;
+	for (i = 0; i < XG_FD_NINST; i++) {
+		int s = xg_fd_insts[i].xi_state;
+		if (s >= 0 && s < 5)
+			st[s]++;
+	}
 	used = XG_FD_NINST - st[XI_FREE];
 	if (used > (int)xg_fd_lock_peak)
 		xg_fd_lock_peak = used;
-	snprintf(buf, len, "free %d lookup %d opening %d open %d peak %u of %d recycled %u; lock %s%s%s %lld ticks",
-	    st[XI_FREE], st[XI_LOOKUP], st[XI_OPENING], st[XI_OPEN], xg_fd_lock_peak, XG_FD_NINST, xg_fd_inst_recycled,
-	    owner ? "held at " : "free", owner && where ? where : "", owner ? " for" : "",
+	snprintf(buf, len, "free %d lookup %d opening %d open %d closing %d peak %u of %d recycled %u; lock %s%s%s %lld ticks",
+	    st[XI_FREE], st[XI_LOOKUP], st[XI_OPENING], st[XI_OPEN], st[XI_CLOSING], xg_fd_lock_peak, XG_FD_NINST,
+	    xg_fd_inst_recycled, owner ? "held at " : "free", owner && where ? where : "", owner ? " for" : "",
 	    owner ? (long long)(ticks - xg_fd_lock_since) : 0LL);
 }
 
@@ -1083,6 +1087,21 @@ xg_fd_dev_open(int inst, int fflags)
 	return (0);
 }
 
+extern struct fileops linuxfileops;
+int (*xg_fd_map_ioctl)(void *lfile, void *key, unsigned long cmd, void *data);
+void (*xg_fd_map_close)(void *key);
+void (*xg_fd_map_post_close)(void);
+
+static void
+xg_fd_inst_fput(int inst, struct file *fp, struct thread *td)
+{
+	fdrop(fp, td);
+	xg_fd_lock();
+	if (--xg_fd_insts[inst].xi_busy == 0 && xg_fd_insts[inst].xi_state == XI_CLOSING)
+		wakeup(&xg_fd_insts[inst]);
+	xg_fd_unlock();
+}
+
 int
 xg_fd_dev_close(int inst)
 {
@@ -1101,6 +1120,10 @@ xg_fd_dev_close(int inst)
 		xg_fd_unlock();
 		return (0);
 	}
+	/* Block new ioctl/rw/poll calls and drain in-flight ones before tearing down mappings. */
+	xi->xi_state = XI_CLOSING;
+	while (xi->xi_busy > 0)
+		msleep(xi, &xg_fd_mtx, 0, "xgfdcl", hz / 20 + 1);
 	fp = xi->xi_fp;
 	xc = xi->xi_cdev;
 	t = xg_fd_tbl_find(xi->xi_pid);
@@ -1116,6 +1139,8 @@ xg_fd_dev_close(int inst)
 	if (xg_fd_map_close != NULL)
 		xg_fd_map_close(fp);
 	error = fdrop(fp, td);
+	if (xg_fd_map_post_close != NULL)
+		xg_fd_map_post_close();
 	if (dead != NULL)
 		xg_fd_tbl_close(dead, td);
 	xg_fd_cdev_rele(xc);
@@ -1130,8 +1155,10 @@ xg_fd_inst_fget(int inst, struct file **fpp)
 	if (inst < 0 || inst >= XG_FD_NINST)
 		return (EBADF);
 	xg_fd_lock();
-	if (xg_fd_insts[inst].xi_state == XI_OPEN && fhold(xg_fd_insts[inst].xi_fp))
+	if (xg_fd_insts[inst].xi_state == XI_OPEN && fhold(xg_fd_insts[inst].xi_fp)) {
 		fp = xg_fd_insts[inst].xi_fp;
+		xg_fd_insts[inst].xi_busy++;
+	}
 	xg_fd_unlock();
 	if (fp == NULL)
 		return (EBADF);
@@ -1168,9 +1195,6 @@ xg_fd_sync_nonblock(struct file *fp, int nonblock)
  * libdrm ABI). The drm glue sets these; it gets the LinuxKPI file and uses the FreeBSD file only as a key.
  * Unlike mmap(2), a mapping ends when its node is closed (Mesa keeps the node open while it maps).
  */
-extern struct fileops linuxfileops;
-int (*xg_fd_map_ioctl)(void *lfile, void *key, unsigned long cmd, void *data);
-void (*xg_fd_map_close)(void *key);
 
 int
 xg_fd_dev_ioctl(int inst, unsigned long cmd, void *data, int fflags)
@@ -1181,12 +1205,12 @@ xg_fd_dev_ioctl(int inst, unsigned long cmd, void *data, int fflags)
 
 	if (xg_fd_inst_fget(inst, &fp) != 0)
 		return (ENXIO);
-	/* group 'N', plus DRM_IOCTL_GET_PCIINFO ('d' 0x15), which drm-kmod declares but does not implement */
-	if ((IOCGROUP(cmd) == 'N' || (IOCGROUP(cmd) == 'd' && (cmd & 0xff) == 0x15)) && xg_fd_map_ioctl != NULL &&
-	    fp->f_ops == &linuxfileops) {
+	/* group 'N', DRM_IOCTL_GET_PCIINFO ('d' 0x15), and DRM_IOCTL_GEM_CLOSE ('d' 0x09, for sync userptr flush) */
+	if ((IOCGROUP(cmd) == 'N' || (IOCGROUP(cmd) == 'd' && ((cmd & 0xff) == 0x15 || (cmd & 0xff) == 0x09))) &&
+	    xg_fd_map_ioctl != NULL && fp->f_ops == &linuxfileops) {
 		error = xg_fd_map_ioctl(fp->f_data, fp, cmd, data);
 		if (error != ENOTTY) {
-			fdrop(fp, td);
+			xg_fd_inst_fput(inst, fp, td);
 			return (error);
 		}
 	}
@@ -1195,7 +1219,7 @@ xg_fd_dev_ioctl(int inst, unsigned long cmd, void *data, int fflags)
 	else
 		xg_fd_sync_nonblock(fp, (fflags & FNONBLOCK) != 0);
 	error = fo_ioctl(fp, cmd, data, td->td_ucred, td);
-	fdrop(fp, td);
+	xg_fd_inst_fput(inst, fp, td);
 	return (error);
 }
 
@@ -1229,7 +1253,7 @@ xg_fd_dev_rw(int inst, int write, unsigned long long uaddr, unsigned long len, l
 		error = fo_read(fp, &uio, td->td_ucred, 0, td);
 	*done = len - uio.uio_resid;
 	*offset = uio.uio_offset;
-	fdrop(fp, td);
+	xg_fd_inst_fput(inst, fp, td);
 	return (error);
 }
 
@@ -1249,7 +1273,7 @@ xg_fd_dev_poll(int inst, int which)
 	else
 		events = POLLPRI | POLLRDBAND;
 	revents = fo_poll(fp, events, td->td_ucred, td);
-	fdrop(fp, td);
+	xg_fd_inst_fput(inst, fp, td);
 	return ((revents & (events | POLLHUP | POLLERR | POLLNVAL)) != 0);
 }
 
