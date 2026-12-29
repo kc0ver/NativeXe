@@ -462,6 +462,19 @@ void test_render_invariants()
     check(w_cdf.pipe_control == 2 && w_cdf.pc_rt_tile == 1 && w_cdf.pc_tex_inv == 1 && w_cdf.pc_heavy_flush == 0,
           "M4-T2 R2 guard: NX_CMD_DRAW_COLOR_ONLY_FLUSH emits light color flush only");
 
+    /* 6b) Self-aliased texture rejected without NX_CMD_DRAW_ALLOW_SELF_READ, allowed with it */
+    nx_cmd_reset(cb);
+    d.indices = {};
+    d.sampled_textures[0] = d.rt;
+    d.texture_bti[0] = 1;
+    d.batch_flags = NX_CMD_DRAW_NO_FABRIC_FLUSH;
+    check(nx_cmd_render_draw(cb, &d) == -ENOTSUP, "self-aliased texture rejected without ALLOW_SELF_READ");
+    nx_cmd_reset(cb);
+    d.batch_flags = NX_CMD_DRAW_NO_FABRIC_FLUSH | NX_CMD_DRAW_ALLOW_SELF_READ;
+    check(nx_cmd_render_draw(cb, &d) == 0, "self-aliased texture allowed with NX_CMD_DRAW_ALLOW_SELF_READ");
+    d.sampled_textures[0] = {};
+    d.texture_bti[0] = 0;
+
     /* 6) Invalid inputs rejected */
     nx_cmd_reset(cb);
     d.rt.addr = 0x400004ull; /* misaligned */

@@ -1351,3 +1351,112 @@ extern "C" int nx_compile(nx_air_stage stage, const nx_devinfo *dev, struct nir_
 #endif
     return 0;
 }
+
+namespace {
+
+bool nx_nir_is_frag_coord_comp(nir_def *def, unsigned want_comp, unsigned cur_comp, unsigned depth = 0)
+{
+    if (!def || depth > 10 || cur_comp >= 4u)
+        return false;
+    nir_instr *in = nir_def_instr(def);
+    if (in->type == nir_instr_type_intrinsic) {
+        const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(in);
+        return intr->intrinsic == nir_intrinsic_load_frag_coord && cur_comp == want_comp;
+    }
+    if (in->type == nir_instr_type_alu) {
+        const nir_alu_instr *alu = nir_instr_as_alu(in);
+        switch (alu->op) {
+        case nir_op_mov:
+        case nir_op_f2u32:
+        case nir_op_f2i32:
+        case nir_op_f2u16:
+        case nir_op_f2i16:
+        case nir_op_u2u32:
+        case nir_op_i2i32:
+        case nir_op_ffloor:
+        case nir_op_ftrunc:
+            return nx_nir_is_frag_coord_comp(alu->src[0].src.ssa, want_comp,
+                                             alu->src[0].swizzle[cur_comp], depth + 1);
+        case nir_op_vec2:
+        case nir_op_vec3:
+        case nir_op_vec4:
+            if (cur_comp < nir_op_infos[alu->op].num_inputs)
+                return nx_nir_is_frag_coord_comp(alu->src[cur_comp].src.ssa, want_comp,
+                                                 alu->src[cur_comp].swizzle[0], depth + 1);
+            return false;
+        default:
+            return false;
+        }
+    }
+    return false;
+}
+
+bool nx_nir_is_zero_const(nir_def *def)
+{
+    if (!def || nir_def_instr(def)->type != nir_instr_type_load_const)
+        return false;
+    const nir_load_const_instr *lc = nir_instr_as_load_const(nir_def_instr(def));
+    return lc->value[0].u64 == 0;
+}
+
+} // namespace
+
+extern "C" void nx_nir_analyze_fs_tex(struct nir_shader *nir,
+                                      uint64_t *out_self_pixel_mask,
+                                      uint64_t *out_txf_only_mask)
+{
+    if (out_self_pixel_mask) *out_self_pixel_mask = 0;
+    if (out_txf_only_mask) *out_txf_only_mask = 0;
+    if (!nir || nir->info.stage != MESA_SHADER_FRAGMENT)
+        return;
+
+    nir_lower_vars_to_ssa(nir);
+    for (int iter = 0; iter < 4; iter++) {
+        bool progress = false;
+        progress |= nir_opt_constant_folding(nir);
+        progress |= nir_opt_dead_cf(nir);
+        progress |= nir_opt_dce(nir);
+        if (!progress)
+            break;
+    }
+
+    uint64_t seen = 0;
+    uint64_t self_ok = ~0ull;
+    uint64_t txf_only = ~0ull;
+    nir_foreach_function_impl(impl, nir) {
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+                if (instr->type != nir_instr_type_tex)
+                    continue;
+                nir_tex_instr *tex = nir_instr_as_tex(instr);
+                if (tex->op == nir_texop_txs || tex->op == nir_texop_query_levels)
+                    continue;
+                const unsigned slot = tex->texture_index;
+                if (slot >= 64u)
+                    continue;
+                const uint64_t bit = 1ull << slot;
+                seen |= bit;
+                if (tex->op != nir_texop_txf) {
+                    txf_only &= ~bit;
+                    self_ok &= ~bit;
+                    continue;
+                }
+                const bool has_offset = nir_tex_instr_src_index(tex, nir_tex_src_offset) >= 0 ||
+                                        nir_tex_instr_src_index(tex, nir_tex_src_texture_offset) >= 0 ||
+                                        nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0;
+                const int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+                const int li = nir_tex_instr_src_index(tex, nir_tex_src_lod);
+                const bool dim_ok = tex->sampler_dim == GLSL_SAMPLER_DIM_2D && !tex->is_array &&
+                                    tex->coord_components == 2 && !has_offset;
+                const bool coord_ok = dim_ok && ci >= 0 &&
+                    nx_nir_is_frag_coord_comp(tex->src[ci].src.ssa, 0, 0) &&
+                    nx_nir_is_frag_coord_comp(tex->src[ci].src.ssa, 1, 1);
+                const bool lod_ok = (li < 0) || nx_nir_is_zero_const(tex->src[li].src.ssa);
+                if (!coord_ok || !lod_ok)
+                    self_ok &= ~bit;
+            }
+        }
+    }
+    if (out_self_pixel_mask) *out_self_pixel_mask = self_ok & seen;
+    if (out_txf_only_mask) *out_txf_only_mask = txf_only & seen;
+}

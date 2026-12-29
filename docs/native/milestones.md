@@ -54,13 +54,16 @@
   4. **根治 `SecurityAgent` 及全系统放行兼容性**（已完成）：修复 `NXDevice.registryID` 硬编码 `0x7d51` 导致 `VFX` 调用 `MTLCopyDeviceForRegistryID` 返回 `nil` 触发 UAF `SIGSEGV`，补齐 `NXTexture setPurgeableState:` / `resourceOptions` 移位消除 `RenderBox precondition failure`，并修复 `NXProtocolStub` 误拦截 `originalObject`/`baseObject` 与 `vendorName` 缺失引发的 `AppleMetalOpenGLRenderer` (`CGLQueryRendererInfo`) 崩溃。
 - **验收（PASS，2026-12-29 真机）**：新 `XeGfx.kext`（UUID `80B8EEE0-796F-39C9-A30C-B83A74235A5F`）+ 新 `NXMTLDriver.bundle`（默认 timeline syncobj）在 `/Library/GPUBundles/nvmtl-allow.txt = !*` 全系统放行状态下成功登录并稳定运行，`SecurityAgent` 与 25+ 系统/用户进程零崩溃、零 kernel panic，`debug.nvaccel_iop_zc_flips` 100% 零拷贝翻页。
 
-#### 主线 2：全桌面 60fps 定量归因与通用内存架构重构（紧随主线 1）
+#### 主线 2：全桌面 60fps 定量归因与通用内存架构重构 — **已完结（2026-12-30）**
 - **目标**：解决打开 App 菜单、顶部控制中心及常规应用交互掉帧，消除进程名特判，让所有 Metal 客户端共享同一套高效内存与同步模型。
-- **核心任务**：
-  1. **16.6 ms 帧预算定量拆解**：对“打开 App 菜单 / 控制中心 / 窗口拖动”采样每一毫秒开销（未加速客户端 CPU `recopy` vs 毛玻璃多 pass GPU 渲染 vs 着色器首帧编译 vs GPU 频率与提交等待）。
-  2. **去除进程名特判**：移除 `NXTexture.mm` 中 `strcmp(me, "WindowServer") == 0` 等单进程特判，为所有 GPU 客户端统一 `IOSurface` 缓存、BO 复用池与 `flink` 跨进程零拷贝路径，消除任何应用的 `GEM_USERPTR` / `MUNMAP` 抖动。
-  3. **管线与带宽优化**：基于实测数据优化毛玻璃/合成带宽（增量 `3DSTATE_*` 逐包验证、Tile4 颜色表面与异步 `BLT`/timeline 流水线、动态 SLPC 频率策略）。
-- **验收**：打开 App 菜单、顶部控制中心与常规桌面操作稳定 60 fps，无明显 CPU `recopy` 尖峰。
+- **核心交付**：
+  1. **16.6 ms 帧预算定量拆解与瓶颈根治（4 轮真机数据驱动）**：先后定位并消除 ① CPU 主线程大表面 `recopy`（`2.5–5.8 ms`）、② `Spotlight` `bo_pool` 逐出与 `MUNMAP` 抖动（`2,215` 次）、③ 逐 draw `VF` cache `CS_STALL` 与同步编译阻塞、④ 客户端离屏 render pass 同步 `commitAndWaitUntilSubmitted` + 空 compute encoder 失败、⑤ `WindowServer` 自采样 `copyPs`（控制中心高达 `30.9` 次 / `31.6M` Linear→Tile4 像素拷贝 + ~60 次管线停顿）。
+  2. **彻底去除进程名特判，统一通用内存与同步架构**：全仓移除 `strcmp(me, "WindowServer") == 0`；所有进程统一共享 `rtSurfCache`（64 项 / 384 MiB，自动将动态 `>= 2 MiB` 可读写 `noTag` 表面经 `mach_vm_region_recurse` 校验后晋升为零拷贝）、`NXVramTag` (`NXV2`，Render/Blit 写端共发) + `flink` 跨进程零拷贝、`bo_pool`（1024 项 / 256 MiB）、`NoCopy` 缓冲 `mach_vm_region_recurse` 页表分类与 `'XGDR'` selector 1 能力探测激活 `NXCaPacing`。
+  3. **零拷贝原位自读（Attachment Feedback Loop）与轻量 flush**：新增 `nx_nir_analyze_fs_tex()`（不改 `NXSC-v5` 磁盘缓存）证明 1:1 `txf(uint2/int2(gl_FragCoord.xy), 0)` 自读、`NX_CMD_DRAW_ALLOW_SELF_READ` 与 `64×64` `flushDirtyRow` 按需最小 `RT+Tile+CS_STALL + TexInv`（`nx_cmd_render_color_flush` / `NX_CMD_DRAW_COLOR_ONLY_FLUSH`）；邻域采样保留 8 槽多 RT LRU 懒快照 + 像素级前瞻合并回退（`/Library/XeGfx/nodirectselfread` 等热开关支持 1 秒 A/B 切换）。
+- **验收（PASS，2026-12-30 真机）**：
+  - `WindowServer[15778]` 控制中心 + 蓝牙分菜单 `wait-top avg_wait` 从 `15.0–20.2 ms`（R3 `9.75–11.07 ms`）降至 **`4.49–6.39 ms`**，`batch-stat avg` 降至 **`3.93–5.71 ms`（`max 9.5–12.3 ms < 16.6 ms`）**，`copyPs` 从 `30.9 (31.6M px)` 归零为 **`cp=0.0 (0.0M px), dir=29.0–37.9`（`1893/1893` 100% 命中）**；
+  - 静默稳态 `wait-top 3.35–3.40 ms`、`batch-stat 3.06–4.44 ms`；窗口拖动 `3.06–3.71 ms`；`WindowServer %CPU` 从 `96.5%` 降至 **`7.8%`**；
+  - `rtSurfCache` 命中率 **`99.6%`**（`upF=0.0`），`Spotlight` / `iconservicesagent` `evict/munmap = 0`，`zcflip` `78,521 / 78,521`（100%，`fail=0`），18/18 离线与真机单测全绿。
 
 #### 主线 3：Metal 2 × Xe-LPG+ 硬件规格系统盘点与自动化回归
 - **目标**：停止按单应用症状救火，按规范一次扫清剩余渲染/编译瑕疵并防回归。

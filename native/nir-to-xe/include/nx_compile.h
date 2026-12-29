@@ -127,6 +127,15 @@ const struct nir_shader_compiler_options *nx_compile_nir_options(nx_air_stage st
 int nx_compile(nx_air_stage stage, const nx_devinfo *dev, struct nir_shader *nir,
                nx_shader_bin *out, char *err, size_t errlen);
 
+/* 分析片段着色器 NIR 中各纹理槽（0..63）的采样模式（会在 nir 上执行轻量 SSA 与死分支清理，
+ * 调用方须在 nx_compile 之后、nx_nir_destroy 之前调用，不改变 nx_shader_bin 或磁盘缓存）：
+ * - *out_self_pixel_mask: bit s=1 表示槽 s 至少被读一次，且所有像素读取均为
+ *   2D 非数组 txf(uint2/int2(gl_FragCoord.xy), lod=0) 且无偏移（严格 1:1 原位像素自读）。
+ * - *out_txf_only_mask:   bit s=1 表示槽 s 至少被读一次，且全部为 txf（不使用 sampler）。 */
+void nx_nir_analyze_fs_tex(struct nir_shader *nir,
+                           uint64_t *out_self_pixel_mask,
+                           uint64_t *out_txf_only_mask);
+
 /* M0 自测 shader：每个 invocation 从 InlineData 读入/输出指针，把 64 个 dword
  * 从输入 buffer 复制到输出 buffer。调用方用 nx_nir_destroy 释放。 */
 int nx_build_m0_fill_shader(const nx_devinfo *dev, struct nir_shader **out,

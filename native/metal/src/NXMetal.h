@@ -377,6 +377,8 @@ void nx_tile4_copy_tiled_to_linear(uint8_t *dstLin, uint32_t dstPitch,
     MTLPixelFormat _depthFormat;
     MTLPixelFormat _stencilFormat;
     NSString *_label;
+    uint64_t _fsSelfPixelTexMask; /* bit s=1: 槽 s 仅执行 txf(uint2(gl_FragCoord.xy), 0) 严格 1:1 自读 */
+    uint64_t _fsTxfOnlyTexMask;   /* bit s=1: 槽 s 仅使用 txf（无 sampler） */
     BOOL _compiled;
 }
 - (int)nx_compileWithError:(NSError **)err;
@@ -418,6 +420,7 @@ typedef struct nx_mtl_draw {
     float depthMinBound;
     float depthMaxBound;
     BOOL barrierBefore;
+    BOOL texBarrierBefore;
     float blendColor[4];
 } nx_mtl_draw;
 
@@ -467,6 +470,7 @@ typedef struct nx_mtl_draw {
     unsigned _numDraws;
     NXTexture *_snapshotUsed;
     BOOL _pendingBarrier;
+    BOOL _pendingTexBarrier;
     BOOL _ended;
     NSString *_label;
 }
@@ -494,6 +498,7 @@ struct nx_render_async_wait {
     uint32_t copy_draws;
     uint32_t copy_kpix;
     uint32_t copy_skips;
+    uint32_t direct_self_reads;
     uint32_t rt_sc_draws;
     uint32_t rt_tot_draws;
     char top_ps[48];
@@ -528,6 +533,7 @@ struct nx_render_batch {
     uint32_t copy_draws;
     uint32_t copy_kpix;
     uint32_t copy_skips;
+    uint32_t direct_self_reads;
     uint32_t rt_sc_draws;
     uint32_t rt_tot_draws;
     const char *ps_names[8];

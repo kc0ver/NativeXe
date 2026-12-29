@@ -109,6 +109,11 @@ fragment float4 fs_self_add(TexVOut in [[stage_in]], texture2d<float> t [[textur
                             constant float4 &delta [[buffer(0)]]) {
     return t.read(uint2(in.pos.xy)) + delta;
 }
+fragment float4 fs_neighbor_read(TexVOut in [[stage_in]], texture2d<float> t [[texture(0)]]) {
+    uint2 p = uint2(in.pos.xy);
+    uint2 q = uint2(p.x + 1u < t.get_width() ? p.x + 1u : p.x, p.y);
+    return t.read(q);
+}
 )";
 
 struct Vtx { float x, y, r, g, b, a; };
@@ -614,6 +619,116 @@ int main(void)
                           near_px(px[48 * 64 + 10], 51, 51, 51) &&
                           near_px(px[48 * 64 + 48], 0, 0, 153);
             check(okCoal, "R3: coalesced quadrants + overlapping second-pass reads_target all match exact colors");
+
+            /* 10) Round 4: direct in-place self-read chain (20x overlapping on Tile4 + Linear IOSurface + mixed neighbor fallback) */
+            {
+                const uint32_t DW = 256, DH = 128;
+                MTLTextureDescriptor *dDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                                 width:DW height:DH mipmapped:NO];
+                dDesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+                dDesc.storageMode = MTLStorageModeShared;
+
+                /* 10a) 20x overlapping direct self-read on Tile4 RT (+8/255 R, +4/255 G per pass -> R=160, G=80, B=32) */
+                id<MTLTexture> tileRT = [devA newTextureWithDescriptor:dDesc];
+                id<MTLCommandBuffer> cbT = [qA commandBuffer];
+                MTLRenderPassDescriptor *rpT = [MTLRenderPassDescriptor new];
+                rpT.colorAttachments[0].texture = tileRT;
+                rpT.colorAttachments[0].loadAction = MTLLoadActionClear;
+                rpT.colorAttachments[0].storeAction = MTLStoreActionStore;
+                rpT.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 32.0 / 255.0, 1.0);
+                id<MTLRenderCommandEncoder> encT = [cbT renderCommandEncoderWithDescriptor:rpT];
+                [encT setRenderPipelineState:selfPS];
+                [encT setFragmentTexture:tileRT atIndex:0];
+                float stepD[4] = { 8.0f / 255.0f, 4.0f / 255.0f, 0.0f, 0.0f };
+                [encT setFragmentBytes:stepD length:sizeof(stepD) atIndex:0];
+                for (int pass = 0; pass < 20; pass++) {
+                    [encT textureBarrier];
+                    [encT drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                }
+                [encT endEncoding];
+                [cbT commit];
+                [cbT waitUntilCompleted];
+                check(cbT.status == MTLCommandBufferStatusCompleted, "R4: 20x direct self-read chain on Tile4 RT completed");
+                uint32_t *dpx = (uint32_t *)calloc(DW * DH, sizeof(uint32_t));
+                [tileRT getBytes:dpx bytesPerRow:DW * 4 fromRegion:MTLRegionMake2D(0, 0, DW, DH) mipmapLevel:0];
+                int badT = 0;
+                for (uint32_t i = 0; i < DW * DH; i++)
+                    if (!near_px(dpx[i], 160, 80, 32)) badT++;
+                check(badT == 0, "R4: 20x direct self-read chain on Tile4 RT exact across all 32768 pixels");
+
+                /* 10b) 20x overlapping direct self-read on Linear IOSurface RT (rt_t=0, matching WindowServer backbuffer) */
+                IOSurfaceRef linSurf = create_bgra_surface(DW, DH);
+                id<MTLTexture> linRT = [devA newTextureWithDescriptor:dDesc iosurface:linSurf plane:0];
+                id<MTLCommandBuffer> cbL = [qA commandBuffer];
+                MTLRenderPassDescriptor *rpL = [MTLRenderPassDescriptor new];
+                rpL.colorAttachments[0].texture = linRT;
+                rpL.colorAttachments[0].loadAction = MTLLoadActionClear;
+                rpL.colorAttachments[0].storeAction = MTLStoreActionStore;
+                rpL.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 32.0 / 255.0, 1.0);
+                id<MTLRenderCommandEncoder> encL = [cbL renderCommandEncoderWithDescriptor:rpL];
+                [encL setRenderPipelineState:selfPS];
+                [encL setFragmentTexture:linRT atIndex:0];
+                [encL setFragmentBytes:stepD length:sizeof(stepD) atIndex:0];
+                for (int pass = 0; pass < 20; pass++) {
+                    [encL memoryBarrierWithScope:MTLBarrierScopeRenderTargets
+                                     afterStages:MTLRenderStageFragment
+                                    beforeStages:MTLRenderStageFragment];
+                    [encL drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                }
+                [encL endEncoding];
+                [cbL commit];
+                [cbL waitUntilCompleted];
+                check(cbL.status == MTLCommandBufferStatusCompleted, "R4: 20x direct self-read chain on Linear IOSurface RT completed");
+                memset(dpx, 0, DW * DH * sizeof(uint32_t));
+                [linRT getBytes:dpx bytesPerRow:DW * 4 fromRegion:MTLRegionMake2D(0, 0, DW, DH) mipmapLevel:0];
+                int badL = 0;
+                for (uint32_t i = 0; i < DW * DH; i++)
+                    if (!near_px(dpx[i], 160, 80, 32)) badL++;
+                check(badL == 0, "R4: 20x direct self-read chain on Linear IOSurface RT exact across all 32768 pixels");
+                linRT = nil;
+                CFRelease(linSurf);
+
+                /* 10c) Mixed direct self-read followed by neighbor-read (copyPs fallback) in the SAME encoder */
+                MTLRenderPipelineDescriptor *nbDesc = [MTLRenderPipelineDescriptor new];
+                nbDesc.vertexFunction = [libA newFunctionWithName:@"vs_fsq"];
+                nbDesc.fragmentFunction = [libA newFunctionWithName:@"fs_neighbor_read"];
+                nbDesc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+                id<MTLRenderPipelineState> nbPS = [devA newRenderPipelineStateWithDescriptor:nbDesc error:&err];
+                check(nbPS != nil, "R4: compile neighbor-read pipeline");
+                id<MTLTexture> mixRT = [devA newTextureWithDescriptor:dDesc];
+                id<MTLCommandBuffer> cbM = [qA commandBuffer];
+                MTLRenderPassDescriptor *rpM = [MTLRenderPassDescriptor new];
+                rpM.colorAttachments[0].texture = mixRT;
+                rpM.colorAttachments[0].loadAction = MTLLoadActionClear;
+                rpM.colorAttachments[0].storeAction = MTLStoreActionStore;
+                rpM.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.2, 1.0);
+                id<MTLRenderCommandEncoder> encM = [cbM renderCommandEncoderWithDescriptor:rpM];
+                /* Direct self-read adds R=+0.6 only on right half x=[128..256) */
+                [encM setRenderPipelineState:selfPS];
+                [encM setFragmentTexture:mixRT atIndex:0];
+                float addR[4] = { 0.6f, 0.0f, 0.0f, 0.0f };
+                [encM setFragmentBytes:addR length:sizeof(addR) atIndex:0];
+                [encM setScissorRect:(MTLScissorRect){ 128, 0, 128, DH }];
+                [encM textureBarrier];
+                [encM drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                /* Neighbor-read shifts x+1 into x across full width (MUST use copyPs and see R=0.6 at x=127!) */
+                [encM setRenderPipelineState:nbPS];
+                [encM setFragmentTexture:mixRT atIndex:0];
+                [encM setScissorRect:(MTLScissorRect){ 0, 0, DW, DH }];
+                [encM drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                [encM endEncoding];
+                [cbM commit];
+                [cbM waitUntilCompleted];
+                check(cbM.status == MTLCommandBufferStatusCompleted, "R4: mixed direct self-read + neighbor-read fallback completed");
+                memset(dpx, 0, DW * DH * sizeof(uint32_t));
+                [mixRT getBytes:dpx bytesPerRow:DW * 4 fromRegion:MTLRegionMake2D(0, 0, DW, DH) mipmapLevel:0];
+                /* x=126 reads old x=127 (R=0, B=51); x=127 reads old x=128 (R=153, B=51); x=200 reads old x=201 (R=153, B=51) */
+                bool okMix = near_px(dpx[64 * DW + 126], 0, 0, 51) &&
+                             near_px(dpx[64 * DW + 127], 153, 0, 51) &&
+                             near_px(dpx[64 * DW + 200], 153, 0, 51);
+                check(okMix, "R4: mixed direct self-read -> neighbor-read (copyPs) sees exact boundary shift");
+                free(dpx);
+            }
         }
 
         CFRelease(surf);

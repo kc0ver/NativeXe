@@ -360,6 +360,7 @@ typedef struct nx_cmd_index_buffer {
 #define NX_CMD_DRAW_SKIP_URB_ALLOC     (1u << 4) /* 批内 VS urb_entry_size 与上一笔相同：跳过重复的 3DSTATE_URB_ALLOC_* */
 #define NX_CMD_DRAW_SKIP_VF_STALL      (1u << 5) /* 跳过每 draw 的 VF cache CS stall（VF/L3RO invalidate 已在批首 SBA 后及 render_barrier 发射） */
 #define NX_CMD_DRAW_COLOR_ONLY_FLUSH   (1u << 6) /* 仅刷新 Color RT + TileCache 并失效 texture cache（无 Depth/HDC/Untyped/DC，对齐 ANV COLOR_ATTACHMENT_WRITE） */
+#define NX_CMD_DRAW_ALLOW_SELF_READ    (1u << 7) /* 显式允许颜色 RT 与采样纹理同址（1:1 原位自读反馈环） */
 
 typedef struct nx_cmd_draw_3d {
     const nx_cmd_state_mem *state;

@@ -86,22 +86,22 @@
 
 ---
 
-## 6. 主线 2（全桌面 60fps 与通用内存架构，进行中）
+## 6. 主线 2 完结沉淀（全桌面 60fps 与通用内存架构，2026-12-30 结项）
 
-### 6.1 Round 1 实测教训与已验证收益（2026-12-29 真机）
+### 6.1 Round 1–4 实测教训与已验证收益（2026-12-29 – 2026-12-30 真机）
 - **只读 `mmap` 不可走可写 `GEM_USERPTR`**：`WindowServer` 会将只读资产映射（`VM_PROT_READ`，不含 `VM_PROT_WRITE`）传入 `newBufferWithBytesNoCopy:`；仅用 `mincore()` 检查驻留会导致内核 `xg_vm_x_hold_user` 调用 `IOMemoryDescriptor::prepare(kIODirectionInOut)` 返回 `KERN_PROTECTION_FAILURE (0x2)` 并触发 `EXECBUFFER2: EFAULT`（黑屏仅见鼠标）。现改为经 `mach_vm_region_recurse` 分类：只读页走一次性 WB 拷贝（`_hostImmutable=YES`，0 `memcmp`、0 `EFAULT`），仅可写匿名非 external-pager / 非 COW 页走 `GEM_USERPTR`。
-- **跨进程 `flink` 共享与释放顺序**：`NXVramTag` 升级为 `NXV2`（去除了 `tag.seed == curSeed` 门控并携带 `surface_id`/`offset`）；所有非 `_wsKernelWaits` 写端共享发布路径，所有 `ShaderRead` 读端无视 24 MiB 门槛优先 `flink` 命中（`fmiss=4947/0/0`，`metaMiss=0, openFail=0`）。`NXSurfaceBO dealloc` 必须在 `_waitQueue` 上先完成 `nx_bo_free`（含内核 sync userptr flush）再 `CFRelease(surf)`，防止跨进程 `IOSurface` 提前释放。
-- **去进程名特判与 CPU/编码收益**：彻底移除 `NXTexture.mm`/`NXCommandBuffer.mm`/`NXCaPacing.mm` 中全部 `strcmp(me, "WindowServer") == 0` 特判；`WindowServer` `enc` 从 `2.9–7.2 ms`（启动 `80–123 ms`）降至 **`0.12–0.56 ms`**（启动 `0.61 ms`），`%CPU` 从 `96.5%` 降至 `15.4%–42.6%`，`iconservicesagent` `exec` 从 `1.60 ms` 降至 `0.55 ms`（`upF=0.0`）。
-- **Round 2–3 实测进展与定位到的头号残留瓶颈（2026-12-30 真机）**：
-  1. **动态无 tag 大表面零拷贝提升 + `Spotlight` VM 抖动归零**：`rtSurfCache` 扩至 `64 项 / 384 MiB` 且自动将动态 `>= 2 MiB` 可读写 `noTag` 表面（经 `mach_vm_region_recurse` 校验）提升入 `rtSurfCache`（命中率 `98.3%–98.9%`、`upF=0.0`、`shm-slow=0`），彻底消除主线程 `2.5–5.8 ms` CPU `recopy`；拖动窗口已基本无卡顿（`batch-stat avg=3.7–4.9 ms, wait=1.8–2.4 ms`）。
-  2. **`bo_pool` 上限与空 compute encoder 修复**：`kNxBoPoolMaxCount` 从 `256` 扩至 `1024`，`Spotlight` `evict/munmap` 从 `2,215` 降至 `0`；0-dispatch `NXComputeCommandEncoder` 改为合法 Metal 2 no-op（消除 `Spotlight` 25 次命令缓冲失败）；非合成器客户端纯内部渲染 pass 的 `commitAndWaitUntilSubmitted` 仅等到 `Scheduled`（配合 `-[NXDevice nx_drainAllQueues]` 保障 `getBytes:` 同步），App 窗口弹出与图标出现提速。
-  3. **轻量化快照 flush + 8 槽多 RT LRU + 前瞻合并基础设施**：新增 `nx_cmd_render_color_flush`（仅 `RT+Tile+CS_STALL + TexInv`）、`NX_CMD_DRAW_COLOR_ONLY_FLUSH`、修正 BLT 默认 MOCS `9<<1`，并将 `nx_render_batch` 升为 8 槽 `snaps[8]`。
-  4. **Round 4 头号目标（控制中心及蓝牙分菜单掉帧根因）**：实测打开控制中心/蓝牙分菜单时 `ControlCenter` 本身提交极少（`<200` 批、0 `shm-stat`），全部掉帧集中在 `WindowServer` 合成器：`wait-top avg_wait=9.8–11.1 ms`、`batch-stat q=6.7–9.0 ms + wait=3.6–3.9 ms`（总 `11–13 ms`，峰值 `22–25 ms`），且即使静默稳态也有 `cp=8.0 (14.3M px)`、控制中心时高达 **`cp=28–31 (24–32M px)`、`sc=1339/1339`（100% 带 scissor）、`sk=0.0`（前瞻合并 0 命中）**。全部 `rd=1` 管线均为 `fixed_frag_lph_cph` 的 `*Bvcm*` 变体（绑定 `t0=RT` + `t3` 采样纹理），且单次 `copyPs` 拷贝达 `1.0–1.8M px` 线性→Tile4 像素并触发 2× `CS_STALL` 管线排空。Round 4 将定量拆解 `t0` 采样模式并攻克自采样快照拷贝/停顿开销。
+- **跨进程 `flink` 共享与释放顺序**：`NXVramTag` 升级为 `NXV2`（去除了 `tag.seed == curSeed` 门控并携带 `surface_id`/`offset`）；所有非 `_wsKernelWaits` 写端（Render + Blit）共享发布路径，所有 `ShaderRead` 读端无视 24 MiB 门槛优先 `flink` 命中（`fmiss=4947/0/0`，`metaMiss=0, openFail=0`）。`NXSurfaceBO dealloc` 必须在 `_waitQueue` 上先完成 `nx_bo_free`（含内核 sync userptr flush）再 `CFRelease(surf)`，防止跨进程 `IOSurface` 提前释放。
+- **去进程名特判与动态大表面零拷贝晋升**：彻底移除全仓 `strcmp(me, "WindowServer") == 0` 特判；`rtSurfCache` 扩至 `64 项 / 384 MiB` 并自动将动态 `>= 2 MiB` 可读写 `noTag` 表面晋升入 `rtSurfCache`（命中率 **`99.6%`**、`upF=0.0`、`shm-slow=0`），彻底消除主线程 `2.5–5.8 ms` CPU `recopy`；`kNxBoPoolMaxCount` 扩至 `1024`，`Spotlight` `evict/munmap` 从 `2,215` 归零；0-dispatch `NXComputeCommandEncoder` 改为合法 Metal 2 no-op；非合成器客户端纯内部离屏 pass 的 `commitAndWaitUntilSubmitted` 仅等 `Scheduled`（配合 `-[NXDevice nx_drainAllQueues]` 保障 `getBytes:` 回读一致）。
+- **零拷贝原位自读（Attachment Feedback Loop，Round 4 决定性突破）**：
+  - 离线反编译苹果 `QuartzCore.framework/default.metallib` 的 `fixed_frag_lph_cph`（`*Bvcm*`）证实：CoreAnimation 遵循 Metal 2 `textureBarrier` 契约，对别名 RT 槽 `t0` **100% 仅执行 `txf(uint2(gl_FragCoord.xy), lod=0)`**，且沿用整个面板大 `scissor`（此前被 `copyPs` 放大成每批 `30.9` 次 / `31.6M` Linear→Tile4 像素拷贝与 ~60 次 `CS_STALL`）。
+  - 对齐 Mesa 26.2.5 `anv`（`EXT_attachment_feedback_loop_layout`）与 `iris_texture_barrier`，通过 `nx_nir_analyze_fs_tex()`（不改 `NXSC-v5` 缓存）证明 1:1 原位自读并经 `NX_CMD_DRAW_ALLOW_SELF_READ` 原位绑定 `_colorTexture`，配合 `flushDirtyRow` 按需发射最小 `RT+Tile+CS_STALL + TexInv`（`/Library/XeGfx/nodirectselfread` 1 秒热关）。
+  - **结项实测**：控制中心 + 蓝牙分菜单 `wait-top avg_wait` 从 `15.0–20.2 ms`（R3 `9.75–11.07 ms`）降至 **`4.49–6.39 ms`**、`batch-stat` 降至 **`3.93–5.71 ms`（`max 9.5–12.3 ms < 16.6 ms`）**、`cp` 从 `30.9 (31.6M px)` 归零为 **`0.0`（`dir=29.0–37.9`，`1893/1893` 100% 命中）**；静默稳态 `3.35–3.40 ms`、窗口拖动 `3.06–3.71 ms`、`WindowServer %CPU` 从 `96.5%` 降至 **`7.8%`**，`zcflip` 100%（`78,521/78,521`, `fail=0`），18/18 离线与真机测试全绿。
+  - **注**：后续若面向 120 Hz（`8.33 ms`），控制中心长尾可通过单 quad 顶点包围盒收紧 `flushDirtyRow` 与跨 draw `3DSTATE_*` 差量跳过进一步压低；全屏多 pass 毛玻璃（当前 `10.7–13.1 ms`）需在显示栈解锁 120 Hz timing 后结合 Tile4 扫描面 + Flat CCS 压缩根治。
 
 ## 7. 待解决问题：主线 3（剩余 UI 缺陷）
   - [ ] 窗口左上角三色按钮点击缩小后消失、部分窗口圆点内缺 `×`/`-`/`⤢` 符号；
   - [ ] Safari 右上液态玻璃工具栏下载按钮不可见；
   - [ ] Dock 右键菜单透明无高斯模糊；
   - [ ] 访达左上角 Liquid Glass 白色高光闪烁；
-  - [ ] `Spotlight` 空 compute encoder（`compute encoder without dispatch`）契约确认。
+  - [x] `Spotlight` 空 compute encoder（`compute encoder without dispatch`）契约确认（已于 M4 主线 2 按 Metal 2 规范改为合法 no-op 并纳入 `m4_unified_mem_test` 回归）。
 - **无关外部问题备忘**：`WeType`（微信输入法）闪退为 TFLite `ruy::CpuInfo::Initialize()` 在 Arrow Lake 上的 `SIGSEGV`，与 NativeXe 无关。

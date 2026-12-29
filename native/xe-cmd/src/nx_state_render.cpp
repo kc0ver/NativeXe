@@ -1030,8 +1030,9 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
                 return -EINVAL;
             continue;
         }
+        const bool allow_self_read = (d->batch_flags & NX_CMD_DRAW_ALLOW_SELF_READ) != 0;
         if (!bti || bti >= 31 || ps_table[bti] != 0 ||
-            (tex.addr == d->rt.addr && tex.offset == d->rt.offset) ||
+            (!allow_self_read && tex.addr == d->rt.addr && tex.offset == d->rt.offset) ||
             tex_surfaces >= 32)
             return -ENOTSUP;
         const uint32_t surface = kOffTextures + 64 * tex_surfaces++;

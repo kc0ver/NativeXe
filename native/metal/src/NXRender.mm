@@ -76,7 +76,9 @@ int nx_pipeline_compile_stage(NXDevice *dev, NXFunction *fn, nx_air_stage stage,
                               nx_shader_bin *out_bin, nx_bo **out_bo,
                               nx_cmd_sampler *inlineSamplers,
                               nx_air_varying_names *varyingNames,
-                              NSError **err, NSArray *linked = nil)
+                              NSError **err, NSArray *linked = nil,
+                              uint64_t *out_self_pixel_mask = nullptr,
+                              uint64_t *out_txf_only_mask = nullptr)
 {
     if (!fn || !fn->_library || !fn->_library->_module) {
         nx_fail(err, @"NativeXe: render pipeline function has no library");
@@ -138,6 +140,8 @@ int nx_pipeline_compile_stage(NXDevice *dev, NXFunction *fn, nx_air_stage stage,
                      fn->_specializedName.UTF8String ?: "-",
                      (int)stage, ret, (unsigned long long)c_ms, bin.size);
     }
+    if (stage == NX_AIR_STAGE_FRAGMENT && ret == 0 && (out_self_pixel_mask || out_txf_only_mask))
+        nx_nir_analyze_fs_tex(nir, out_self_pixel_mask, out_txf_only_mask);
     nx_nir_destroy(nir);
     if (ret != 0) {
         nx_oslog_msg("compile '%s' stage=%d NIR->Xe failed: %s",
@@ -291,7 +295,8 @@ nx_cmd_sampler nx_cmd_sampler_from_mtl(NXSamplerState *s)
     if (ret != 0)
         return ret;
     ret = nx_pipeline_compile_stage(_device, _fragmentFunction, NX_AIR_STAGE_FRAGMENT,
-                                    &_fs_bin, &_fs_bo, _inlineSamplers, &fsNames, err, _fragmentLinked);
+                                    &_fs_bin, &_fs_bo, _inlineSamplers, &fsNames, err, _fragmentLinked,
+                                    &_fsSelfPixelTexMask, &_fsTxfOnlyTexMask);
     if (ret != 0) {
         if (_vs_bo) {
             nx_bo_free(_device->_dev, _vs_bo);
@@ -429,7 +434,21 @@ nx_cmd_sampler nx_cmd_sampler_from_mtl(NXSamplerState *s)
         auto *buf = static_cast<nx_mtl_draw *>(malloc((size_t)newCap * sizeof(nx_mtl_draw)));
         if (!buf)
             return nullptr;
-        for (unsigned i = 0; i < _numDraws; i++) {
+        auto direct_self_read_enabled = []() -> bool {
+        static std::atomic<uint64_t> s_last{0};
+        static std::atomic<int> s_on{1};
+        const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        uint64_t prev = s_last.load(std::memory_order_relaxed);
+        if (now - prev > 1000000000ull &&
+            s_last.compare_exchange_strong(prev, now, std::memory_order_relaxed)) {
+            s_on.store(access("/Library/XeGfx/nodirectselfread", F_OK) != 0 ? 1 : 0, std::memory_order_relaxed);
+        }
+        return s_on.load(std::memory_order_relaxed) != 0;
+    };
+    const bool useDirectSelfRead = direct_self_read_enabled() &&
+                                   _colorLevel == 0 && _colorTexture.mipmapLevelCount == 1;
+
+    for (unsigned i = 0; i < _numDraws; i++) {
             new (&buf[i]) nx_mtl_draw(std::move(_draws[i]));
             _draws[i].~nx_mtl_draw();
         }
@@ -464,6 +483,8 @@ nx_cmd_sampler nx_cmd_sampler_from_mtl(NXSamplerState *s)
     d.depthMaxBound = _depthMaxBound;
     d.barrierBefore = _pendingBarrier;
     _pendingBarrier = NO;
+    d.texBarrierBefore = _pendingTexBarrier;
+    _pendingTexBarrier = NO;
     d.viewport = _viewport;
     d.haveViewport = _haveViewport;
     d.scissor = _scissor;
@@ -505,10 +526,12 @@ nx_cmd_sampler nx_cmd_sampler_from_mtl(NXSamplerState *s)
                    afterStages:(MTLRenderStages)after
                   beforeStages:(MTLRenderStages)before
 {
-    (void)scope;
     (void)after;
     (void)before;
-    _pendingBarrier = YES;
+    if (scope == MTLBarrierScopeRenderTargets)
+        _pendingTexBarrier = YES;
+    else
+        _pendingBarrier = YES;
 }
 
 - (void)memoryBarrierWithResources:(const id<MTLResource> __nonnull[__nonnull])resources
@@ -525,7 +548,7 @@ nx_cmd_sampler nx_cmd_sampler_from_mtl(NXSamplerState *s)
 
 - (void)textureBarrier
 {
-    _pendingBarrier = YES;
+    _pendingTexBarrier = YES;
 }
 
 - (void)setStencilReferenceValue:(uint32_t)referenceValue
@@ -692,6 +715,7 @@ struct nx_batch_metrics {
     uint32_t copy_draws;
     uint32_t copy_kpix;
     uint32_t copy_skips;
+    uint32_t direct_self_reads;
     uint32_t rt_sc_draws;
     uint32_t rt_tot_draws;
     const char *top_ps;
@@ -714,9 +738,9 @@ static void nx_record_batch_stat(const nx_batch_metrics &m)
     os_unfair_lock_lock(&g_nx_batch_stat_lock);
     static uint64_t s_n = 0, s_draws = 0, s_bos = 0, s_us = 0, s_enc = 0, s_exec = 0, s_q = 0, s_wait = 0, s_max_us = 0;
     static uint64_t s_fup_n = 0, s_fup_kb = 0, s_cup_n = 0, s_cup_kb = 0, s_urb_skip = 0, s_urb_emit = 0;
-    static uint64_t s_lin_kpix = 0, s_tile_kpix = 0, s_copy_draws = 0, s_copy_kpix = 0, s_copy_skips = 0;
+    static uint64_t s_lin_kpix = 0, s_tile_kpix = 0, s_copy_draws = 0, s_copy_kpix = 0, s_copy_skips = 0, s_dir_reads = 0;
     static uint32_t s_r[4] = {};
-    static uint64_t s_hv_n = 0, s_hv_wait = 0, s_hv_lin = 0, s_hv_tile = 0, s_hv_copy = 0, s_hv_ckpix = 0, s_hv_cskip = 0;
+    static uint64_t s_hv_n = 0, s_hv_wait = 0, s_hv_lin = 0, s_hv_tile = 0, s_hv_copy = 0, s_hv_ckpix = 0, s_hv_cskip = 0, s_hv_dir = 0;
     static uint64_t s_hv_rt_sc = 0, s_hv_rt_tot = 0;
     static HeavyEntry s_hv[8] = {};
     static unsigned s_hv_entries = 0;
@@ -728,11 +752,12 @@ static void nx_record_batch_stat(const nx_batch_metrics &m)
     s_urb_skip += m.urb_skip; s_urb_emit += m.urb_emit;
     s_lin_kpix += m.lin_kpix; s_tile_kpix += m.tile_kpix;
     s_copy_draws += m.copy_draws; s_copy_kpix += m.copy_kpix; s_copy_skips += m.copy_skips;
+    s_dir_reads += m.direct_self_reads;
     if (m.dt_us > s_max_us) s_max_us = m.dt_us;
     if (m.reason < 4) s_r[m.reason]++;
 
     bool emit_hv = false;
-    uint64_t hv_n = 0, hv_wait = 0, hv_lin = 0, hv_tile = 0, hv_copy = 0, hv_ckpix = 0, hv_cskip = 0;
+    uint64_t hv_n = 0, hv_wait = 0, hv_lin = 0, hv_tile = 0, hv_copy = 0, hv_ckpix = 0, hv_cskip = 0, hv_dir = 0;
     uint64_t hv_rt_sc = 0, hv_rt_tot = 0;
     HeavyEntry hv_snap[8] = {};
     unsigned hv_entries = 0;
@@ -744,6 +769,7 @@ static void nx_record_batch_stat(const nx_batch_metrics &m)
         s_hv_copy += m.copy_draws;
         s_hv_ckpix += m.copy_kpix;
         s_hv_cskip += m.copy_skips;
+        s_hv_dir += m.direct_self_reads;
         s_hv_rt_sc += m.rt_sc_draws;
         s_hv_rt_tot += m.rt_tot_draws;
         const char *nm = (m.top_ps && m.top_ps[0]) ? m.top_ps : "?";
@@ -765,11 +791,11 @@ static void nx_record_batch_stat(const nx_batch_metrics &m)
         if (s_hv_n == 50) {
             emit_hv = true;
             hv_n = s_hv_n; hv_wait = s_hv_wait; hv_lin = s_hv_lin; hv_tile = s_hv_tile;
-            hv_copy = s_hv_copy; hv_ckpix = s_hv_ckpix; hv_cskip = s_hv_cskip;
+            hv_copy = s_hv_copy; hv_ckpix = s_hv_ckpix; hv_cskip = s_hv_cskip; hv_dir = s_hv_dir;
             hv_rt_sc = s_hv_rt_sc; hv_rt_tot = s_hv_rt_tot;
             hv_entries = s_hv_entries;
             memcpy(hv_snap, s_hv, sizeof(hv_snap));
-            s_hv_n = s_hv_wait = s_hv_lin = s_hv_tile = s_hv_copy = s_hv_ckpix = s_hv_cskip = 0;
+            s_hv_n = s_hv_wait = s_hv_lin = s_hv_tile = s_hv_copy = s_hv_ckpix = s_hv_cskip = s_hv_dir = 0;
             s_hv_rt_sc = s_hv_rt_tot = 0;
             s_hv_entries = 0;
             memset(s_hv, 0, sizeof(s_hv));
@@ -782,12 +808,12 @@ static void nx_record_batch_stat(const nx_batch_metrics &m)
     uint64_t o_fup_n = s_fup_n, o_fup_kb = s_fup_kb, o_cup_n = s_cup_n, o_cup_kb = s_cup_kb;
     uint64_t o_urb_skip = s_urb_skip, o_urb_emit = s_urb_emit;
     uint64_t o_lin_kpix = s_lin_kpix, o_tile_kpix = s_tile_kpix;
-    uint64_t o_copy_draws = s_copy_draws, o_copy_kpix = s_copy_kpix, o_copy_skips = s_copy_skips;
+    uint64_t o_copy_draws = s_copy_draws, o_copy_kpix = s_copy_kpix, o_copy_skips = s_copy_skips, o_dir_reads = s_dir_reads;
     uint32_t o_r[4] = { s_r[0], s_r[1], s_r[2], s_r[3] };
     if (emit) {
         s_n = s_draws = s_bos = s_us = s_enc = s_exec = s_q = s_wait = s_max_us = 0;
         s_fup_n = s_fup_kb = s_cup_n = s_cup_kb = s_urb_skip = s_urb_emit = 0;
-        s_lin_kpix = s_tile_kpix = s_copy_draws = s_copy_kpix = s_copy_skips = 0;
+        s_lin_kpix = s_tile_kpix = s_copy_draws = s_copy_kpix = s_copy_skips = s_dir_reads = 0;
         memset(s_r, 0, sizeof(s_r));
     }
     os_unfair_lock_unlock(&g_nx_batch_stat_lock);
@@ -795,7 +821,7 @@ static void nx_record_batch_stat(const nx_batch_metrics &m)
         const uint64_t urb_tot = o_urb_skip + o_urb_emit;
         const double urb_pct = urb_tot ? (100.0 * (double)o_urb_skip / (double)urb_tot) : 0.0;
         nx_oslog_msg("batch-stat: n=%llu d=%.1f bo=%.1f avg=%llu(enc=%llu exec=%llu q=%llu wait=%llu) max=%llu "
-                     "urb=%.0f%% px=%.1f/%.1fM cp=%.1f(%.1fM sk=%.1f) upF=%.1f(%.1fMB) upC=%.1f(%.1fMB) r=%u/%u/%u/%u",
+                     "urb=%.0f%% px=%.1f/%.1fM cp=%.1f(%.1fM sk=%.1f dir=%.1f) upF=%.1f(%.1fMB) upC=%.1f(%.1fMB) r=%u/%u/%u/%u",
                      (unsigned long long)o_n, (double)o_draws / (double)o_n,
                      (double)o_bos / (double)o_n,
                      (unsigned long long)(o_us / o_n),
@@ -809,6 +835,7 @@ static void nx_record_batch_stat(const nx_batch_metrics &m)
                      (double)o_copy_draws / (double)o_n,
                      (double)o_copy_kpix / (double)o_n / 1024.0,
                      (double)o_copy_skips / (double)o_n,
+                     (double)o_dir_reads / (double)o_n,
                      (double)o_fup_n / (double)o_n, (double)o_fup_kb / (double)o_n / 1024.0,
                      (double)o_cup_n / (double)o_n, (double)o_cup_kb / (double)o_n / 1024.0,
                      o_r[0], o_r[1], o_r[2], o_r[3]);
@@ -829,13 +856,14 @@ static void nx_record_batch_stat(const nx_batch_metrics &m)
                                     i ? ", " : "", hv_snap[i].name, hv_snap[i].count,
                                     (double)hv_snap[i].kpix / (double)hv_snap[i].count / 1024.0);
         }
-        nx_oslog_msg("wait-top: n=%llu avg_wait=%lluus px=%.1f/%.1fM cp=%.1f(%.1fM sk=%.1f sc=%llu/%llu) top=[%s]",
+        nx_oslog_msg("wait-top: n=%llu avg_wait=%lluus px=%.1f/%.1fM cp=%.1f(%.1fM sk=%.1f dir=%.1f sc=%llu/%llu) top=[%s]",
                      (unsigned long long)hv_n, (unsigned long long)(hv_wait / hv_n),
                      (double)hv_lin / (double)hv_n / 1024.0,
                      (double)hv_tile / (double)hv_n / 1024.0,
                      (double)hv_copy / (double)hv_n,
                      (double)hv_ckpix / (double)hv_n / 1024.0,
                      (double)hv_cskip / (double)hv_n,
+                     (double)hv_dir / (double)hv_n,
                      (unsigned long long)hv_rt_sc, (unsigned long long)hv_rt_tot, topBuf);
     }
 }
@@ -894,6 +922,7 @@ void nx_render_batch_reset(nx_render_batch *b)
     b->copy_draws = 0;
     b->copy_kpix = 0;
     b->copy_skips = 0;
+    b->direct_self_reads = 0;
     b->rt_sc_draws = 0;
     b->rt_tot_draws = 0;
     b->ps_n = 0;
@@ -976,6 +1005,7 @@ int nx_render_batch_flush_async(nx_render_batch *b, nx_render_async_wait *outWai
     const uint32_t f_copy_draws = b->copy_draws;
     const uint32_t f_copy_kpix = b->copy_kpix;
     const uint32_t f_copy_skips = b->copy_skips;
+    const uint32_t f_direct_self_reads = b->direct_self_reads;
     const uint32_t f_rt_sc_draws = b->rt_sc_draws;
     const uint32_t f_rt_tot_draws = b->rt_tot_draws;
     const char *f_top_ps = "";
@@ -1035,6 +1065,7 @@ int nx_render_batch_flush_async(nx_render_batch *b, nx_render_async_wait *outWai
         outWait->copy_draws = f_copy_draws;
         outWait->copy_kpix = f_copy_kpix;
         outWait->copy_skips = f_copy_skips;
+        outWait->direct_self_reads = f_direct_self_reads;
         outWait->rt_sc_draws = f_rt_sc_draws;
         outWait->rt_tot_draws = f_rt_tot_draws;
         strncpy(outWait->top_ps, f_top_ps, sizeof(outWait->top_ps) - 1);
@@ -1054,7 +1085,7 @@ int nx_render_batch_flush_async(nx_render_batch *b, nx_render_async_wait *outWai
         const uint64_t dt_us = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000ull;
         nx_batch_metrics m = { f_draws, f_bos, f_reason, f_up_n, f_up_kb, c_up_n, c_up_kb,
                                f_urb_skip, f_urb_emit, f_lin_kpix, f_tile_kpix,
-                               f_copy_draws, f_copy_kpix, f_copy_skips,
+                               f_copy_draws, f_copy_kpix, f_copy_skips, f_direct_self_reads,
                                f_rt_sc_draws, f_rt_tot_draws,
                                f_top_ps, f_top_kpix, f_top_draws,
                                dt_us, f_enc_us, exec_us, 0, wait_us };
@@ -1083,7 +1114,7 @@ int nx_render_async_wait_complete(const nx_render_async_wait *w, NSError **err)
     nx_batch_metrics m = { w->draws, w->bos, w->reason, w->fresh_up_n, w->fresh_up_kb,
                            w->cached_up_n, w->cached_up_kb, w->urb_skip, w->urb_emit,
                            w->lin_kpix, w->tile_kpix, w->copy_draws, w->copy_kpix, w->copy_skips,
-                           w->rt_sc_draws, w->rt_tot_draws,
+                           w->direct_self_reads, w->rt_sc_draws, w->rt_tot_draws,
                            w->top_ps, w->top_ps_kpix, w->top_ps_draws,
                            dt_us, w->enc_us, w->exec_us, q_us, wait_us };
     nx_record_batch_stat(m);
@@ -1238,6 +1269,8 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
         NSUInteger vertex_offsets[NX_CMD_MAX_VERTEX_BUFFERS];
         __unsafe_unretained NXTexture *textures[NX_MAX_RENDER_TEXTURES];
         bool reads_target;
+        bool direct_self_read;
+        bool target_txf_only;
         bool writes_rt1;
         bool reads_rt1;
         __unsafe_unretained NXSamplerState *samplers[NX_MAX_RENDER_SAMPLERS];
@@ -1251,6 +1284,7 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
         BOOL clear_write_depth, clear_write_stencil;
         uint8_t clear_stencil;
         BOOL barrier_before;
+        BOOL tex_barrier_before;
         BOOL clear_rt1;
     };
     Job stackJobs[66];
@@ -1316,6 +1350,20 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
         clearJob1.clear_rt1 = YES;
         jobs[njobs++] = clearJob1;
     }
+
+    auto direct_self_read_enabled = []() -> bool {
+        static std::atomic<uint64_t> s_last{0};
+        static std::atomic<int> s_on{1};
+        const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        uint64_t prev = s_last.load(std::memory_order_relaxed);
+        if (now - prev > 1000000000ull &&
+            s_last.compare_exchange_strong(prev, now, std::memory_order_relaxed)) {
+            s_on.store(access("/Library/XeGfx/nodirectselfread", F_OK) != 0 ? 1 : 0, std::memory_order_relaxed);
+        }
+        return s_on.load(std::memory_order_relaxed) != 0;
+    };
+    const bool useDirectSelfRead = direct_self_read_enabled() &&
+                                   _colorLevel == 0 && _colorTexture.mipmapLevelCount == 1;
 
     for (unsigned i = 0; i < _numDraws; i++) {
         const nx_mtl_draw &dr = _draws[i];
@@ -1397,6 +1445,8 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
             vbOffsets[bi] = vertexBinding.offset;
         }
         bool readsTarget = false;
+        bool allTargetSelfPixel = true;
+        bool allTargetTxfOnly = true;
         for (unsigned slot = 0; slot < NX_MAX_RENDER_TEXTURES; slot++) {
             if (!ps->_fs_bin.texture_bti[slot])
                 continue;
@@ -1443,8 +1493,14 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
                     (unsigned long)texture.width, (unsigned long)texture.height]);
                 return -EINVAL;
             }
-            if (!self_mip_sample)
-                readsTarget |= aliasesTarget;
+            if (!self_mip_sample && aliasesTarget) {
+                readsTarget = true;
+                if (slot >= 64u || texture->_bo != _colorTexture->_bo ||
+                    !(ps->_fsSelfPixelTexMask & (1ull << slot)))
+                    allTargetSelfPixel = false;
+                if (slot >= 64u || !(ps->_fsTxfOnlyTexMask & (1ull << slot)))
+                    allTargetTxfOnly = false;
+            }
         }
         for (unsigned slot = 0; slot < NX_MAX_RENDER_SAMPLERS; slot++) {
             if (!(ps->_fs_bin.sampler_used_mask & (1u << slot)) || ps->_inlineSamplers[slot].present)
@@ -1480,7 +1536,8 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
             j.vertex_buffers[bi] = vbPtrs[bi];
             j.vertex_offsets[bi] = vbOffsets[bi];
         }
-        if (readsTarget && !targetSnapshot) {
+        const bool directSelfRead = readsTarget && allTargetSelfPixel && useDirectSelfRead;
+        if (readsTarget && !directSelfRead && !targetSnapshot) {
             targetSnapshot = [dev nx_snapshotTextureForFormat:colorFmt
                                                         width:rt.width
                                                        height:rt.height
@@ -1492,13 +1549,15 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
             _snapshotUsed = targetSnapshot;
         }
         j.reads_target = readsTarget;
+        j.direct_self_read = directSelfRead;
+        j.target_txf_only = readsTarget && allTargetTxfOnly;
         j.writes_rt1 = hasRT1 && (ps->_fs_bin.ps.color_target_count >= 2);
         bool readsRT1 = false;
         for (unsigned slot = 0; slot < NX_MAX_RENDER_TEXTURES; slot++) {
             NXTexture *tex = dr.fragmentTextures[slot];
             if (hasRT1 && ps->_fs_bin.texture_bti[slot] && tex && tex->_bo == _colorTexture1->_bo)
                 readsRT1 = true;
-            j.textures[slot] = readsTarget && tex && tex->_cpu == _colorTexture->_cpu &&
+            j.textures[slot] = readsTarget && !directSelfRead && tex && tex->_cpu == _colorTexture->_cpu &&
                                    !(tex == _colorTexture && _colorLevel > 0)
                 ? targetSnapshot : tex;
         }
@@ -1515,6 +1574,7 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
         j.bounds_min = dr.depthMinBound;
         j.bounds_max = dr.depthMaxBound;
         j.barrier_before = dr.barrierBefore;
+        j.tex_barrier_before = dr.texBarrierBefore;
         jobs[njobs++] = j;
     }
 
@@ -1635,7 +1695,7 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
                     return true;
             return false;
         };
-        bool need_barrier = jobs[0].barrier_before ||
+        bool need_barrier = jobs[0].barrier_before || jobs[0].tex_barrier_before ||
                             bo_was_read(_colorTexture->_bo, color_sid) ||
                             (hasRT1 && (bo_was_read(_colorTexture1->_bo) || bo_was_written(_colorTexture1->_bo))) ||
                             (hasDepth && bo_was_read(depthBo)) ||
@@ -1783,7 +1843,9 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
     auto job_snap_pad = [&](const Job &jb) -> uint32_t {
         if (!useSnapCoalesce || !jb.ps)
             return kSnapPad;
-        /* 无任何 sampler（纯 txf 像素点读，如可编程混合）无需 ±64px 模糊邻域，取 2px 保护边。 */
+        /* 目标别名槽本身仅走 txf（或全着色器无任何 sampler）无需 ±64px 模糊邻域，取 2px 保护边。 */
+        if (jb.target_txf_only)
+            return 2u;
         if (jb.ps->_fs_bin.sampler_used_mask == 0) {
             bool anyInline = false;
             for (unsigned s = 0; s < NX_MAX_RENDER_SAMPLERS; s++) {
@@ -1796,6 +1858,8 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
     };
     const uint32_t snapTilesX = useLazySnap ? ((rt.width + (1u << kSnapTileShift) - 1u) >> kSnapTileShift) : 0u;
     const uint32_t snapTilesY = useLazySnap ? ((rt.height + (1u << kSnapTileShift) - 1u) >> kSnapTileShift) : 0u;
+    const uint32_t flushTilesX = (rt.width > 0 && rt.width <= 4096u) ? ((rt.width + (1u << kSnapTileShift) - 1u) >> kSnapTileShift) : 0u;
+    const uint32_t flushTilesY = (rt.height > 0 && rt.height <= 4096u) ? ((rt.height + (1u << kSnapTileShift) - 1u) >> kSnapTileShift) : 0u;
     auto tile_mask = [](uint32_t tx0, uint32_t tx1) -> uint64_t {
         const uint32_t n = tx1 - tx0 + 1u;
         return (n >= 64u ? ~0ull : ((1ull << n) - 1ull)) << tx0;
@@ -1830,6 +1894,47 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
     bool snapGpuSynced = false;
     bool snapCpuFallback = false;
     bool colorDirtySinceFlush = false;
+    uint64_t flushDirtyRow[64]{};
+    bool flushDirtyFull = false;
+    auto clear_flush_dirty = [&]() {
+        memset(flushDirtyRow, 0, sizeof(flushDirtyRow));
+        flushDirtyFull = false;
+        colorDirtySinceFlush = false;
+    };
+    auto mark_flush_dirty = [&](uint32_t rx0, uint32_t ry0, uint32_t rx1, uint32_t ry1) {
+        if (rx1 <= rx0 || ry1 <= ry0)
+            return;
+        if (flushTilesX && flushTilesY) {
+            const uint32_t tx0 = rx0 >> kSnapTileShift;
+            const uint32_t tx1 = std::min<uint32_t>(flushTilesX - 1u, (rx1 - 1u) >> kSnapTileShift);
+            const uint32_t ty0 = ry0 >> kSnapTileShift;
+            const uint32_t ty1 = std::min<uint32_t>(flushTilesY - 1u, (ry1 - 1u) >> kSnapTileShift);
+            const uint64_t m = tile_mask(tx0, tx1);
+            for (uint32_t ty = ty0; ty <= ty1; ty++)
+                flushDirtyRow[ty] |= m;
+        } else {
+            flushDirtyFull = true;
+        }
+        colorDirtySinceFlush = true;
+    };
+    auto flush_dirty_overlaps = [&](uint32_t rx0, uint32_t ry0, uint32_t rx1, uint32_t ry1) -> bool {
+        if (!colorDirtySinceFlush)
+            return false;
+        if (flushDirtyFull || !flushTilesX || !flushTilesY)
+            return true;
+        if (rx1 <= rx0 || ry1 <= ry0)
+            return false;
+        const uint32_t tx0 = rx0 >> kSnapTileShift;
+        const uint32_t tx1 = std::min<uint32_t>(flushTilesX - 1u, (rx1 - 1u) >> kSnapTileShift);
+        const uint32_t ty0 = ry0 >> kSnapTileShift;
+        const uint32_t ty1 = std::min<uint32_t>(flushTilesY - 1u, (ry1 - 1u) >> kSnapTileShift);
+        const uint64_t m = tile_mask(tx0, tx1);
+        for (uint32_t ty = ty0; ty <= ty1; ty++) {
+            if (flushDirtyRow[ty] & m)
+                return true;
+        }
+        return false;
+    };
     const unsigned initialFlushes = batch->pending;
     (void)initialFlushes;
     nx_bo *lastSnapTexBo = batchSnapHit ? batch->snaps[matchedSnapSlot].tex_bo : NULL;
@@ -1928,6 +2033,23 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
             batch->rt_tot_draws++;
             if (job.scissor_enable)
                 batch->rt_sc_draws++;
+            if (job.direct_self_read) {
+                /* 零拷贝原位自读（Attachment Feedback Loop / Metal textureBarrier 契约）：
+                 * NIR 已证实所有别名 RT 纹理槽仅执行 2D txf(uint2(gl_FragCoord.xy), lod=0)，
+                 * 无需分配 targetSnapshot 或发射 copyPs，仅当本次绘制裁剪区与未刷新的 RT 写瓦片
+                 * 重叠时才发射最小 RT+Tile+CS_STALL + TexInv flush（对齐 Mesa iris_texture_barrier）。 */
+                uint32_t dx0 = 0, dy0 = 0, dx1 = 0, dy1 = 0;
+                const bool dHasClip = job_clip_rect(job, dx0, dy0, dx1, dy1);
+                if (batch->pending && dHasClip && flush_dirty_overlaps(dx0, dy0, dx1, dy1)) {
+                    ret = nx_cmd_render_color_flush(cb);
+                    if (ret != 0) {
+                        nx_fail(err, @"NativeXe: direct self-read color flush failed");
+                        break;
+                    }
+                    clear_flush_dirty();
+                }
+                batch->direct_self_reads++;
+            } else {
             const NSUInteger mipLevels = _colorTexture.mipmapLevelCount;
             /* 仅单级 RT 走 GPU 内批 copyPs；多级 mip 保持 CPU 精确拷贝。
              * 回归增量 dirty-rect copyPs（m3-fix48 已证明旧残影/闪烁/加深源于 64-draw 静默截断，
@@ -1982,11 +2104,11 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
                                     writtenAhead[nWritten++] = { nx0, ny0, nx1, ny1 };
                                 for (unsigned k = j + 1u; k < njobs && (k - j) <= kMaxLookahead; k++) {
                                     const Job &jk = jobs[k];
-                                    if (jk.clear_rt1 || jk.writes_rt1 || jk.barrier_before)
+                                    if (jk.clear_rt1 || jk.writes_rt1 || jk.barrier_before || jk.tex_barrier_before)
                                         break;
                                     uint32_t kx0 = 0, ky0 = 0, kx1 = 0, ky1 = 0;
                                     const bool kHasClip = job_clip_rect(jk, kx0, ky0, kx1, ky1);
-                                    if (jk.reads_target) {
+                                    if (jk.reads_target && !jk.direct_self_read) {
                                         if (!kHasClip) {
                                             jobCoalesced[k] = 1;
                                             continue;
@@ -2146,7 +2268,7 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
                             nx_fail(err, @"NativeXe: pre-snapshot color flush failed");
                             break;
                         }
-                        colorDirtySinceFlush = false;
+                        clear_flush_dirty();
                     }
                     /* 若两个不同 RT 复用了 _snapshotCache 中同一张 targetSnapshot BO，作废对方条目防止串读。 */
                     if (useBatchSnap && targetSnapshot) {
@@ -2180,7 +2302,7 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
                             ret = flush_batch(batch->slice >= NX_RENDER_STATE_SLICES ? 2u : 1u);
                             if (ret != 0)
                                 break;
-                            colorDirtySinceFlush = false;
+                            clear_flush_dirty();
                         }
                         add_batch_bo(_colorTexture->_bo, true, false, color_sid, color_up_kind);
                         add_batch_bo(targetSnapshot->_bo, true);
@@ -2287,7 +2409,7 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
                 ret = flush_batch(3u);
                 if (ret != 0)
                     break;
-                colorDirtySinceFlush = false;
+                clear_flush_dirty();
                 [dev nx_drainWaitQueue];
                 // All preceding jobs have completed their flush and GEM_WAIT.
                 const auto *src = (const uint8_t *)_colorTexture->_cpu +
@@ -2340,12 +2462,13 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
                 if (useLazySnap)
                     memset(dirtyRow, 0, sizeof(dirtyRow));
             }
+            }
         }
         if (batch->pending && (batch->slice >= NX_RENDER_STATE_SLICES || batch->n_bos >= NX_RENDER_BATCH_MAX_BOS - 6)) {
             ret = flush_batch(batch->slice >= NX_RENDER_STATE_SLICES ? 2u : 1u);
             if (ret != 0)
                 break;
-            colorDirtySinceFlush = false;
+            clear_flush_dirty();
         }
         const uint64_t jvs = nx_bo_gpu_addr(job.ps->_vs_bo);
         const uint64_t jps = nx_bo_gpu_addr(job.ps->_fs_bo);
@@ -2599,7 +2722,7 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
                 ret = flush_batch(1u);
                 if (ret != 0)
                     break;
-                colorDirtySinceFlush = false;
+                clear_flush_dirty();
             }
         }
         if (job.clear_rt1)
@@ -2635,18 +2758,25 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
         state.instr_pages = batch->instr_pages;
         const uint32_t vs_urb = d.pipe.vs.urb_entry_size ? d.pipe.vs.urb_entry_size : 1u;
         const bool skip_urb = batch->urb_valid && batch->last_vs_urb_size == vs_urb;
-        /* reads_target 的预拷贝 flush 已延后到 nCopy > 0 时按需发射 nx_cmd_render_color_flush，
-         * 这里仅对 RT1/MRT、显式 barrier 与 stencil 写入保留尾部 flush。 */
-        const bool next_needs_flush = job.clear_rt1 || useMRT1 ||
+        /* reads_target 的预刷新由 direct_self_read（按 flushDirtyRow 瓦片按需发射）或 copyPs（nCopy > 0）
+         * 精确控制；textureBarrier 仅对非 direct_self_read 的下一笔发射轻量 COLOR_ONLY_FLUSH（有深度写时升为完整 flush）。 */
+        const bool next_tex_barrier = (j + 1 < njobs) && jobs[j + 1].tex_barrier_before;
+        const bool next_needs_full_flush = job.clear_rt1 || useMRT1 ||
             ((j + 1 < njobs) && (jobs[j + 1].reads_rt1 ||
                                  jobs[j + 1].writes_rt1 || jobs[j + 1].barrier_before)) ||
-            (hasStencil && d.ds.stencil_write);
+            (hasStencil && d.ds.stencil_write) ||
+            (next_tex_barrier && !jobs[j + 1].direct_self_read && hasDepth && d.ds.depth_write);
+        const bool next_needs_color_flush = !next_needs_full_flush &&
+            next_tex_barrier && !jobs[j + 1].direct_self_read;
+        const uint32_t end_flush_flag = next_needs_full_flush ? 0u
+            : (next_needs_color_flush ? NX_CMD_DRAW_COLOR_ONLY_FLUSH : NX_CMD_DRAW_NO_END_STALL);
         d.batch_flags = NX_CMD_DRAW_NO_FABRIC_FLUSH |
             (batch->pending ? NX_CMD_DRAW_NO_PIPELINE_SELECT : 0u) |
             (batch->sba_valid ? NX_CMD_DRAW_SKIP_SBA_BTPA : 0u) |
             (skip_urb ? NX_CMD_DRAW_SKIP_URB_ALLOC : 0u) |
             (skipVfStall ? NX_CMD_DRAW_SKIP_VF_STALL : 0u) |
-            (next_needs_flush ? 0u : NX_CMD_DRAW_NO_END_STALL);
+            (job.direct_self_read ? NX_CMD_DRAW_ALLOW_SELF_READ : 0u) |
+            end_flush_flag;
         ret = nx_cmd_render_draw(cb, &d);
         if (ret != 0) {
             char rerr[160] = {};
@@ -2680,9 +2810,12 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
             const uint32_t rh = ry1 > ry0 ? (ry1 - ry0) : 0u;
             if (rw > 0 && rh > 0 && d.blend.disable_mask != 0xf && !job.clear_rt1) {
                 add_dirty_rect(rx0, ry0, rx1, ry1);
-                colorDirtySinceFlush = !next_needs_flush;
-            } else if (next_needs_flush) {
-                colorDirtySinceFlush = false;
+                if (next_needs_full_flush || next_needs_color_flush)
+                    clear_flush_dirty();
+                else
+                    mark_flush_dirty(rx0, ry0, rx1, ry1);
+            } else if (next_needs_full_flush || next_needs_color_flush) {
+                clear_flush_dirty();
             }
             const uint32_t dkpix = (uint32_t)(((uint64_t)rw * (uint64_t)rh + 512ull) >> 10);
             if (rt.tiled) batch->tile_kpix += dkpix; else batch->lin_kpix += dkpix;
