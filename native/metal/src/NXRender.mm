@@ -1696,6 +1696,18 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
         }
         return s_on;
     };
+    auto skip_vf_stall_enabled = []() -> bool {
+        static std::atomic<uint64_t> s_last{0};
+        static std::atomic<int> s_on{1};
+        const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        uint64_t prev = s_last.load(std::memory_order_relaxed);
+        if (now - prev > 1000000000ull &&
+            s_last.compare_exchange_strong(prev, now, std::memory_order_relaxed)) {
+            s_on.store(access("/Library/XeGfx/vfstall", F_OK) != 0 ? 1 : 0, std::memory_order_relaxed);
+        }
+        return s_on.load(std::memory_order_relaxed) != 0;
+    };
+    const bool skipVfStall = skip_vf_stall_enabled();
     const bool useDirtyCopy = dirty_copy_enabled();
     const bool useDirtyList = useDirtyCopy && dirty_list_enabled();
     constexpr uint32_t kSnapTileShift = 6u; /* 64x64 像素瓦片 */
@@ -2451,11 +2463,12 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
         const bool next_reads_target = job.clear_rt1 || useMRT1 ||
             ((j + 1 < njobs) && (jobs[j + 1].reads_target || jobs[j + 1].reads_rt1 ||
                                  jobs[j + 1].writes_rt1 || jobs[j + 1].barrier_before)) ||
-            (hasStencil); /* 保证 Stencil8 path_edges_vertex 写入后立刻刷新 */
+            (hasStencil && d.ds.stencil_write); /* 仅在写入 Stencil8 时刷新（如 path_edges_vertex），纯模板测试无需全管线停顿 */
         d.batch_flags = NX_CMD_DRAW_NO_FABRIC_FLUSH |
             (batch->pending ? NX_CMD_DRAW_NO_PIPELINE_SELECT : 0u) |
             (batch->sba_valid ? NX_CMD_DRAW_SKIP_SBA_BTPA : 0u) |
             (skip_urb ? NX_CMD_DRAW_SKIP_URB_ALLOC : 0u) |
+            (skipVfStall ? NX_CMD_DRAW_SKIP_VF_STALL : 0u) |
             (next_reads_target ? 0u : NX_CMD_DRAW_NO_END_STALL);
         ret = nx_cmd_render_draw(cb, &d);
         if (ret != 0) {
@@ -2488,7 +2501,7 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
             }
             const uint32_t rw = rx1 > rx0 ? (rx1 - rx0) : 0u;
             const uint32_t rh = ry1 > ry0 ? (ry1 - ry0) : 0u;
-            if (rw > 0 && rh > 0)
+            if (rw > 0 && rh > 0 && d.blend.disable_mask != 0xf && !job.clear_rt1)
                 add_dirty_rect(rx0, ry0, rx1, ry1);
             const uint32_t dkpix = (uint32_t)(((uint64_t)rw * (uint64_t)rh + 512ull) >> 10);
             if (rt.tiled) batch->tile_kpix += dkpix; else batch->lin_kpix += dkpix;

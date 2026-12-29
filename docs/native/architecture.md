@@ -74,10 +74,11 @@
 
 - **统一内存**：Xe-LPG+ 为核显，所有 GEM BO 位于系统内存，通过 ppGTT 映射给 GPU，分配时即确定固定 48-bit GPU VA。
 - **纹理布局**：颜色纹理与多级 Mipmap（最多 16 级）采用 ISL linear 布局；深度/模板附件（D32F/D16/S8/D32F_S8/D24_S8）采用 Tile4（1 MiB 对齐）。
-- **IOSurface 处理（主线 2 将进一步去特判统一）**：
-  - 跨进程零拷贝共享优先走 `NXVramTag` + `flink`（`'N' 0x44/0x45`）；
-  - `WindowServer` 的 `RenderTarget` `IOSurface` 走定向 LRU 缓存，只读客户端 `IOSurface` 走 `WB` `shm` staging 缓存 + `IOSurfaceRef` 保活 + `IOSurfaceGetSeed` 脏跳过；
-  - 批内颜色附件自采样通过 `64×64` 懒同步脏瓦片位图（`dirtyRow`）按需快照。
+- **IOSurface 与 NoCopy 缓冲通用内存架构（无进程名特判）**：
+  - 所有 Metal 客户端统一共享 `rtSurfCache`（RenderTarget / ShaderWrite 及本进程已有 RT 的 `IOSurface` LRU，32 项 / 192 MiB），复用 `GEM_USERPTR` BO 并保活 `flink` 句柄，消除客户端每帧重复 wire 抖动；
+  - 所有进程的只读 `ShaderRead` `IOSurface` 优先走 `NXVramTag` (`NXV2`) + `flink`（`'N' 0x44/0x45`）跨进程零拷贝共享物理页（不受 24 MiB 限制、不因 `CAMetalLayer` 递增 `seed` 失配，释放时延后到 `_waitQueue` 先 `GEM_CLOSE` 再 `CFRelease`），无有效 tag 时回退 `WB` `shm` staging 缓存 + `IOSurfaceGetSeed` 脏跳过；
+  - `newBufferWithBytesNoCopy:` 对页对齐缓冲优先走 `GEM_USERPTR` 零拷贝导入（免去初始拷贝与每 draw WC `memcmp`），非页对齐或开启 `/Library/XeGfx/nonocopyup` 时回退 `WB` staging + `didModifyRange:` 局部同步；
+  - 批内颜色附件自采样通过 `64×64` 懒同步脏瓦片位图（`dirtyRow`）按需快照（纯模板/禁用颜色写入不标脏），批内 draw 通过 `NX_CMD_DRAW_SKIP_VF_STALL` 免去逐 draw `VF` CS Stall（改为批首 SBA 后与 `nx_cmd_render_barrier` 统一失效 VF+L3RO）。
 - **进程可见性**：`NXDevice initWithAcceleratorPort:` 读取 `/Library/GPUBundles/nvmtl-allow.txt`（`-name` 拒绝、`!name` 仅 armed 时放行、`*` 通配），`NX_TEST_PLUGIN` 进程内测试自动放行。M4 主线 1 已完结（2026-12-29），真机现以 `!*` 全系统放行（含 `SecurityAgent`）。
 
 ## 4. 同步与显示呈现
@@ -97,4 +98,4 @@
 | `NX_USE_TIMELINE=0` | 禁用硬件 timeline syncobj 等待并回退 `GEM_WAIT`（默认启用） |
 | `NX_TEST_PLUGIN=<path>` | 进程内 `dlopen` 测试指定 `NXMTLDriver`，绕过系统 bundle 与白名单 |
 | `NX_TEST_METALLIB=<path>` | 测试时跳过 MSL 源码编译，直接加载 `.metallib` |
-| `/Library/XeGfx/nolazysnap` / `nosurfpin` / `noshmstage` / `noshmseed` / `notriplebuf` | 无需重启 `WindowServer` 的 1 秒热关调试开关 |
+| `/Library/XeGfx/nolazysnap` / `nosurfpin` / `noshmstage` / `noshmseed` / `notriplebuf` / `nonocopyup` / `vfstall` | 无需重启 `WindowServer` 的 1 秒热关/热开调试开关（`nonocopyup` 关闭 NoCopy `GEM_USERPTR`、`vfstall` 恢复每 draw VF stall） |

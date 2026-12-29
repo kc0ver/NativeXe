@@ -205,10 +205,10 @@ int nx_pack_emit(nx_cmd_buf *c, size_t length, const T &st, Pack pack)
 
 int nx_pipe_control(nx_cmd_buf *c, bool cs_stall, bool hdc, bool rt, bool depth,
                     bool untyped, bool state_inv, bool const_inv, bool tex_inv,
-                    bool inst_inv)
+                    bool inst_inv, bool vf_inv = false)
 {
     const bool any_flush = hdc || rt || depth || untyped;
-    const bool any_inv = state_inv || const_inv || tex_inv || inst_inv;
+    const bool any_inv = state_inv || const_inv || tex_inv || inst_inv || vf_inv;
     if (any_flush && any_inv) {
         /* Intel PRM / Mesa ANV: flush 是流水化的，invalidate 立刻在 Top-of-Pipe 生效；
          * 两者放在同一条 PIPE_CONTROL 里会提前失效 texture/state cache。先发 CS stall +
@@ -230,6 +230,8 @@ int nx_pipe_control(nx_cmd_buf *c, bool cs_stall, bool hdc, bool rt, bool depth,
         inv.ConstantCacheInvalidationEnable = const_inv;
         inv.TextureCacheInvalidationEnable = tex_inv;
         inv.InstructionCacheInvalidateEnable = inst_inv;
+        inv.VFCacheInvalidationEnable = vf_inv;
+        inv.L3ReadOnlyCacheInvalidationEnable = vf_inv;
         inv.PostSyncOperation = NoWrite;
         return nx_pack_emit(c, GFX125_PIPE_CONTROL_length, inv, GFX125_PIPE_CONTROL_pack);
     }
@@ -243,6 +245,8 @@ int nx_pipe_control(nx_cmd_buf *c, bool cs_stall, bool hdc, bool rt, bool depth,
     pc.ConstantCacheInvalidationEnable = const_inv;
     pc.TextureCacheInvalidationEnable = tex_inv;
     pc.InstructionCacheInvalidateEnable = inst_inv;
+    pc.VFCacheInvalidationEnable = vf_inv;
+    pc.L3ReadOnlyCacheInvalidationEnable = vf_inv;
     pc.PostSyncOperation = NoWrite;
     return nx_pack_emit(c, GFX125_PIPE_CONTROL_length, pc, GFX125_PIPE_CONTROL_pack);
 }
@@ -1258,8 +1262,8 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
                                GFX125_STATE_BASE_ADDRESS_pack);
             if (ret) return ret;
         }
-        /* SBA 之后失效 state/constant/texture cache。 */
-        ret = nx_pipe_control(c, false, false, false, false, false, true, true, true, false);
+        /* SBA 之后失效 state/constant/texture/VF/L3RO cache（每批首 draw 统一失效一次）。 */
+        ret = nx_pipe_control(c, false, false, false, false, false, true, true, true, false, true);
         if (ret) return ret;
 
         /* ---- 3DSTATE_BINDING_TABLE_POOL_ALLOC（SBA 之后单独设绑定表池） ---- */
@@ -1610,10 +1614,11 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
     {
         const nx_vs_meta &vs = d->pipe.vs;
         const uint32_t id_slot = vs.input_count;
-        if (vs.input_count || indices.index_size) {
+        if ((vs.input_count || indices.index_size) && !(d->batch_flags & NX_CMD_DRAW_SKIP_VF_STALL)) {
             struct GFX125_PIPE_CONTROL pc = { GFX125_PIPE_CONTROL_header };
             pc.CommandStreamerStallEnable = true;
             pc.VFCacheInvalidationEnable = true;
+            pc.L3ReadOnlyCacheInvalidationEnable = true;
             ret = nx_pack_emit(c, GFX125_PIPE_CONTROL_length, pc, GFX125_PIPE_CONTROL_pack);
             if (ret) return ret;
         }
@@ -1856,7 +1861,7 @@ extern "C" int nx_cmd_render_barrier(nx_cmd_buf *c)
 {
     if (!c)
         return -EINVAL;
-    return nx_pipe_control(c, true, true, true, true, true, false, false, true, false);
+    return nx_pipe_control(c, true, true, true, true, true, false, false, true, false, true);
 }
 
 extern "C" int nx_cmd_render_end(nx_cmd_buf *c)

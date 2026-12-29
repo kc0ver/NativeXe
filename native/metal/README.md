@@ -115,10 +115,11 @@
 ### M3 异步提交（2026-12-22 真机 PASS）
 
 - `NXDevice` 持有设备级串行提交队列 `_execQueue` 与完成队列 `_waitQueue`，以及 3 槽复用渲染状态/命令缓冲池。`commit` 异步派发到 `_execQueue`；纯渲染末尾批次经 `nx_submit_async` 提交后移交 `_waitQueue` 串行执行 `GEM_WAIT`、释放槽位并触发 `Completed` 与完成回调（遇到 blit/compute/event 前先排空 `_waitQueue`）。
-- CoreDisplay 的私有 SPI `commitAndWaitUntilSubmitted` 调用 `commit`：非 WindowServer 进程或内核 `debug.nvaccel_surface_gpu_on=0` 时等待 `Completed`；WindowServer 且内核开启 `debug.nvaccel_surface_gpu_on=1` 时，`commit` 先通过 `'XGDR'` selector 1（`nx_ws_surface_mark`）将写入的 `IOSurface` 标为 pending，`_waitQueue` 完成 `GEM_WAIT` 后再标为 ready，`commitAndWaitUntilSubmitted` 仅等待 `Scheduled`，由 `XeGfxAccel` 异步翻页线程等待完成标记实现 CPU/GPU 流水线重叠。
-- WindowServer 的 `MTLTextureUsageRenderTarget` `IOSurface` 走定向 LRU 缓存（最多 32 项 / 192 MiB，绝不缓存仅 `ShaderRead` 的客户端窗口 surface，支持 `/Library/XeGfx/nosurfpin` 1 秒热关），避免每帧在 `EXECBUFFER2` 中重复 wire 20 MB 显示目标页。
-- WindowServer 只读 `ShaderRead` 客户端 `IOSurface` 走 `GEM_CREATE` `shmem` staging 缓存（最多 32 项 / 192 MiB、`< 24 MiB`，空闲热态 BO 池 64 槽 / 384 MiB、`I915_MMAP_OFFSET_WB` 映射避免冷 `alloc+map+fault`；`IOSurfaceGetSeed` 脏检查跳过未变化窗口拷贝，变更时换用空闲池 BO 写入避免竞态；仅热态复用 BO 触发 `recopy >= 4 ms` 旁路到 `USERPTR`（128 槽 `_shmSlowSids`）；支持 `/Library/XeGfx/noshmstage` 与 `/Library/XeGfx/noshmseed` 热关）。
-- `NXCaPacing.mm` 仅在 `WindowServer` 内通过 `CASetDebugOption` 开启 `CA_FORCE_TRIPLE_BUFFERED_LATENCY`（支持 `/Library/XeGfx/notriplebuf` 1 秒热关），并轻量打点 `CAWindowServerDisplay` 外部更新耗时。
+- CoreDisplay 的私有 SPI `commitAndWaitUntilSubmitted` 调用 `commit`：通过内核 `'XGDR'` selector 1（`nx_ws_surface_mark(0, 0)`）能力探测而非进程名特判；当内核 `debug.nvaccel_surface_gpu_on=1` 且接受显示合成器标记时，`commit` 先将写入的 `IOSurface` 标为 pending，`_waitQueue` 完成等待后再标为 ready，`commitAndWaitUntilSubmitted` 仅等待 `Scheduled`；其他进程或关闭时等待 `Completed`。
+- 所有进程统一共享 `rtSurfCache`（RenderTarget / ShaderWrite `IOSurface` LRU，最多 32 项 / 192 MiB，支持 `/Library/XeGfx/nosurfpin` 1 秒热关）与 `shmSurfCache`（只读 `ShaderRead` `IOSurface` 优先走 `NXVramTag` (`NXV2`) + `flink` 跨进程零拷贝，无有效 tag 时回退 `WB` `shmem` staging 缓存，支持 `/Library/XeGfx/{noshmstage,noshmseed,novramtag}` 热关）。
+- `newBufferWithBytesNoCopy:` 优先对页对齐缓冲走 `GEM_USERPTR` 零拷贝（支持 `/Library/XeGfx/nonocopyup` 1 秒热关），回退路径走 `WB` staging + `didModifyRange:` 范围同步。
+- 批内 3D draw 默认开启 `NX_CMD_DRAW_SKIP_VF_STALL`（VF+L3RO cache 仅在批首 SBA 后与 `nx_cmd_render_barrier` 失效，支持 `/Library/XeGfx/vfstall` 1 秒恢复逐 draw VF stall），异步 `completionHandler:` 管线/库编译在后台并发队列执行。
+- `NXCaPacing.mm` 按运行时类探测 `CAWindowServerDisplay`（不按进程名特判），开启 `CA_FORCE_TRIPLE_BUFFERED_LATENCY`（支持 `/Library/XeGfx/notriplebuf` 1 秒热关）并轻量打点外部更新耗时。
 - `NXTexture` 支持存储/视图纹理 `swizzle`（`newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:`），`nx_cmd_render_target` 透传 `has_swizzle` / `swizzle[4]` 到 `isl_view.swizzle`。
 - `NXDevice` 补齐 `newComputePipelineStateWithDescriptor:error:` 与 `newComputePipelineStateWithDescriptor:completionHandler:`（`CA::OGL::MetalContext::get_compute_pipeline` 的 `compute_average_luma` 等调用路径）。
 - `NXRenderCommandEncoder` 实现 `memoryBarrierWithScope:afterStages:beforeStages:`、`memoryBarrierWithResources:count:afterStages:beforeStages:` 与 `textureBarrier`；线性 buffer 纹理视图行距校验放宽至 32B 对齐（由 ISL 做最终硬件校验）。

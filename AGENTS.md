@@ -17,6 +17,5 @@
   - 始终保留 `/Library/XeGfx/autostart.disabled` 与 `org.nativexe.onscreenwatch`。
   - `NMXAccel` 正被 `WindowServer` 使用时，绝不执行 `kmutil unload`。
   - 未经用户明确确认，不重启 `WindowServer`、不重建 AuxKC、不安装内核扩展。
-  - 在 `SecurityAgent`（`LoginUIKit → AvatarKit → VFX`）崩溃根因修好前，绝不在 `/Library/GPUBundles/nvmtl-allow.txt` 放行 `SecurityAgent`。
   - 仓库代码、脚本、文档与 git 提交中绝不写入 sudo 密码。
   - 查 macOS 统一日志始终用 `/usr/bin/log`（不要在 zsh 中用裸 `log`）。

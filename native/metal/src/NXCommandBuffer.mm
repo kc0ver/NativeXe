@@ -29,24 +29,25 @@ NSCountedSet<NSNumber *> *g_nx_ws_pending_holds = nil;
 
 bool nx_ws_kernel_waits(void)
 {
-    static int is_ws = -1;
-    if (is_ws < 0) {
-        const char *me = getprogname();
+    static int disabled = -1;
+    if (disabled < 0) {
         const char *off = getenv("NX_WS_NO_MARK");
-        is_ws = (me && strcmp(me, "WindowServer") == 0 && !(off && *off && strcmp(off, "0") != 0)) ? 1 : 0;
+        disabled = (off && *off && strcmp(off, "0") != 0) ? 1 : 0;
     }
-    if (!is_ws)
+    if (disabled)
         return false;
     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     const int cur = g_nx_ws_marks_on.load(std::memory_order_relaxed);
     const uint64_t last = g_nx_ws_marks_checked.load(std::memory_order_relaxed);
     if (cur < 0 || now - last > 1000000000ull) {
+        /* 能力探测：内核 'XGDR' selector 1 仅对显示合成器在 surface_gpu_on=1 时返回 0，
+         * 其他进程或关闭时返回 -ENOTSUP，无需按进程名特判。 */
         const int on = (nx_ws_surface_mark(0, 0) == 0) ? 1 : 0;
         const int prev = g_nx_ws_marks_on.exchange(on, std::memory_order_relaxed);
-        if (prev != on) {
+        if (prev != on && (prev >= 0 || on == 1)) {
             nx_oslog_msg("wsmark: %s",
                          on ? "enabled (swap waits in XeGfxAccel via XGDR selector 1)"
-                            : "disabled (waiting for each composite in WindowServer)");
+                            : "disabled (waiting for each composite)");
         }
         g_nx_ws_marks_checked.store(now, std::memory_order_relaxed);
         return on == 1;
@@ -114,13 +115,6 @@ void nx_ws_mark_ready(NXCommandBuffer *cb)
 
 static bool nx_cb_vram_tag_enabled(void)
 {
-    static int is_ws = -1;
-    if (is_ws < 0) {
-        const char *me = getprogname();
-        is_ws = (me && strcmp(me, "WindowServer") == 0) ? 1 : 0;
-    }
-    if (is_ws)
-        return false; /* 只有客户端生产者发布 NXVramTag，WindowServer 为消费者 */
     static std::atomic<uint64_t> last_chk{0};
     static std::atomic<int> enabled{1};
     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -134,12 +128,18 @@ static bool nx_cb_vram_tag_enabled(void)
 
 static void nx_vram_tag_publish(NXCommandBuffer *cb)
 {
-    if (!cb || !cb->_device || !cb->_device->_dev || !cb->_encoders.count || !nx_cb_vram_tag_enabled())
+    if (!cb || !cb->_device || !cb->_device->_dev || !cb->_encoders.count ||
+        cb->_wsKernelWaits || !nx_cb_vram_tag_enabled())
         return;
     auto publish_tex = [&](NXTexture *ct) {
         if (!ct || !ct->_surface || !ct->_bo)
             return;
-        if (ct->_surfaceBO && ct->_surfaceBO->_isFlink)
+        if (ct->_surfaceBO && (ct->_surfaceBO->_isFlink || ct->_surfaceBO->_isShmem))
+            return;
+        if (ct->_surfaceBO && ct->_surfaceBO->_vramTagPublished)
+            return;
+        const uint32_t sid = IOSurfaceGetID(ct->_surface);
+        if (!sid || ct->_bufferOffset >= 4096u)
             return;
         uint32_t flink = 0;
         char ferr[128] = {};
@@ -148,16 +148,20 @@ static void nx_vram_tag_publish(NXCommandBuffer *cb)
         struct nx_vram_tag tag{};
         tag.magic = NX_VRAM_TAG_MAGIC;
         tag.flink = flink;
+        tag.surface_id = sid;
         tag.seed = IOSurfaceGetSeed(ct->_surface);
         tag.width = (uint32_t)ct->_width;
         tag.height = (uint32_t)ct->_height;
         tag.bpr = (uint32_t)ct->_bytesPerRow;
         tag.fmt = (uint32_t)ct->_pixelFormat;
         tag.plane = (uint32_t)ct->_surfacePlane;
+        tag.offset = (uint32_t)ct->_bufferOffset;
         CFDataRef data = CFDataCreate(kCFAllocatorDefault, (const UInt8 *)&tag, sizeof(tag));
         if (data) {
             IOSurfaceSetValue(ct->_surface, CFSTR("NXVramTag"), data);
             CFRelease(data);
+            if (ct->_surfaceBO)
+                ct->_surfaceBO->_vramTagPublished = YES;
         }
     };
     for (id enc in cb->_encoders) {
@@ -225,9 +229,11 @@ static void nx_vram_tag_publish(NXCommandBuffer *cb)
 
 - (void)nx_syncFromHost:(const char *)reason
 {
-    if (!_hostPtr || !_hostLen || !_bo)
+    if (!_hostPtr || !_hostLen || !_bo || _hostUserptr || _hostImmutable)
         return;
-    void *m = nx_bo_map(_bo);
+    void *m = nx_bo_map_wb(_bo);
+    if (!m)
+        m = nx_bo_map(_bo);
     if (!m)
         return;
     if (memcmp(m, _hostPtr, _hostLen) != 0) {
@@ -260,9 +266,16 @@ static void nx_vram_tag_publish(NXCommandBuffer *cb)
 - (NSUInteger)heapOffset { return 0; }
 - (void)didModifyRange:(NSRange)range
 {
-    (void)range;
-    if (_hostPtr)
-        [self nx_syncFromHost:"didModify"];
+    if (!_hostPtr || !_hostLen || !_bo || _hostUserptr || _hostImmutable ||
+        range.location >= _hostLen || range.length == 0)
+        return;
+    const NSUInteger maxLen = _hostLen - range.location;
+    const NSUInteger len = range.length < maxLen ? range.length : maxLen;
+    void *m = nx_bo_map_wb(_bo);
+    if (!m)
+        m = nx_bo_map(_bo);
+    if (m)
+        memcpy((uint8_t *)m + range.location, (const uint8_t *)_hostPtr + range.location, len);
 }
 - (void)makeAliasable {}
 - (BOOL)isAliasable { return NO; }

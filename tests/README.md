@@ -96,7 +96,8 @@ bash tests/build_m1.sh
 
 | 用例 | 做什么 | 通过标准 |
 |---|---|---|
-| `m4_offline_checks` | CPU-only 离线校验 `nx_cmd_render_draw` 不变量（`MULTISAMPLE`/`SAMPLE_MASK` 必发、`NonPerspectiveBarycentricEnable`、`CutIndex`、2-RT MRT、`batch_flags`）、`nx_cmd_blt_copy` 8B 对齐与溢出拒绝、`nx_cmd_emit_compute` 与 `dirtyRow` bit-run 切分/合并 | **PASS（2026-12-26，`m4-fix87`，无需 `XeGfx`）**：`render invariants: ok (full=257 dw, skipped=128 dw, -50%)`、`blt/compute/dirty runs: ok`、`m4_offline_checks: PASS` |
+| `m4_offline_checks` | CPU-only 离线校验 `nx_cmd_render_draw` 不变量（`MULTISAMPLE`/`SAMPLE_MASK` 必发、`NonPerspectiveBarycentricEnable`、`CutIndex`、2-RT MRT、`batch_flags`、`NX_CMD_DRAW_SKIP_VF_STALL` / 批首与 `render_barrier` VF+L3RO 失效）、`nx_cmd_blt_copy` 8B 对齐与溢出拒绝、`nx_cmd_emit_compute` 与 `dirtyRow` bit-run 切分/合并 | **PASS（2026-12-29，M4 主线 2，无需 `XeGfx`）**：`render invariants: ok (full=260 dw, skipped=131 dw, -50%)`、`blt/compute/dirty runs: ok`、`m4_offline_checks: PASS` |
+| `m4_unified_mem_test` | M4 主线 2 端到端回归：双 `NXDevice` 通用 `rtSurfCache` + `NXVramTag`(`NXV2`) + `flink` 跨设备零拷贝（含 `IOSurface` seed 递增后读取）、`newBufferWithBytesNoCopy:` `GEM_USERPTR` 零拷贝与宿主写直见、32 笔连续索引绘制（`SKIP_VF_STALL`）与异步 `newRenderPipelineStateWithDescriptor:completionHandler:` | 待 `XeGfx` 加载后在真机跑 `NX_TEST_PLUGIN=$NX_OUT/metal/NXMTLDriver $NX_OUT/m4_unified_mem_test` 验收 |
 | `m4_caps_probe` | 探测 `8086:7D51` 上 `HAS_EXEC_TIMELINE_FENCES`、`DRM_CAP_SYNCOBJ_TIMELINE`、`GEM_CREATE_EXT_SET_PAT(3)`、`GEM_FLINK` | **PASS（2026-12-26 真机）**：全部返回 `1` / `OK` |
 | `m4_timeline_probe` | 裸 ioctl 验证 `TIMELINE_FENCES` + `SYNCOBJ_TIMELINE_WAIT`（无 `GEM_WAIT`）与跨引擎 `RENDER → BLT` 依赖 | **PASS（2026-12-26 真机）**：`exec=15–47 µs / wait=100–212 µs`、`cross-engine=0xbbbb0006` |
 | `m4_backend_timeline` | 通过 `nx_backend.h` 验证 `nx_timeline_*` 与跨引擎 `RENDER → BLT` 依赖 | **PASS（2026-12-26 真机）**：`RENDER->BLT wait=128us q=2 readback=0xbbbb0002` |

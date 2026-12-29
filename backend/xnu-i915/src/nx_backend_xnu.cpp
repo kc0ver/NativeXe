@@ -33,9 +33,9 @@ constexpr uint64_t kNxVaStart = 0x200000ull;      // 2 MiB（1 MiB 对齐）
 constexpr uint64_t kNxVaAlign = 0x100000ull;      // 1 MiB（Tile4 深度/模板 surface 要求 1 MiB 对齐）
 constexpr uint64_t kNxVaLimit = 1ull << 48;       // 48-bit ppGTT
 constexpr int64_t kNxWaitTimeoutNs = 5'000'000'000ll;
-constexpr size_t kNxBoPoolMaxCount = 128;
-constexpr size_t kNxBoPoolMaxBytes = 192ull << 20;
-constexpr size_t kNxBoPoolMaxItem = 16ull << 20;
+constexpr size_t kNxBoPoolMaxCount = 256;
+constexpr size_t kNxBoPoolMaxBytes = 256ull << 20;
+constexpr size_t kNxBoPoolMaxItem = 24ull << 20;
 
 /* 进程级 vm_map 变更锁：严格位于 d->lock 内层（绝不在持 g_nx_vm_lock 时拿 d->lock）。
  * 防止 XeGfx 0.0.48 的 xg_map_ioctl / xg_vm_map_ranges 与并发 MUNMAP / GEM_CLOSE
@@ -290,13 +290,13 @@ extern "C" nx_bo *nx_bo_alloc(nx_device *d, size_t size, char *err, size_t errle
         return NULL;
     }
     size_t alloc_size = (size_t)nx_align_up(size, 4096ull);
-    if (alloc_size <= (64u << 10)) {
+    if (alloc_size <= (256u << 10)) {
         size_t pow2 = 4096u;
         while (pow2 < alloc_size)
             pow2 <<= 1;
         alloc_size = pow2;
     }
-    const size_t max_ok = alloc_size <= (64u << 10)
+    const size_t max_ok = alloc_size <= (256u << 10)
         ? (alloc_size * 2u)
         : (alloc_size + (alloc_size >> 2) + (256u << 10));
 

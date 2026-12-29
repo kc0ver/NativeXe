@@ -358,6 +358,7 @@ typedef struct nx_cmd_index_buffer {
 #define NX_CMD_DRAW_SKIP_SBA_BTPA      (1u << 2) /* 批内共享状态池且指令基址未变：跳过 STATE_BASE_ADDRESS / BINDING_TABLE_POOL_ALLOC 及前后 stall */
 #define NX_CMD_DRAW_NO_END_STALL       (1u << 3) /* 批内下一笔不采样本 draw 目标：跳过尾部 RT/HDC/Depth/Untyped stall */
 #define NX_CMD_DRAW_SKIP_URB_ALLOC     (1u << 4) /* 批内 VS urb_entry_size 与上一笔相同：跳过重复的 3DSTATE_URB_ALLOC_* */
+#define NX_CMD_DRAW_SKIP_VF_STALL      (1u << 5) /* 跳过每 draw 的 VF cache CS stall（VF/L3RO invalidate 已在批首 SBA 后及 render_barrier 发射） */
 
 typedef struct nx_cmd_draw_3d {
     const nx_cmd_state_mem *state;

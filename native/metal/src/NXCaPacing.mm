@@ -125,8 +125,9 @@ signed char nx_swiz_finish(id self, SEL _cmd, void *ctx, uint32_t flags, uint64_
 __attribute__((constructor))
 static void nx_ca_pacing_init(void)
 {
-    const char *me = getprogname();
-    if (!me || strcmp(me, "WindowServer") != 0)
+    /* 按运行时类探测，仅在加载了 CAWindowServerDisplay 的合成器进程内生效，不按进程名特判。 */
+    Class cls = NSClassFromString(@"CAWindowServerDisplay");
+    if (!cls)
         return;
 
     g_get_opt_name = (CAGetDebugOptNameFn)dlsym(RTLD_DEFAULT, "CAGetDebugOptionEnvVariableName");
@@ -147,11 +148,6 @@ static void nx_ca_pacing_init(void)
                      (void *)g_get_opt_name, (void *)g_set_opt);
     }
 
-    Class cls = NSClassFromString(@"CAWindowServerDisplay");
-    if (!cls) {
-        nx_oslog_msg("ca-pacing: CAWindowServerDisplay class not found");
-        return;
-    }
     Method mBegin = class_getInstanceMethod(cls, sel_registerName("beginExternalUpdate:usingSoftwareRenderer:"));
     Method mFinish = class_getInstanceMethod(cls, sel_registerName("finishExternalUpdate:withFlags:debugInfo:"));
     if (mBegin && mFinish) {

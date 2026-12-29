@@ -12,9 +12,13 @@
 #include <objc/runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <errno.h>
 #include <fnmatch.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <map>
+#include <sys/mman.h>
 #include <sys/sysctl.h>
 #include <math.h>
 #include <stdarg.h>
@@ -22,6 +26,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
 #include <vector>
 
 int nx_log_enabled(void)
@@ -547,25 +553,157 @@ static bool nx_process_allowed(const char *me)
     return b;
 }
 
+static bool nx_nocopy_userptr_enabled(void)
+{
+    static std::atomic<uint64_t> last_chk{0};
+    static std::atomic<int> enabled{1};
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t prev = last_chk.load(std::memory_order_relaxed);
+    if (now - prev > 1000000000ull &&
+        last_chk.compare_exchange_strong(prev, now, std::memory_order_relaxed)) {
+        enabled.store(access("/Library/XeGfx/nonocopyup", F_OK) != 0 ? 1 : 0, std::memory_order_relaxed);
+    }
+    return enabled.load(std::memory_order_relaxed) != 0;
+}
+
+enum NxVmRangeKind {
+    NX_VM_RANGE_FALLBACK = 0,
+    NX_VM_RANGE_READONLY = 1,
+    NX_VM_RANGE_WRITABLE_ANON = 2,
+};
+
+static NxVmRangeKind nx_classify_vm_range(void *pointer, size_t pageSize)
+{
+    mach_vm_address_t cur = (mach_vm_address_t)(uintptr_t)pointer;
+    const mach_vm_address_t end = cur + (mach_vm_size_t)pageSize;
+    if (end <= cur)
+        return NX_VM_RANGE_FALLBACK;
+    bool anyWritable = false;
+    bool allWritableAnon = true;
+    while (cur < end) {
+        mach_vm_address_t raddr = cur;
+        mach_vm_size_t rsize = 0;
+        natural_t depth = 1;
+        vm_region_submap_info_data_64_t info{};
+        mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+        kern_return_t kr = mach_vm_region_recurse(mach_task_self(), &raddr, &rsize, &depth,
+                                                  (vm_region_recurse_info_t)&info, &count);
+        if (kr != KERN_SUCCESS || rsize == 0 || raddr > cur)
+            return NX_VM_RANGE_FALLBACK;
+        if (!(info.protection & VM_PROT_READ))
+            return NX_VM_RANGE_FALLBACK;
+        const bool writable = (info.protection & VM_PROT_WRITE) != 0;
+        if (writable)
+            anyWritable = true;
+        if (!writable || info.external_pager != 0 ||
+            info.share_mode == SM_COW || info.share_mode == SM_EMPTY) {
+            allWritableAnon = false;
+        }
+        const mach_vm_address_t next = raddr + rsize;
+        if (next <= cur)
+            return NX_VM_RANGE_FALLBACK;
+        cur = next;
+    }
+    if (!anyWritable)
+        return NX_VM_RANGE_READONLY;
+    return allWritableAnon ? NX_VM_RANGE_WRITABLE_ANON : NX_VM_RANGE_FALLBACK;
+}
+
 - (id<MTLBuffer>)newBufferWithBytesNoCopy:(void *)pointer length:(NSUInteger)length
                                   options:(MTLResourceOptions)options
                               deallocator:(void (^)(void *, NSUInteger))deallocator
 {
-    // 不要用 GEM_USERPTR 直接 pin 调用方页（XNU i915 shim 释放路径有 pmap_recycle_page /
-    // VM map copies zone panic 风险）。改为持有自有 GEM BO + 记录 _hostPtr/_hostDealloc，
-    // 每次提交前将调用方原内存的最新字节回灌到 _bo，并在 dealloc 时调用 _hostDealloc。
+    if (!_dev || length == 0)
+        return nil;
+    // 主线 1 已根治 GEM_USERPTR 的 pmap_recycle_page；但 WindowServer 会对只读 mmap 资产
+    // （VM_PROT_READ 无写权限）调用 newBufferWithBytesNoCopy:，若直接走可写 GEM_USERPTR
+    // 会在 EXECBUFFER2 时触发 xg_vm_x_hold_user prepare 0x2 (KERN_PROTECTION_FAILURE / EFAULT)。
+    // 用 mach_vm_region_recurse 分类：
+    //   1. 可写匿名页对齐区 -> GEM_USERPTR 零拷贝（0 memcpy / 0 memcmp，支持 /Library/XeGfx/nonocopyup 热关）；
+    //   2. 纯只读区（!VM_PROT_WRITE）-> 一次性拷贝到 WB BO 并标 _hostImmutable=YES（0 memcmp）；
+    //   3. 其他（非对齐/COW/external_pager）-> WB 映射 staging BO（比旧 WC 快 ~100x）。
+    const bool pageAligned = pointer && (((uintptr_t)pointer & 4095u) == 0);
+    const size_t pageSize = ((size_t)length + 4095u) & ~(size_t)4095u;
+    const NxVmRangeKind vmKind = (pageAligned && pageSize >= (size_t)length)
+        ? nx_classify_vm_range(pointer, pageSize) : NX_VM_RANGE_FALLBACK;
+
+    if (vmKind == NX_VM_RANGE_WRITABLE_ANON && nx_nocopy_userptr_enabled()) {
+        const size_t npages = pageSize / 4096u;
+        char svec[256];
+        char *vec = npages <= sizeof(svec) ? svec : (char *)calloc(npages, 1);
+        if (vec) {
+            const int mc = mincore(pointer, pageSize, vec);
+            if (vec != svec)
+                free(vec);
+            if (mc == 0) {
+                char uerr[256] = {};
+                nx_bo *ubo = nx_bo_import_host(_dev, pointer, pageSize, uerr, sizeof(uerr));
+                if (ubo) {
+                    NXBuffer *b = [NXBuffer new];
+                    if (b) {
+                        b->_device = self;
+                        b->_bo = ubo;
+                        b->_length = length;
+                        b->_options = options;
+                        b->_hostPtr = pointer;
+                        b->_hostLen = length;
+                        b->_hostUserptr = YES;
+                        b->_hostImmutable = NO;
+                        if (deallocator)
+                            b->_hostDealloc = [deallocator copy];
+                        static unsigned s_up_log = 0;
+                        if (s_up_log < 12) {
+                            s_up_log++;
+                            nx_oslog_msg("nocopy-buf(userptr): len=%lu ptr=%p dealloc=%d opt=0x%lx",
+                                         (unsigned long)length, pointer, deallocator != nil,
+                                         (unsigned long)options);
+                        }
+                        return b;
+                    }
+                    nx_bo_free(_dev, ubo);
+                }
+            }
+        }
+    }
+
+    char err[256] = {};
+    nx_bo *sbo = nx_bo_alloc(_dev, length, err, sizeof(err));
+    if (!sbo) {
+        nx_log_msg("nocopy buffer alloc %lu failed: %s", (unsigned long)length, err);
+        return nil;
+    }
+    void *m = nx_bo_map_wb(sbo);
+    if (!m)
+        m = nx_bo_map(sbo);
+    if (!m) {
+        nx_bo_free(_dev, sbo);
+        return nil;
+    }
+    if (pointer)
+        memcpy(m, pointer, length);
+    NXBuffer *b = [NXBuffer new];
+    if (!b) {
+        nx_bo_free(_dev, sbo);
+        return nil;
+    }
+    b->_device = self;
+    b->_bo = sbo;
+    b->_length = length;
+    b->_options = options;
+    if (pointer) {
+        b->_hostPtr = pointer;
+        b->_hostLen = length;
+        b->_hostUserptr = NO;
+        b->_hostImmutable = (vmKind == NX_VM_RANGE_READONLY) ? YES : NO;
+        if (deallocator)
+            b->_hostDealloc = [deallocator copy];
+    }
     static unsigned s_nc_log = 0;
     if (s_nc_log < 12) {
         s_nc_log++;
-        nx_oslog_msg("nocopy-buf: len=%lu ptr=%p dealloc=%d opt=0x%lx",
+        nx_oslog_msg("nocopy-buf(%s): len=%lu ptr=%p dealloc=%d opt=0x%lx",
+                     b->_hostImmutable ? "ro-wb" : "wb-stage",
                      (unsigned long)length, pointer, deallocator != nil, (unsigned long)options);
-    }
-    NXBuffer *b = (NXBuffer *)[self newBufferWithBytes:pointer length:length options:options];
-    if (b && pointer && length > 0) {
-        b->_hostPtr = pointer;
-        b->_hostLen = length;
-        if (deallocator)
-            b->_hostDealloc = [deallocator copy];
     }
     return b;
 }
@@ -649,13 +787,15 @@ static bool nx_process_allowed(const char *me)
 - (void)newLibraryWithSource:(NSString *)source options:(MTLCompileOptions *)options
            completionHandler:(MTLNewLibraryCompletionHandler)completionHandler
 {
-    NSError *e = nil;
-    id<MTLLibrary> lib = [self newLibraryWithSource:source options:options error:&e];
-    if (completionHandler) {
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            completionHandler(lib, e);
-        });
-    }
+    NSString *srcCopy = [source copy];
+    MTLCompileOptions *optCopy = [options copy];
+    MTLNewLibraryCompletionHandler cb = [completionHandler copy];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *e = nil;
+        id<MTLLibrary> lib = [self newLibraryWithSource:srcCopy options:optCopy error:&e];
+        if (cb)
+            cb(lib, e);
+    });
 }
 
 /* CoreImage（含 iconservicesagent / WindowServer / Spotlight）在 Tahoe 上会调用
@@ -812,13 +952,14 @@ static bool nx_process_allowed(const char *me)
 - (void)newLibraryWithStitchedDescriptor:(MTLStitchedLibraryDescriptor *)descriptor
                        completionHandler:(MTLNewLibraryCompletionHandler)completionHandler
 {
-    NSError *e = nil;
-    id<MTLLibrary> lib = [self newLibraryWithStitchedDescriptor:descriptor error:&e];
-    if (completionHandler) {
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            completionHandler(lib, e);
-        });
-    }
+    MTLStitchedLibraryDescriptor *descCopy = [descriptor copy];
+    MTLNewLibraryCompletionHandler cb = [completionHandler copy];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *e = nil;
+        id<MTLLibrary> lib = [self newLibraryWithStitchedDescriptor:descCopy error:&e];
+        if (cb)
+            cb(lib, e);
+    });
 }
 
 - (id<MTLLibrary>)newLibraryWithStitchedDescriptorSPI:(id)descriptor error:(NSError **)err
@@ -877,13 +1018,13 @@ static bool nx_process_allowed(const char *me)
 - (void)newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
                           completionHandler:(MTLNewComputePipelineStateCompletionHandler)completionHandler
 {
-    NSError *e = nil;
-    id<MTLComputePipelineState> ps = [self newComputePipelineStateWithFunction:computeFunction error:&e];
-    if (completionHandler) {
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            completionHandler(ps, e);
-        });
-    }
+    MTLNewComputePipelineStateCompletionHandler cb = [completionHandler copy];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *e = nil;
+        id<MTLComputePipelineState> ps = [self newComputePipelineStateWithFunction:computeFunction error:&e];
+        if (cb)
+            cb(ps, e);
+    });
 }
 
 - (void)newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
@@ -891,13 +1032,13 @@ static bool nx_process_allowed(const char *me)
                           completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)completionHandler
 {
     (void)options;
-    NSError *e = nil;
-    id<MTLComputePipelineState> ps = [self newComputePipelineStateWithFunction:computeFunction error:&e];
-    if (completionHandler) {
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            completionHandler(ps, nil, e);
-        });
-    }
+    MTLNewComputePipelineStateWithReflectionCompletionHandler cb = [completionHandler copy];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *e = nil;
+        id<MTLComputePipelineState> ps = [self newComputePipelineStateWithFunction:computeFunction error:&e];
+        if (cb)
+            cb(ps, nil, e);
+    });
 }
 
 - (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
@@ -914,13 +1055,14 @@ static bool nx_process_allowed(const char *me)
 - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
                             completionHandler:(MTLNewComputePipelineStateCompletionHandler)completionHandler
 {
-    NSError *e = nil;
-    id<MTLComputePipelineState> ps = [self newComputePipelineStateWithDescriptor:descriptor error:&e];
-    if (completionHandler) {
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            completionHandler(ps, e);
-        });
-    }
+    MTLComputePipelineDescriptor *descCopy = [descriptor copy];
+    MTLNewComputePipelineStateCompletionHandler cb = [completionHandler copy];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *e = nil;
+        id<MTLComputePipelineState> ps = [self newComputePipelineStateWithDescriptor:descCopy error:&e];
+        if (cb)
+            cb(ps, e);
+    });
 }
 
 - (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
@@ -942,16 +1084,17 @@ static bool nx_process_allowed(const char *me)
                                       options:(MTLPipelineOption)options
                             completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)completionHandler
 {
-    NSError *e = nil;
-    id<MTLComputePipelineState> ps = [self newComputePipelineStateWithDescriptor:descriptor
-                                                                          options:options
-                                                                       reflection:NULL
-                                                                            error:&e];
-    if (completionHandler) {
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            completionHandler(ps, nil, e);
-        });
-    }
+    MTLComputePipelineDescriptor *descCopy = [descriptor copy];
+    MTLNewComputePipelineStateWithReflectionCompletionHandler cb = [completionHandler copy];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *e = nil;
+        id<MTLComputePipelineState> ps = [self newComputePipelineStateWithDescriptor:descCopy
+                                                                              options:options
+                                                                           reflection:NULL
+                                                                                error:&e];
+        if (cb)
+            cb(ps, nil, e);
+    });
 }
 
 // ---- MTLDevice 私有 SPI：系统 Metal 编译器（_MTLGetMTLCompilerLLVMVersionForDevice）
@@ -1450,29 +1593,31 @@ static bool nx_blend_attachment(MTLRenderPipelineColorAttachmentDescriptor *ca, 
 - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
                            completionHandler:(MTLNewRenderPipelineStateCompletionHandler)completionHandler
 {
-    NSError *e = nil;
-    id<MTLRenderPipelineState> ps = [self newRenderPipelineStateWithDescriptor:descriptor error:&e];
-    if (completionHandler) {
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            completionHandler(ps, e);
-        });
-    }
+    MTLRenderPipelineDescriptor *descCopy = [descriptor copy];
+    MTLNewRenderPipelineStateCompletionHandler cb = [completionHandler copy];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *e = nil;
+        id<MTLRenderPipelineState> ps = [self newRenderPipelineStateWithDescriptor:descCopy error:&e];
+        if (cb)
+            cb(ps, e);
+    });
 }
 
 - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
                                      options:(MTLPipelineOption)options
                            completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)completionHandler
 {
-    NSError *e = nil;
-    id<MTLRenderPipelineState> ps = [self newRenderPipelineStateWithDescriptor:descriptor
-                                                                       options:options
-                                                                    reflection:NULL
-                                                                         error:&e];
-    if (completionHandler) {
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            completionHandler(ps, nil, e);
-        });
-    }
+    MTLRenderPipelineDescriptor *descCopy = [descriptor copy];
+    MTLNewRenderPipelineStateWithReflectionCompletionHandler cb = [completionHandler copy];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *e = nil;
+        id<MTLRenderPipelineState> ps = [self newRenderPipelineStateWithDescriptor:descCopy
+                                                                           options:options
+                                                                        reflection:NULL
+                                                                             error:&e];
+        if (cb)
+            cb(ps, nil, e);
+    });
 }
 
 - (NXRenderPipelineState *)nx_clearPipelineWithColorFormat:(MTLPixelFormat)colorFormat
@@ -1990,15 +2135,17 @@ static int nx_function_set_constants(NXFunction *fn, MTLFunctionConstantValues *
 - (NSUInteger)functionConstantCount { return 0; }
 - (const void *)bitCodeHash
 {
-    if (!_bcHashed) {
-        NSMutableData *d = [NSMutableData data];
-        [d appendData:[(_name ?: @"") dataUsingEncoding:NSUTF8StringEncoding]];
-        if (_library && _library->_data.length)
-            [d appendData:_library->_data];
-        if (_funcConstants.length)
-            [d appendData:_funcConstants];
-        CC_SHA256(d.bytes, (CC_LONG)d.length, _bcHash);
-        _bcHashed = YES;
+    @synchronized (self) {
+        if (!_bcHashed) {
+            NSMutableData *d = [NSMutableData data];
+            [d appendData:[(_name ?: @"") dataUsingEncoding:NSUTF8StringEncoding]];
+            if (_library && _library->_data.length)
+                [d appendData:_library->_data];
+            if (_funcConstants.length)
+                [d appendData:_funcConstants];
+            CC_SHA256(d.bytes, (CC_LONG)d.length, _bcHash);
+            _bcHashed = YES;
+        }
     }
     return _bcHash;
 }

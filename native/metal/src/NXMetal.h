@@ -94,12 +94,12 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt);
     nx_cmd_buf *_computeCmdBuf;                  /* 复用的 compute 命令流缓冲 */
     NSMutableArray<NXTexture *> *_snapshotCache; /* 复用的 render-target 自采样快照（最多 32 张） */
     NXRenderPipelineState *_copyPipeline;        /* GPU targetSnapshot 拷贝管线（txf，按需编译） */
-    os_unfair_lock _rtSurfCacheLock;             /* 仅缓存 WindowServer RenderTarget IOSurface（最多 32 项 / 192 MiB） */
+    os_unfair_lock _rtSurfCacheLock;             /* 通用 RenderTarget/Writable IOSurface 缓存（最多 32 项 / 192 MiB） */
     NSMutableArray *_rtSurfCache;
     size_t _rtSurfCacheBytes;
     uint64_t _rtSurfHits;
     uint64_t _rtSurfMisses;
-    os_unfair_lock _shmSurfCacheLock;            /* WindowServer 只读 ShaderRead IOSurface 的 shmem staging 缓存（零 GEM_USERPTR） */
+    os_unfair_lock _shmSurfCacheLock;            /* 通用只读 ShaderRead IOSurface 缓存（优先 flink 零拷贝，回退 shmem staging） */
     NSMutableArray *_shmSurfCache;
     size_t _shmSurfCacheBytes;
     nx_bo *_shmFreeBOs[NX_SHM_FREE_MAX];
@@ -112,6 +112,9 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt);
     uint64_t _shmFreeReuses;
     uint64_t _shmFlinkHits;
     uint64_t _shmFlinkOpens;
+    uint64_t _shmFlinkNoTag;
+    uint64_t _shmFlinkMetaMiss;
+    uint64_t _shmFlinkOpenFail;
     uint64_t _shmLockUs;
     uint64_t _shmCopyUs;
     uint64_t _shmUnlockUs;
@@ -158,7 +161,7 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt);
                                                      error:(NSError **)err;
 @end
 
-// Metal buffer：一块 GEM BO + WC CPU 映射（newBufferWithBytesNoCopy 另记 hostPtr 并按需回灌）。
+// Metal buffer：一块 GEM BO + CPU 映射（newBufferWithBytesNoCopy 优先 GEM_USERPTR 零拷贝，回退 WB staging）。
 @interface NXBuffer : NSObject <MTLBuffer> {
 @public
     NXDevice *_device;
@@ -168,6 +171,8 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt);
     NSString *_label;
     void *_hostPtr;
     NSUInteger _hostLen;
+    BOOL _hostUserptr;
+    BOOL _hostImmutable;
     void (^_hostDealloc)(void *, NSUInteger);
 }
 - (instancetype)initWithDevice:(NXDevice *)dev length:(NSUInteger)length
@@ -205,7 +210,7 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt);
 }
 @end
 
-// 仅用于 WindowServer RenderTarget swapchain IOSurface 的共享 BO 缓存（最多 32 项 / 192 MiB）。
+// 通用 IOSurface 共享 BO 缓存条目（RenderTarget USERPTR / 跨进程 flink / shmem staging）。
 @interface NXSurfaceBO : NSObject {
 @public
     __unsafe_unretained NXDevice *_device;
@@ -221,23 +226,27 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt);
     uint32_t _height;
     size_t _bpr;
     MTLPixelFormat _pixelFormat;
-    BOOL _isShmem;   /* YES = GEM_CREATE staging BO（无 GEM_USERPTR，不 hold IOSurfaceRef） */
-    BOOL _isFlink;   /* YES = GEM_OPEN 跨进程零拷贝共享 BO（释放仅 GEM_CLOSE，延后到 _waitQueue） */
+    BOOL _isShmem;          /* YES = GEM_CREATE staging BO（无 GEM_USERPTR） */
+    BOOL _isFlink;          /* YES = GEM_OPEN 跨进程零拷贝共享 BO（释放延后到 _waitQueue） */
+    BOOL _vramTagPublished; /* YES = 已向该 IOSurface 发布稳定的 NXVramTag */
     uint32_t _flinkName;
+    uint32_t _offset;       /* flink 共享 BO 的页内起始偏移 */
 }
 @end
 
 /* 跨进程 GPU 零拷贝共享元数据（存入 IOSurface property "NXVramTag"）。 */
-#define NX_VRAM_TAG_MAGIC 0x4e585654u /* 'NXVT' */
+#define NX_VRAM_TAG_MAGIC 0x4e585632u /* 'NXV2' */
 struct nx_vram_tag {
     uint32_t magic;
     uint32_t flink;
+    uint32_t surface_id;
     uint32_t seed;
     uint32_t width;
     uint32_t height;
     uint32_t bpr;
     uint32_t fmt;
     uint32_t plane;
+    uint32_t offset;
 };
 
 // 纹理可持有自有 BO、导入 IOSurface，或引用 NXBuffer 中的一段线性内存。

@@ -86,12 +86,18 @@
 
 ---
 
-## 6. 待解决问题：主线 2（全桌面 60fps）与主线 3（剩余 UI 缺陷）
+## 6. 主线 2（全桌面 60fps 与通用内存架构，进行中）
 
-- **主线 2 重点**：
-  - 定量拆解“打开 App 菜单 / 顶部控制中心掉帧”的 16.6 ms 预算构成（CPU `recopy` vs 毛玻璃多 pass vs 首帧编译 vs GPU 等待）；
-  - 消除 `NXTexture.mm` 中 `strcmp(me, "WindowServer") == 0` 等单进程特判，为所有客户端统一 `IOSurface`/BO 池与 `flink` 零拷贝，彻底压低 `USERPTR` 与 `MUNMAP` 抖动。
-- **主线 3 已知桌面 UI 缺陷清单**：
+### 6.1 Round 1 实测教训与已验证收益（2026-12-29 真机）
+- **只读 `mmap` 不可走可写 `GEM_USERPTR`**：`WindowServer` 会将只读资产映射（`VM_PROT_READ`，不含 `VM_PROT_WRITE`）传入 `newBufferWithBytesNoCopy:`；仅用 `mincore()` 检查驻留会导致内核 `xg_vm_x_hold_user` 调用 `IOMemoryDescriptor::prepare(kIODirectionInOut)` 返回 `KERN_PROTECTION_FAILURE (0x2)` 并触发 `EXECBUFFER2: EFAULT`（黑屏仅见鼠标）。现改为经 `mach_vm_region_recurse` 分类：只读页走一次性 WB 拷贝（`_hostImmutable=YES`，0 `memcmp`、0 `EFAULT`），仅可写匿名非 external-pager / 非 COW 页走 `GEM_USERPTR`。
+- **跨进程 `flink` 共享与释放顺序**：`NXVramTag` 升级为 `NXV2`（去除了 `tag.seed == curSeed` 门控并携带 `surface_id`/`offset`）；所有非 `_wsKernelWaits` 写端共享发布路径，所有 `ShaderRead` 读端无视 24 MiB 门槛优先 `flink` 命中（`fmiss=4947/0/0`，`metaMiss=0, openFail=0`）。`NXSurfaceBO dealloc` 必须在 `_waitQueue` 上先完成 `nx_bo_free`（含内核 sync userptr flush）再 `CFRelease(surf)`，防止跨进程 `IOSurface` 提前释放。
+- **去进程名特判与 CPU/编码收益**：彻底移除 `NXTexture.mm`/`NXCommandBuffer.mm`/`NXCaPacing.mm` 中全部 `strcmp(me, "WindowServer") == 0` 特判；`WindowServer` `enc` 从 `2.9–7.2 ms`（启动 `80–123 ms`）降至 **`0.12–0.56 ms`**（启动 `0.61 ms`），`%CPU` 从 `96.5%` 降至 `15.4%–42.6%`，`iconservicesagent` `exec` 从 `1.60 ms` 降至 `0.55 ms`（`upF=0.0`）。
+- **Round 2 待攻克瓶颈**：
+  1. GPU `wait-top` 在控制中心/菜单仍为 `15.0–20.2 ms`（`cp=12–37` 自采样快照、`sk=0.0`）；
+  2. 未写 `NXVramTag` 的 CPU 侧大表面（`2880×1580` 16.7 MB）及 `NXBlit` 写端导致 `fmiss=noTag` 仍触发 `2.6 ms` CPU `recopy`；
+  3. 用户实测反馈“App 窗口弹出流畅但图标出现仍滞后”，需定量定位原因。
+
+## 7. 待解决问题：主线 3（剩余 UI 缺陷）
   - [ ] 窗口左上角三色按钮点击缩小后消失、部分窗口圆点内缺 `×`/`-`/`⤢` 符号；
   - [ ] Safari 右上液态玻璃工具栏下载按钮不可见；
   - [ ] Dock 右键菜单透明无高斯模糊；

@@ -65,6 +65,9 @@ struct CmdWalk {
     uint32_t walker_barriers = 0;
     uint32_t blt_copy = 0;
     uint32_t mi_flush_dw = 0;
+    uint32_t pipe_control = 0;
+    uint32_t pc_vf_inv = 0;
+    uint32_t pc_vf_cs_stall = 0;
     uint32_t bb_end = 0;
     bool unknown = false;
 };
@@ -127,6 +130,23 @@ CmdWalk walk_cmd(const nx_cmd_buf *c, bool expect_blt)
     static const uint32_t h_walker = hdr_of(NX_HDR_DW0(GFX125_COMPUTE_WALKER));
     static const uint32_t h_blt = NX_HDR_DW0(GFX125_XY_BLOCK_COPY_BLT) & 0xffc00000u;
     static const uint32_t h_mi_flush = NX_HDR_DW0(GFX125_MI_FLUSH_DW) & 0xff800000u;
+    static const uint32_t h_pc = hdr_of(NX_HDR_DW0(GFX125_PIPE_CONTROL));
+    struct BitLoc { uint32_t dw, mask; };
+    static const auto find_pc_bit = [](auto set_fn) -> BitLoc {
+        struct GFX125_PIPE_CONTROL base = { GFX125_PIPE_CONTROL_header };
+        struct GFX125_PIPE_CONTROL mod = base;
+        set_fn(mod);
+        uint32_t db[GFX125_PIPE_CONTROL_length]{}, dm[GFX125_PIPE_CONTROL_length]{};
+        GFX125_PIPE_CONTROL_pack(nullptr, db, &base);
+        GFX125_PIPE_CONTROL_pack(nullptr, dm, &mod);
+        for (uint32_t k = 0; k < GFX125_PIPE_CONTROL_length; k++)
+            if (db[k] ^ dm[k])
+                return BitLoc{ k, db[k] ^ dm[k] };
+        return BitLoc{ 0u, 0u };
+    };
+    static const BitLoc pc_vf = find_pc_bit([](auto &p) { p.VFCacheInvalidationEnable = true; });
+    static const BitLoc pc_l3ro = find_pc_bit([](auto &p) { p.L3ReadOnlyCacheInvalidationEnable = true; });
+    static const BitLoc pc_cs = find_pc_bit([](auto &p) { p.CommandStreamerStallEnable = true; });
 
     /* Extract exact bit positions via genxml packer (no hand-coded bit positions). */
     static const struct { uint32_t dw, mask; } clip_np = []() {
@@ -212,7 +232,17 @@ CmdWalk walk_cmd(const nx_cmd_buf *c, bool expect_blt)
             w.cfe_state++;
         else if (cmd_id == h_walker)
             w.compute_walker++;
-        else if (expect_blt && (h & 0xffc00000u) == h_blt)
+        else if (cmd_id == h_pc) {
+            w.pipe_control++;
+            const bool has_vf = pc_vf.mask && len > pc_vf.dw && (dw[i + pc_vf.dw] & pc_vf.mask);
+            const bool has_l3 = pc_l3ro.mask && len > pc_l3ro.dw && (dw[i + pc_l3ro.dw] & pc_l3ro.mask);
+            const bool has_cs = pc_cs.mask && len > pc_cs.dw && (dw[i + pc_cs.dw] & pc_cs.mask);
+            if (has_vf && has_l3) {
+                w.pc_vf_inv++;
+                if (has_cs)
+                    w.pc_vf_cs_stall++;
+            }
+        } else if (expect_blt && (h & 0xffc00000u) == h_blt)
             w.blt_copy++;
         else if ((h & 0xff800000u) == h_mi_flush)
             w.mi_flush_dw++;
@@ -371,6 +401,31 @@ void test_render_invariants()
     check(nx_cmd_render_draw(cb, &d) == 0, "2-RT null RT1 draw returns 0");
     const uint32_t rt1_dw0 = *reinterpret_cast<const uint32_t *>(mem.data() + 0x1a40u);
     check(((rt1_dw0 >> 29) & 0x7u) == SURFTYPE_NULL, "m4-fix74 guard: null RT1 writes SURFTYPE_NULL");
+
+    /* 5b) M4 Track 2 guard: NX_CMD_DRAW_SKIP_VF_STALL eliminates per-draw CS_STALL on indexed draws
+     * while preserving VF+L3RO invalidation at batch start (SBA) and nx_cmd_render_barrier. */
+    nx_cmd_reset(cb);
+    d = make_base_draw(&st);
+    d.indices = { 0x600000ull, 64, 2, 0 };
+    d.vertex_count = 6;
+    d.batch_flags = NX_CMD_DRAW_SKIP_VF_STALL | NX_CMD_DRAW_NO_END_STALL;
+    check(nx_cmd_render_draw(cb, &d) == 0, "first draw with SKIP_VF_STALL returns 0");
+    CmdWalk w_vf0 = walk_cmd(cb, false);
+    check(w_vf0.pc_vf_inv == 1 && w_vf0.pc_vf_cs_stall == 0,
+          "M4-T2 guard: batch-start SBA invalidates VF+L3RO once without per-draw VF CS stall");
+
+    nx_cmd_reset(cb);
+    d.batch_flags = NX_CMD_DRAW_NO_FABRIC_FLUSH | NX_CMD_DRAW_NO_PIPELINE_SELECT |
+                    NX_CMD_DRAW_SKIP_SBA_BTPA | NX_CMD_DRAW_NO_END_STALL |
+                    NX_CMD_DRAW_SKIP_URB_ALLOC | NX_CMD_DRAW_SKIP_VF_STALL;
+    check(nx_cmd_render_draw(cb, &d) == 0, "mid-batch indexed draw with SKIP_VF_STALL returns 0");
+    CmdWalk w_vf1 = walk_cmd(cb, false);
+    check(w_vf1.pipe_control == 0, "M4-T2 guard: mid-batch indexed draw emits 0 PIPE_CONTROL stalls");
+
+    nx_cmd_reset(cb);
+    check(nx_cmd_render_barrier(cb) == 0, "nx_cmd_render_barrier returns 0");
+    CmdWalk w_bar = walk_cmd(cb, false);
+    check(w_bar.pc_vf_inv == 1, "M4-T2 guard: render_barrier invalidates VF+L3RO cache");
 
     /* 6) Invalid inputs rejected */
     nx_cmd_reset(cb);
