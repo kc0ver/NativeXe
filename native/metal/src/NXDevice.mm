@@ -182,7 +182,11 @@ static bool nx_process_allowed(const char *me)
     _waitQueue = dispatch_queue_create("org.nativexe.wait", DISPATCH_QUEUE_SERIAL);
     for (uint32_t s = 0; s < NX_RENDER_SCRATCH_SLOTS; s++)
         _renderSlotFree[s] = dispatch_semaphore_create(1);
-    if (nx_device_has_timeline(_dev)) {
+    // Work around XeGfx.kext _idr_preload calling blocking IOMallocZero under preemption_level 1
+    // during concurrent DRM_IOCTL_SYNCOBJ_CREATE (Kernel-2026-12-29-153848.panic). Default to
+    // GEM_WAIT; opt in with NX_USE_TIMELINE=1 once the kernel idr_preload path is fixed.
+    const char *useTl = getenv("NX_USE_TIMELINE");
+    if (useTl && strcmp(useTl, "1") == 0 && nx_device_has_timeline(_dev)) {
         char terr[128] = {};
         _renderTimeline = nx_timeline_create(_dev, 0, terr, sizeof(terr));
         if (!_renderTimeline)
@@ -1149,9 +1153,10 @@ static bool nx_blend_factor(MTLBlendFactor factor, bool source, nx_cmd_blend_fac
         NX_BLEND_ZERO, NX_BLEND_ONE, NX_BLEND_SRC_COLOR, NX_BLEND_INV_SRC_COLOR,
         NX_BLEND_SRC_ALPHA, NX_BLEND_INV_SRC_ALPHA, NX_BLEND_DST_COLOR, NX_BLEND_INV_DST_COLOR,
         NX_BLEND_DST_ALPHA, NX_BLEND_INV_DST_ALPHA, NX_BLEND_SRC_ALPHA_SATURATE,
-        NX_BLEND_CONST_COLOR, NX_BLEND_INV_CONST_COLOR, NX_BLEND_CONST_ALPHA, NX_BLEND_INV_CONST_ALPHA
+        NX_BLEND_CONST_COLOR, NX_BLEND_INV_CONST_COLOR, NX_BLEND_CONST_ALPHA, NX_BLEND_INV_CONST_ALPHA,
+        NX_BLEND_SRC1_COLOR, NX_BLEND_INV_SRC1_COLOR, NX_BLEND_SRC1_ALPHA, NX_BLEND_INV_SRC1_ALPHA
     };
-    static_assert(sizeof(factors) / sizeof(*factors) == MTLBlendFactorOneMinusBlendAlpha + 1);
+    static_assert(sizeof(factors) / sizeof(*factors) == MTLBlendFactorOneMinusSource1Alpha + 1);
     if (factor == MTLBlendFactorUnspecialized) {
         *out = source ? NX_BLEND_ONE : NX_BLEND_ZERO;
         return true;
@@ -1281,11 +1286,27 @@ static bool nx_blend_attachment(MTLRenderPipelineColorAttachmentDescriptor *ca, 
     }
 
     NXRenderPipelineState *ps = [NXRenderPipelineState new];
-    if (!nx_blend_attachment(ca, &ps->_blend))
+    if (!nx_blend_attachment(ca, &ps->_blend)) {
+        static uint32_t s_blog = 0;
+        if (__atomic_fetch_add(&s_blog, 1, __ATOMIC_RELAXED) < 16)
+            nx_oslog_msg("bad-blend[0]: fmt=%lu mask=0x%lx en=%d op=%lu/%lu rgb=%lu,%lu a=%lu,%lu",
+                         (unsigned long)fmt, (unsigned long)ca.writeMask, (int)ca.blendingEnabled,
+                         (unsigned long)ca.rgbBlendOperation, (unsigned long)ca.alphaBlendOperation,
+                         (unsigned long)ca.sourceRGBBlendFactor, (unsigned long)ca.destinationRGBBlendFactor,
+                         (unsigned long)ca.sourceAlphaBlendFactor, (unsigned long)ca.destinationAlphaBlendFactor);
         return nx_fail(err, @"NativeXe: unsupported color write mask or blend configuration");
+    }
     if (hasActiveCA1) {
-        if (!nx_blend_attachment(ca1, &ps->_blend1))
+        if (!nx_blend_attachment(ca1, &ps->_blend1)) {
+            static uint32_t s_blog1 = 0;
+            if (__atomic_fetch_add(&s_blog1, 1, __ATOMIC_RELAXED) < 16)
+                nx_oslog_msg("bad-blend[1]: fmt=%lu mask=0x%lx en=%d op=%lu/%lu rgb=%lu,%lu a=%lu,%lu",
+                             (unsigned long)ca1.pixelFormat, (unsigned long)ca1.writeMask, (int)ca1.blendingEnabled,
+                             (unsigned long)ca1.rgbBlendOperation, (unsigned long)ca1.alphaBlendOperation,
+                             (unsigned long)ca1.sourceRGBBlendFactor, (unsigned long)ca1.destinationRGBBlendFactor,
+                             (unsigned long)ca1.sourceAlphaBlendFactor, (unsigned long)ca1.destinationAlphaBlendFactor);
             return nx_fail(err, @"NativeXe: unsupported color[1] write mask or blend configuration");
+        }
         ps->_pixelFormat1 = ca1.pixelFormat;
     } else {
         ps->_blend1.disable_mask = 0xf;

@@ -74,8 +74,9 @@ void nx_bind_render_constants(const nx_shader_bin &shader, const nx_mtl_buffer_b
 
 int nx_pipeline_compile_stage(NXDevice *dev, NXFunction *fn, nx_air_stage stage,
                               nx_shader_bin *out_bin, nx_bo **out_bo,
-                              nx_cmd_sampler *inlineSamplers, NSError **err,
-                              NSArray *linked = nil)
+                              nx_cmd_sampler *inlineSamplers,
+                              nx_air_varying_names *varyingNames,
+                              NSError **err, NSArray *linked = nil)
 {
     if (!fn || !fn->_library || !fn->_library->_module) {
         nx_fail(err, @"NativeXe: render pipeline function has no library");
@@ -90,6 +91,7 @@ int nx_pipeline_compile_stage(NXDevice *dev, NXFunction *fn, nx_air_stage stage,
     nx_air_options aopts = {};
     NmAirInlineSamplerInfo inlineInfo[NX_AIR_MAX_INLINE_SAMPLERS] = {};
     aopts.inline_samplers = inlineSamplers ? inlineInfo : nullptr;
+    aopts.varying_names = varyingNames;
     if (fn->_funcConstantCount && fn->_funcConstants) {
         aopts.func_constants = (const nx_air_func_constant *)fn->_funcConstants.bytes;
         aopts.func_constant_count = fn->_funcConstantCount;
@@ -282,12 +284,14 @@ nx_cmd_sampler nx_cmd_sampler_from_mtl(NXSamplerState *s)
         return -EINVAL;
     }
 
+    nx_air_varying_names vsNames = {};
+    nx_air_varying_names fsNames = {};
     int ret = nx_pipeline_compile_stage(_device, _vertexFunction, NX_AIR_STAGE_VERTEX,
-                                        &_vs_bin, &_vs_bo, nullptr, err, _vertexLinked);
+                                        &_vs_bin, &_vs_bo, nullptr, &vsNames, err, _vertexLinked);
     if (ret != 0)
         return ret;
     ret = nx_pipeline_compile_stage(_device, _fragmentFunction, NX_AIR_STAGE_FRAGMENT,
-                                    &_fs_bin, &_fs_bo, _inlineSamplers, err, _fragmentLinked);
+                                    &_fs_bin, &_fs_bo, _inlineSamplers, &fsNames, err, _fragmentLinked);
     if (ret != 0) {
         if (_vs_bo) {
             nx_bo_free(_device->_dev, _vs_bo);
@@ -295,6 +299,35 @@ nx_cmd_sampler nx_cmd_sampler_from_mtl(NXSamplerState *s)
         }
         nx_shader_bin_destroy(&_vs_bin);
         return ret;
+    }
+    /* 按 [[user(...)]] 名称重新链接 FS 输入与 VS 输出槽位，避免 VS 含未引用/插入的
+     * varying 时（如 ANGLE/Skia 文本管线）按序号错配并读到 URB 未初始化值。 */
+    for (unsigned i = 0; i < _fs_bin.ps.num_varying_inputs && i < NX_MAX_VARYING_SOURCES; i++) {
+        if (_fs_bin.ps.point_coord_inputs & (1u << i))
+            continue;
+        const unsigned loc = _fs_bin.ps.varying_locations[i];
+        if (!loc || loc > NX_MAX_USER_VARYINGS)
+            continue;
+        const char *fname = fsNames.names[loc - 1];
+        if (!fname[0])
+            continue;
+        unsigned matched = NX_MAX_USER_VARYINGS;
+        for (unsigned j = 0; j < NX_MAX_USER_VARYINGS; j++) {
+            if (_vs_bin.vs.varying_slots[j] >= 3 && vsNames.names[j][0] &&
+                strcmp(vsNames.names[j], fname) == 0) {
+                matched = j;
+                break;
+            }
+        }
+        if (matched < NX_MAX_USER_VARYINGS) {
+            if (matched + 1 != loc)
+                _fs_bin.ps.varying_locations[i] = (uint8_t)(matched + 1);
+        } else {
+            static uint32_t s_miss_log = 0;
+            if (__atomic_fetch_add(&s_miss_log, 1, __ATOMIC_RELAXED) < 16)
+                nx_oslog_msg("varying-miss: in[%u] '%s' (fs_var=%u) not found in VS outputs",
+                             i, fname, loc - 1);
+        }
     }
     _compiled = YES;
     nx_log_msg("render pipeline: vs=%zuB ps=%zuB vs_va=0x%llx ps_va=0x%llx",

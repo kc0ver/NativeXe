@@ -22,7 +22,7 @@
 
 参考实现：ANV 的 `genX_pipeline.c` / `genX_gfx_state.c` 发出的状态序列可以逐字节对照。
 
-支持 2 个 color render target（`nx_cmd_draw_3d.has_rt1` / `rt1` / `blend1`，`kOffSurface1 = 0x1A40` 与 `BLEND_STATE_ENTRY[1]`，未绑定时回填 `SURFTYPE_NULL`）及 alpha 混合、独立 RGB/alpha 方程、常量混合色和颜色写掩码。索引绘制通过 `3DSTATE_INDEX_BUFFER` 和带扩展参数的 `3DPRIMITIVE` 提交 16/32 位索引及基顶点、基实例，并在 `3DSTATE_VF` 开启 Metal primitive restart（`IndexedDrawCutIndexEnable = true`，`CutIndex = 0xffff` / `0xffffffff`）。
+支持 2 个 color render target（`nx_cmd_draw_3d.has_rt1` / `rt1` / `blend1`，`kOffSurface1 = 0x1A40` 与 `BLEND_STATE_ENTRY[1]`，未绑定时回填 `SURFTYPE_NULL`）及 alpha 混合、独立 RGB/alpha 方程、常量混合色、颜色写掩码和单 RT 双源混合（`NX_BLEND_*SRC1*` → `BLENDFACTOR_*_SRC1_*`，当 FS 未置 `ps.dual_src_blend` 时自动禁用该 RT 的 `ColorBufferBlendEnable`）。索引与非索引绘制统一通过 `3DPRIMITIVE_EXTENDED`（`ExtendedParametersPresent = true`，对齐 ANV GFX11+，避免前一次索引绘制的 `ExtendedParameter0/1` 残留污染后续 `[[vertex_id]]` 清屏/绘制）提交，索引绘制通过 `3DSTATE_INDEX_BUFFER` 提交 16/32 位索引并在 `3DSTATE_VF` 开启 Metal primitive restart（`IndexedDrawCutIndexEnable = true`，`CutIndex = 0xffff` / `0xffffffff`）。
 
 ## 文件
 

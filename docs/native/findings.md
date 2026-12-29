@@ -925,6 +925,52 @@ id dev = [[NSClassFromString(@"NVMTLDevice") alloc] initWithAcceleratorPort:svc]
   - `batch-stat:` `n=200 avg=3868–4417 µs(enc=82–121 exec=353–489 q=14–29 wait=2097–4020) max=16429–29091 px=17.0–32.1/0.0M upF=3.1–5.9(11.2–22.4MB) r=200/0/0/0`。
   - 后续性能优化线索：`Antigravity Helper` 当前 `upF=5.9(22.4MB)` + `vm-stat` `mmap=500 pool_miss=500`，可继续排查 ANGLE 上传缓冲/纹理复用以进一步降低 GPU Helper CPU。
 
+### 22.19 `m4-fix94`：修复 ANGLE/Skia 文本偏青/偏绿/发黑（跨阶段 varying 名称重链接，2026-12-29）
+
+- **现象**：`Antigravity` 启用 ANGLE/Metal（`--disable-skia-graphite`）后，图标与纯色按钮正常，但所有文本呈现 `R=0`、偏青/纯绿/纯蓝/纯黑且按严格 2 个 quad（8 顶点 = 1 个 `VS SIMD8` 批次）周期交替；导出真实渲染 tile 可见 `Customize your setup` 逐双字交替 `Cu`(黑) → `st`(青) → `om`(黑) → `iz`(青)，`text_1.txt` 确认顶点颜色全部为纯白 `(255,255,255,255)`、`t0` 为正常 `R8Unorm 2048x2048`。
+- **根因**：临时抓取真实 lowered NIR 确认 `nir_5404`（VS）输出 3 个 varying：`VAR0`(`slot 2`)=`uv`、`VAR1`(`slot 3`)=`0.0, undef, undef, undef`、`VAR2`(`slot 4`)=`color`；而 `nir_5405`（FS）仅输入 2 个 varying：`VAR0`(`base=32`)=`uv`、`VAR1`(`base=33`)=`color`。`air-to-nir` 已将 `[[user(...)]]` / `generated(...)` 标签写入 `meta_.output_name_by_slot` / `meta_.input_name_by_slot`，但 NativeXe 此前未做跨阶段按名称链接，`nx_state_render.cpp` 直接按序号配对，导致 FS 把 `VS` 的 `VAR1`（`R=0.0, G/B/A=undef`）当成颜色读取。
+- **修复**（不改 `NXSC-v4` 缓存格式与 `nx_state_render.cpp`）：
+  1. `native/air-to-nir/include/nx_air.h`：新增 `nx_air_varying_names`（`char names[32][128]`）并在 `nx_air_options` 末尾追加可选输出字段 `varying_names`（零初始化安全）；
+  2. `native/air-to-nir/src/air_reader.cpp`：`nx_air_to_nir_ex` 在 lowering 成功后导出 VS `output_name_by_slot` 或 FS `input_name_by_slot`；
+  3. `native/metal/src/NXRender.mm`：`-[NXRenderPipelineState nx_compileWithError:]` 在 VS/FS 编译后按 `[[user(...)]]` / `generated(...)` 名称将 FS 的 `varying_locations[i]` 重映射到匹配的 VS `vsVar + 1`（找不到时保留原值并输出限频 `varying-miss:` 日志）。
+- **验证**：
+  - 实机 `varying-remap:` 捕获多组真实错配管线被正确重映射（`generated(25_uvTransformedCoords_7_S0Dv2_f)`、`generated(26_uvTransformedCoords_11_S0Dv2_f)`、`generated(14_uvcoverage_S0f)`、`generated(13_uvinColor_S0Dv4_f)`），**0 `varying-miss:`**；
+  - 全部 48/48 `ag-px` tile 读回 **`greenDom=0, cyan=0`**（修复前 `576x480` 为 `cyan=5069`、`1400x900` 为 `greenDom=162 cyan=17`），`best=0xffffffff max=(255,255,255)`；导出 PNG 肉眼确认 `此计算机 / nativexe / 选择分支 / 随时提问，@ 可提及，/ 可执行操作 / 未选择模型 / 请求审查 / 自动` 全部锐利中性白/灰。
+
+### 22.20 `m4-fix95`：双源混合（Dual-Source Blending，`NXSC-v5`，2026-12-29）
+
+- **现象**：`m4-fix94` 修正文本颜色后，运行中的 `Antigravity Helper[9741]` 仍以 60 FPS 刷屏 `NativeXe: error: NativeXe: unsupported color write mask or blend configuration`，界面伴随主聊天区滚动残影与纯白按钮；在 `NXDevice.mm` 补上限频 `bad-blend[0]` 诊断后，捕获唯一参数组合：`bad-blend[0]: fmt=80 mask=0xf en=1 op=0/0 rgb=1,18 a=1,18`（`MTLBlendFactorOne`, `MTLBlendFactorOneMinusSource1Alpha` = Skia 双源混合）。
+- **改动**（对照锁定 Mesa 26.2.5：`air_to_nir.cpp:9598`、`brw_compiler.c:80`、`brw_compile_fs.cpp:725-727`、`gen125_pack.h`、`anv/genX_gfx_state.c:1877`）：
+  1. `native/nir-to-xe/include/nx_compile.h` & `src/nx_compile.cpp`：新增 `nx_ps_meta.dual_src_blend`；在 `nx_lower_render_resources` 中将 FS `store_output` `(FRAG_RESULT_DATA0, dual_source_blend_index == 1)` 改写为 `(FRAG_RESULT_DUAL_SRC_BLEND, 0)` 并置 `outputs_written` 位，拒绝 `dual_src_blend && color_target_count > 1`（`-ENOTSUP`），回填 `prog_data.dual_src_blend`，缓存标签升至 `NXSC-v5|mesa-26.2.5`；
+  2. `native/xe-cmd/include/nx_cmd.h` & `src/nx_state_render.cpp`：新增 `NX_BLEND_SRC1_COLOR` / `NX_BLEND_INV_SRC1_COLOR` / `NX_BLEND_SRC1_ALPHA` / `NX_BLEND_INV_SRC1_ALPHA` 并映射至 `BLENDFACTOR_*_SRC1_*`；按 ANV 防护在非 dual-src FS 配 dual-src blend 因子时关闭 `ColorBufferBlendEnable`；
+  3. `native/metal/src/NXDevice.mm`：`nx_blend_factor()` 补齐 4 个 `MTLBlendFactor*Source1*` 因子并保留限频 `bad-blend[0]/[1]` 日志。
+- **验证**：`8086:7D51` 真机独立双源混合单测 **PASS**（`ONE,INV_SRC1_ALPHA`：`0xffcc997f` vs `0xffcc9980`；`ONE,INV_SRC1_COLOR`：`0xffff994c` vs `0xffff994d`），`m4_offline_checks: PASS`；待加速桌面下重启 `Antigravity` 目检验收并补跑 13 项全量回归。
+
+### 22.21 `m4-fix96`：绕开 `XeGfx.kext` `idr_preload` 并发内核 panic 与加固桌面武装脚本（2026-12-29）
+
+- **根因定位（[Kernel-2026-12-29-153848.panic](file:///Library/Logs/DiagnosticReports/Retired/Kernel-2026-12-29-153848.panic)）**：
+  - `panic: thread_invoke: preemption_level 1` in `TextInputMenuAgent`：`drm_syncobj_create_ioctl -> drm_syncobj_get_handle -> idr_preload -> XeGfx:_malloc -> IOMallocZero -> kalloc_ext -> lck_spin_sleep_with_inheritor`。
+  - 当 `/Library/GPUBundles/nvmtl-allow.txt` 处于黑名单 `!*` 时，武装 `stage 7` 瞬间 20+ 后台进程并发调用 `nx_timeline_create()`（`m4-fix88` 引入），撞上 `XeGfx.kext` `_idr_preload` 在关抢占状态下调用可阻塞 `IOMallocZero` 的内核缺陷；连续跑多个 GPU 测试进程同样可能触发。
+  - 同时查明连续崩溃导致 `XeGfxIntelFB` `boot guard`（`xeintelfb-starts`）连续 7 次拦截加载，使桌面退回 100% EFI 帧缓冲；在未加载 `XeGfxIntelFramebuffer` 时强行切换 `WindowServer` 会导致 `iop_ok=0` 异常桌面。
+- **用户态止血与加固**（`out/m4-fix96/metal/NXMTLDriver`，签名 `sha256: 181402d103a4...`，`m4_offline_checks: PASS`）：
+  1. `native/metal/src/NXDevice.mm`：`nx_timeline_create()` 改为仅在显式设置 `NX_USE_TIMELINE=1` 时启用，默认走稳健的 `GEM_WAIT`；
+  2. `/Library/GPUBundles/nvmtl-allow.txt` 退回安全 7 项白名单（`!WindowServer`、`!Antigravity Helper`、`!Terminal`、`!System Information`、`!system_profiler`、`!Spotlight`、`!iconservicesagent`，继续排除 `SecurityAgent`）；
+  3. `/Users/xiake/Desktop/一键武装并启动加速.command` 武装前强制校验 `ioreg -r -c XeGfxIntelFramebuffer -d 1`，若被 `boot guard` 拦截则自动清零 `nvram xeintelfb-starts=%00` 并中止切换、提示先正常重启。
+
+### 22.22 `m4-fix97`：修复索引绘制后 `3DPRIMITIVE` 残留 `ExtendedParameter0` 导致清屏失效（2026-12-29）
+
+- **现象**：`m4-fix95` 消除 `bad-blend[0]: rgb=1,18` 后，`Antigravity` 全程 0 `NativeXe: error`，但界面仍存在两处静默异常：① 工具栏 `→`、侧边栏 `Fix Lid Sleep`..`1` 时间戳、底部 `Gemini Neon 高` 全部堆叠成同一团小残影；② 聊天区滚动后旧文字叠画在底部输入框上方，且 `审查` 按钮底色异常。
+- **根因定位**：
+  - 隔离抓取 `Antigravity Helper` 渲染序列与 `512×1152` 侧边栏、`32×32` 离屏 RT 实图发现：上述 7 处低透明度元素全部复用同一张 `32×32` `BGRA8Unorm` 离屏纹理，且紧跟 `idx=2(bv>0)` 索引绘制之后每次 `load=2 (MTLLoadActionClear)` 的 `nx_clear_fs` 像素非零数保持 `140 → 326 → 413 → 443`（完全未清零），导致侧边栏逐行累叠 `→ + 2h` → `→ + 2h + 3d` → `→ + 2h + 3d + 8d`；而位于非索引绘制或 `bv=0` 之后的清屏则成功清零（`nz=0`）。
+  - 对照 `native/xe-cmd/src/nx_state_render.cpp` 与 Mesa 26.2.5 `anv/genX_cmd_draw.c:1280`：此前仅在 `indices.index_size || base_instance || uses_baseinstance` 时发 `3DPRIMITIVE_EXTENDED`，普通非索引绘制发 `3DPRIMITIVE`；但 Intel VF 的 `ExtendedParameter0`（`XP0`）是持久化硬件寄存器，前一次索引绘制留下的 `base_vertex`（如 `105`）会被下一次带 `uses_vertexid + uses_firstvertex` 的非索引绘制（`nx_clear_vs` / `clearVS` / `blitVS`）读出，使全屏清屏三角形 `vid` 变成 `105,106,107` 退化为零面积，清屏和部分 quad 绘制静默失效。
+- **修复**：
+  - `native/xe-cmd/src/nx_state_render.cpp`：对齐 Mesa ANV GFX11+（`_3DPRIMITIVE_DIRECT = GENX(3DPRIMITIVE_EXTENDED)`），所有绘制无条件发射 `3DPRIMITIVE_EXTENDED`（`ExtendedParametersPresent = true`，`ExtendedParameter0 = indices.index_size ? base_vertex : first_vertex`，`ExtendedParameter1 = base_instance`，`ExtendedParameter2 = 0`）。
+  - `tests/m4_offline_checks.cpp`：新增 `m4-fix97` 离线守卫，校验非索引绘制必发 `3DPRIMITIVE_EXTENDED` 且 `ExtendedParametersPresent=1`、`XP0=first_vertex`、`XP1=base_instance`。
+- **验证**：
+  - 实机重抓 `32×32` 离屏 RT **12/12 次 `j0_clr` 全部 `nz=0`**；
+  - 导出侧边栏 `side_06_512x1152.png` / `side_18_512x1152.png` 肉眼确认 `2h`、`9h`、`3d`、`4d`、`再显示 2 项` 全部锐利干净、零堆叠零残影；
+  - 零警告全量编出 `out/m4-fix97/metal/NXMTLDriver`，`m4_offline_checks: PASS`，已装机 `/Library/GPUBundles/NXMTLDriver.bundle`。
+
 
 
 

@@ -56,6 +56,9 @@ struct CmdWalk {
     uint32_t vf_cut_enabled = 0;
     uint32_t vf_cut_index = 0;
     uint32_t prim = 0;
+    uint32_t prim_ext_present = 0;
+    uint32_t prim_xp0 = 0;
+    uint32_t prim_xp1 = 0;
     uint32_t cfe_state = 0;
     uint32_t compute_walker = 0;
     uint32_t walker_slm = 0;
@@ -197,9 +200,15 @@ CmdWalk walk_cmd(const nx_cmd_buf *c, bool expect_blt)
                 w.vf_cut_enabled++;
             if (len >= 2)
                 w.vf_cut_index = dw[i + 1];
-        } else if (cmd_id == h_prim || cmd_id == h_prim_ext)
+        } else if (cmd_id == h_prim || cmd_id == h_prim_ext) {
             w.prim++;
-        else if (cmd_id == h_cfe)
+            /* GFX125_3DPRIMITIVE_EXTENDED: dw0 bit 11 = ExtendedParametersPresent, dw7 = XP0, dw8 = XP1 */
+            if (len >= GFX125_3DPRIMITIVE_EXTENDED_length && (dw[i + 0] & (1u << 11))) {
+                w.prim_ext_present++;
+                w.prim_xp0 = dw[i + 7];
+                w.prim_xp1 = dw[i + 8];
+            }
+        } else if (cmd_id == h_cfe)
             w.cfe_state++;
         else if (cmd_id == h_walker)
             w.compute_walker++;
@@ -275,6 +284,8 @@ void test_render_invariants()
           "full draw emits HS/TE/DS/STREAMOUT/GS");
     check(w_full.sf == 1 && w_full.raster == 1, "full draw emits SF + RASTER");
     check(w_full.prim == 1, "full draw emits 3DPRIMITIVE");
+    check(w_full.prim_ext_present == 1 && w_full.prim_xp0 == 0 && w_full.prim_xp1 == 0,
+          "m4-fix97 guard: non-indexed draw emits 3DPRIMITIVE_EXTENDED with XP0=0, XP1=0");
     check(w_full.clip == 1 && w_full.clip_nonpersp == 0, "full draw clip nonpersp=0");
 
     /* 2) m4-fix68/69 guard: ALL skip flags must still emit MULTISAMPLE + SAMPLE_MASK,

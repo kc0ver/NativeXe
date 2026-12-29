@@ -1054,7 +1054,8 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
         BLENDFACTOR_ZERO, BLENDFACTOR_ONE, BLENDFACTOR_SRC_COLOR, BLENDFACTOR_INV_SRC_COLOR,
         BLENDFACTOR_SRC_ALPHA, BLENDFACTOR_INV_SRC_ALPHA, BLENDFACTOR_DST_COLOR, BLENDFACTOR_INV_DST_COLOR,
         BLENDFACTOR_DST_ALPHA, BLENDFACTOR_INV_DST_ALPHA, BLENDFACTOR_SRC_ALPHA_SATURATE,
-        BLENDFACTOR_CONST_COLOR, BLENDFACTOR_INV_CONST_COLOR, BLENDFACTOR_CONST_ALPHA, BLENDFACTOR_INV_CONST_ALPHA
+        BLENDFACTOR_CONST_COLOR, BLENDFACTOR_INV_CONST_COLOR, BLENDFACTOR_CONST_ALPHA, BLENDFACTOR_INV_CONST_ALPHA,
+        BLENDFACTOR_SRC1_COLOR, BLENDFACTOR_INV_SRC1_COLOR, BLENDFACTOR_SRC1_ALPHA, BLENDFACTOR_INV_SRC1_ALPHA
     };
     constexpr enum GFX125_3D_Color_Buffer_Blend_Function ops[] = {
         BLENDFUNCTION_ADD, BLENDFUNCTION_SUBTRACT, BLENDFUNCTION_REVERSE_SUBTRACT,
@@ -1074,7 +1075,13 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
     entry.DestinationBlendFactor = BLENDFACTOR_ZERO;
     entry.SourceAlphaBlendFactor = BLENDFACTOR_ONE;
     entry.DestinationAlphaBlendFactor = BLENDFACTOR_ZERO;
-    if (config.enabled) {
+    auto is_dual_src = [](nx_cmd_blend_factor f) {
+        return f >= NX_BLEND_SRC1_COLOR && f <= NX_BLEND_INV_SRC1_ALPHA;
+    };
+    const bool config_uses_dual_src = config.enabled &&
+        (is_dual_src(config.src_rgb) || is_dual_src(config.dst_rgb) ||
+         is_dual_src(config.src_alpha) || is_dual_src(config.dst_alpha));
+    if (config.enabled && (!config_uses_dual_src || d->pipe.ps.dual_src_blend)) {
         entry.ColorBufferBlendEnable = true;
         entry.ColorBlendFunction = ops[config.rgb_op];
         entry.AlphaBlendFunction = ops[config.alpha_op];
@@ -1797,8 +1804,12 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
         if (ret) return ret;
     }
 
-    /* ---- 3DPRIMITIVE ---- */
-    if (indices.index_size || d->base_instance || d->pipe.vs.uses_baseinstance) {
+    /* ---- 3DPRIMITIVE_EXTENDED ----
+     * On GFX11+ (including Xe-LPG 12.70), ANV unconditionally emits 3DPRIMITIVE_EXTENDED
+     * with ExtendedParametersPresent=true. Emitting plain 3DPRIMITIVE leaves VF's persistent
+     * ExtendedParameter0/1 registers holding the previous indexed draw's base_vertex/base_instance,
+     * corrupting subsequent non-indexed [[vertex_id]] draws (e.g. nx_clear_vs / clearVS / blitVS). */
+    {
         struct GFX125_3DPRIMITIVE_EXTENDED prim = { GFX125_3DPRIMITIVE_EXTENDED_header };
         prim.ExtendedParametersPresent = true;
         prim.PrimitiveTopologyType = d->topology
@@ -1809,22 +1820,11 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
         prim.StartVertexLocation = d->first_vertex;
         prim.InstanceCount = d->instance_count ? d->instance_count : 1;
         prim.StartInstanceLocation = d->base_instance;
-        prim.BaseVertexLocation = indices.base_vertex;
+        prim.BaseVertexLocation = indices.index_size ? indices.base_vertex : 0;
         prim.ExtendedParameter0 = indices.index_size ? (uint32_t)indices.base_vertex : d->first_vertex;
         prim.ExtendedParameter1 = d->base_instance;
+        prim.ExtendedParameter2 = 0;
         ret = nx_pack_emit(c, GFX125_3DPRIMITIVE_EXTENDED_length, prim, GFX125_3DPRIMITIVE_EXTENDED_pack);
-        if (ret) return ret;
-    } else {
-        struct GFX125_3DPRIMITIVE prim = { GFX125_3DPRIMITIVE_header };
-        prim.PrimitiveTopologyType = d->topology
-            ? (enum GFX125_3D_Prim_Topo_Type)d->topology
-            : (enum GFX125_3D_Prim_Topo_Type)_3DPRIM_TRILIST;
-        prim.VertexAccessType = 0; /* SEQUENTIAL */
-        prim.VertexCountPerInstance = d->vertex_count;
-        prim.StartVertexLocation = d->first_vertex;
-        prim.InstanceCount = d->instance_count ? d->instance_count : 1;
-        prim.StartInstanceLocation = 0;
-        ret = nx_pack_emit(c, GFX125_3DPRIMITIVE_length, prim, GFX125_3DPRIMITIVE_pack);
         if (ret) return ret;
     }
 

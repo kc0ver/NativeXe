@@ -59,6 +59,12 @@ typedef struct nx_air_linked_fn {
     uint32_t func_constant_count;
 } nx_air_linked_fn;
 
+/* 跨阶段 [[user(...)]] varying 名称表（按 VARYING_SLOT_VAR0 + i 索引）。
+ * 空串表示未使用或无 user(...) 标签。 */
+typedef struct nx_air_varying_names {
+    char names[32][128];
+} nx_air_varying_names;
+
 /* 翻译选项。local_size[0] == 0 时沿用 AIR 的 reqd_workgroup_size；再缺省则
  * 标成动态，由后端按 dispatch 覆盖。M1 的 Metal 管线在第一次 dispatch 时
  * 传入 threadsPerThreadgroup。func_constants 为函数常量值数组。 */
@@ -71,6 +77,8 @@ typedef struct nx_air_options {
     /* Optional MTLLinkedFunctions（零初始化安全）。 */
     const nx_air_linked_fn *linked;
     uint32_t linked_count;
+    /* Optional output table for VS output / FS input [[user(...)]] name linking. */
+    nx_air_varying_names *varying_names;
 } nx_air_options;
 
 /* 查询入口点声明的函数常量元数据；out 可传 NULL 只取数量。

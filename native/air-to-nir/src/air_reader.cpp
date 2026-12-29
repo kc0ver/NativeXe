@@ -275,6 +275,20 @@ nx_air_to_nir_ex(nx_air_module *m, size_t i,
         memset(opts->inline_samplers, 0, sizeof(NmAirInlineSamplerInfo) * NX_AIR_MAX_INLINE_SAMPLERS);
         std::copy(res.meta.inline_samplers.begin(), res.meta.inline_samplers.end(), opts->inline_samplers);
     }
+    if (opts && opts->varying_names) {
+        memset(opts->varying_names, 0, sizeof(*opts->varying_names));
+        const auto &src = (entry->stage == nm::air::AirStage::Vertex)
+            ? res.meta.output_name_by_slot
+            : res.meta.input_name_by_slot;
+        for (const auto &kv : src) {
+            if (kv.first >= VARYING_SLOT_VAR0 && kv.first < VARYING_SLOT_VAR0 + 32u) {
+                const uint32_t idx = kv.first - VARYING_SLOT_VAR0;
+                snprintf(opts->varying_names->names[idx],
+                         sizeof(opts->varying_names->names[idx]),
+                         "%s", kv.second.c_str());
+            }
+        }
+    }
 
     /* nir_builder 借用了传入的 options 指针；shader 生命周期比调用方的
      * compiler 长，拷一份挂到 shader 上（同 M0 的 nx_build_m0_fill_shader）。 */

@@ -210,9 +210,15 @@ int nx_lower_render_resources(nir_shader *nir, nx_shader_bin *out, char *err, si
                     if (instr->type == nir_instr_type_intrinsic) {
                         nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
                         if (is_frag && intrin->intrinsic == nir_intrinsic_store_output) {
-                            const unsigned loc = nir_intrinsic_io_semantics(intrin).location;
-                            if (loc >= FRAG_RESULT_DATA0 && loc <= FRAG_RESULT_DATA7) {
-                                const unsigned rt_idx = loc - FRAG_RESULT_DATA0;
+                            nir_io_semantics sem = nir_intrinsic_io_semantics(intrin);
+                            if (sem.location == FRAG_RESULT_DATA0 && sem.dual_source_blend_index == 1u) {
+                                /* Mesa brw expects FRAG_RESULT_DUAL_SRC_BLEND instead of DATA0+index(1). */
+                                sem.location = FRAG_RESULT_DUAL_SRC_BLEND;
+                                sem.dual_source_blend_index = 0u;
+                                nir_intrinsic_set_io_semantics(intrin, sem);
+                                nir->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_DUAL_SRC_BLEND);
+                            } else if (sem.location >= FRAG_RESULT_DATA0 && sem.location <= FRAG_RESULT_DATA7) {
+                                const unsigned rt_idx = sem.location - FRAG_RESULT_DATA0;
                                 if (rt_idx > max_rt_slot)
                                     max_rt_slot = rt_idx;
                             }
@@ -338,6 +344,12 @@ int nx_lower_render_resources(nir_shader *nir, nx_shader_bin *out, char *err, si
             return -ENOTSUP;
         }
         color_target_count = max_rt_slot + 1u;
+        if ((nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DUAL_SRC_BLEND)) &&
+            color_target_count > 1u) {
+            if (err && errlen)
+                snprintf(err, errlen, "nx_compile: dual-source blend incompatible with multiple color targets");
+            return -ENOTSUP;
+        }
         out->ps.color_target_count = color_target_count;
     }
     unsigned next_bti = is_frag ? color_target_count : (is_compute ? 1u : 0u);
@@ -950,6 +962,7 @@ static int nx_compile_inprocess(nx_air_stage stage, const nx_devinfo *dev, struc
         ps.uses_nonperspective_interp_modes = prog_data.uses_nonperspective_interp_modes;
         ps.barycentric_interp_modes = prog_data.barycentric_interp_modes;
         ps.max_threads_per_psd_minus1 = c.devinfo.max_threads_per_psd - 1;
+        ps.dual_src_blend = prog_data.dual_src_blend ? 1u : 0u;
     }
 
     if (stage != NX_AIR_STAGE_KERNEL && stage_prog_data->total_scratch) {
@@ -1093,7 +1106,7 @@ bool nx_cache_compute_key(nx_air_stage stage, const nx_devinfo *dev, const nir_s
         return false;
     }
 
-    static const char kTag[] = "NXSC-v4|mesa-26.2.5";
+    static const char kTag[] = "NXSC-v5|mesa-26.2.5";
     const uint32_t meta[6] = {
         (uint32_t)sizeof(nx_shader_bin),
         (uint32_t)stage,
