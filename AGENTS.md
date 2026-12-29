@@ -1,12 +1,22 @@
 # AGENTS.md
 
-- 目标设备只有一个：Intel Arc 130T（`8086:7D51`，Arrow Lake-H，Xe-LPG+）。不要顺手加别的 GPU。
-- 新代码只放在 `native/`、`backend/`、`tests/`、`tools/nx/`、`docs/native/`。`shim/`、`xkpi/`、`kexts/` 是上游内核栈，除非任务明确要求，否则不改。
-- `native/` 下禁止出现 Vulkan、metal2vulkan、SPIR-V 依赖；`plugin/`、`translator/` 是 legacy，只读参考，不引用、不修改。
-- 命名：C/ObjC 函数 `nx_` / `NX_`，ObjC 类 `NX*`，宏 `NX_*`；头文件在 `include/`，实现在 `src/`。
-- 每个新源文件第一行 `SPDX-License-Identifier: BSD-2-Clause`。
-- 动手前先读 `docs/native/findings.md`、`docs/native/architecture.md` 和 `docs/native/milestones.md`；改接口要同步改对应 `README.md`。
-- 提交路径只有一条：i915 softpin（`EXEC_OBJECT_PINNED|SUPPORTS_48B_ADDRESS`）+ `I915_EXEC_NO_RELOC` + context，配方见 `docs/native/findings.md` §2；`backend/linux-i915` 就是它的参考实现。
-- 复用 UniXNU/NativeMetal 的代码时保留 `SPDX-License-Identifier`（`cpp/air-to-nir` 是 BSD-2-Clause-Patent），并统一 Mesa 提交与 `-DHAVE_FUNC_ATTRIBUTE_PACKED=1`。
-- 目前唯一可构建的东西是 `backend/linux-i915`（Linux + i915 的机器上 `make`）。其它组件的 `CMakeLists.txt` 只是占位。
-- 不要编造 Mesa / genxml 的 API 签名；拿不准就写 `TODO`，以锁定的 Mesa 源码为准。
+- **目标设备唯一**：Intel Arc 130T（`8086:7D51`，Arrow Lake-H，Xe-LPG+ / graphics 12.70，macOS 26 x86_64）。不要顺手扩展其他 GPU。
+- **目录与修改范围**：
+  - 用户态驱动与测试放在 `native/`、`backend/`、`tests/`、`tools/nx/`、`docs/native/`。
+  - `shim/`、`xkpi/`、`kexts/` 属于内核与显示栈，仅在明确执行内核任务（如 M4 主线 1 修复 `pmap_recycle_page` / `idr_preload`）时修改，切勿顺手夹带无关改动。
+  - `native/` 下禁止引入任何 Vulkan / metal2vulkan / SPIR-V 依赖。
+- **命名与许可**：
+  - C/ObjC 函数 `nx_` / `NX_`，ObjC 类 `NX*`，宏 `NX_*`；头文件在 `include/`，实现在 `src/`。
+  - 每个新源文件第一行写 `SPDX-License-Identifier: BSD-2-Clause`；复用 UniXNU/NativeMetal 的 `air-to-nir` 文件保留 `BSD-2-Clause-Patent`。
+- **文档同步**：动手前先读 `docs/native/milestones.md`、`docs/native/architecture.md` 和 `docs/native/findings.md`；修改模块接口或新增环境变量须同步更新对应 `README.md` / `architecture.md`。
+- **构建与接口规范**：
+  - macOS 驱动构建走 `native/metal/build.sh`（依赖 `$HOME/nx-deps/mesa-26.2.5` 与 `$HOME/nx-deps/mesa-build`）；所有包含 Mesa `nir.h` 的编译单元必须统一 `-DHAVE_FUNC_ATTRIBUTE_PACKED=1 -DHAVE_ENDIAN_H=1` 与同一份 Mesa 26.2.5 提交。
+  - 提交路径唯一：i915 softpin（`EXEC_OBJECT_PINNED|SUPPORTS_48B_ADDRESS`）+ `I915_EXEC_NO_RELOC` + context。
+  - 严禁编造 Mesa / genxml / XNU API 签名；拿不准就查锁定源码或标 `TODO`。
+- **真机安全红线**：
+  - 始终保留 `/Library/XeGfx/autostart.disabled` 与 `org.nativexe.onscreenwatch`。
+  - `NMXAccel` 正被 `WindowServer` 使用时，绝不执行 `kmutil unload`。
+  - 未经用户明确确认，不重启 `WindowServer`、不重建 AuxKC、不安装内核扩展。
+  - 在 `SecurityAgent`（`LoginUIKit → AvatarKit → VFX`）崩溃根因修好前，绝不在 `/Library/GPUBundles/nvmtl-allow.txt` 放行 `SecurityAgent`。
+  - 仓库代码、脚本、文档与 git 提交中绝不写入 sudo 密码。
+  - 查 macOS 统一日志始终用 `/usr/bin/log`（不要在 zsh 中用裸 `log`）。

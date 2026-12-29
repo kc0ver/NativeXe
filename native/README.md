@@ -22,6 +22,6 @@ metal ──▶ air-to-nir ──▶ nir-to-xe ──┐
 
 - 子模块之间只通过 `include/` 里的 C 接口调用，不互相 `#include "src/..."`。
 - 只有 `native/metal` 可以 `#import <Metal/Metal.h>`。
-- `native/` 里不出现 Vulkan / SPIR-V / `nvmtl_*`。`plugin/`、`translator/` 是 legacy，只读参考。
+- `native/` 里不出现 Vulkan / SPIR-V / `nvmtl_*`。
 - 每个子目录有自己的 `README.md`，写清“这个模块吃什么、吐什么、现在到哪一步”。
-- `backend/linux-i915`（M0）与 `native/metal/build.sh` + `backend/xnu-i915`（M1 macOS）可构建；其余 CMake 仍是占位。
+- macOS 构建走 `native/metal/build.sh`（依赖 `$HOME/nx-deps/mesa-26.2.5` 与 `$HOME/nx-deps/mesa-build`）；Linux M0 探针走 `backend/linux-i915/Makefile`。

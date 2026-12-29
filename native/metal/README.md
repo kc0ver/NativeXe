@@ -1,6 +1,6 @@
-# native/metal — Metal 设备插件（M1 compute + M2/M3 离屏 render）
+# native/metal — Metal 设备插件
 
-替代上游 `plugin/`（legacy，Metal→Vulkan）的 Metal 设备层。
+原生 Metal 设备层（`NXDevice : MTLIOAccelDevice`），不经过 Vulkan / SPIR-V。
 
 ## 吃什么 / 吐什么
 
@@ -9,7 +9,7 @@
 
 ## 加载方式（沿用上游思路，M1 落地）
 
-- 构建产物是一个 bundle（`NXMTLDriver`），安装到 `/Library/GPUBundles/` 下（目录名与 Info.plist 见上游 `tools/install.sh`、`build/build_plugin.sh`，M1 时照做）。
+- 构建产物是一个 bundle（`NXMTLDriver.bundle`），安装到 `/Library/GPUBundles/` 下（可用 `tools/nx/install-onscreen-plugin.sh` 安装）。
 - 入口类 `NXDevice` 继承 `MTLIOAccelDevice`，实现 `<MTLDevice, MTLDeviceSPI>`；macOS 通过 `-initWithAcceleratorPort:` 创建它。
 - accelerator port 交给 `backend/xnu-i915`（`nx_device_open`）。
 - WindowServer 沙盒下 `/dev/dri` 打不开，按上游补丁的做法走 accelerator 的 IOKit user client（见 `backend/xnu-i915/README.md`）。
@@ -133,12 +133,9 @@
 
 ## TODO（按里程碑）
 
-- M1（2026-12-21 真机 PASS）：compute 路径 + `tests/m1_metal_compute.m`（1024/1024 正确；见 `docs/native/m1-run.md`）。
-- M2（2026-12-22 离屏真机 PASS，新 bundle 已装 `/Library/GPUBundles/`）：`MTLRenderCommandEncoder` 的
-  clear / draw / `endEncoding`、`NXTexture` 绑定 IOSurface、`setViewport:`、`loadAction=Load/Clear`；
-  `tests/m2_clear.m` + `tests/m2_triangle.m`（512 绿像素）；`NXProtocolStub.mm` 给未实现的 `MTL*`
-  协议 selector 装 no-op/nil/0 兜底。**未完成**：WindowServer 上屏、`'XGDR'` 转发通路验证。
-- M3（阶段暂停，2026-12-25 `m3-fix35`）：混合、深度/模板、多纹理/采样器、`MTLFence`、mipmap/LOD、函数常量、异步双队列提交、WS 完成标记（`wsmark`）及 `RenderTarget` 定向 `IOSurface` 缓存均已实现；详见 [M3 交接](../../docs/native/m3-handoff.md)。
+- M1（2026-12-21 真机 PASS）：compute 路径 + `tests/m1_metal_compute.m`（1024/1024 正确）。
+- M2（2026-12-22 离屏真机 PASS）：`MTLRenderCommandEncoder` 的 clear / draw / `endEncoding`、`NXTexture` 绑定 IOSurface、`setViewport:`、`loadAction=Load/Clear`；`tests/m2_clear.m` + `tests/m2_triangle.m`（512 绿像素）；`NXProtocolStub.mm` 兜底。
+- M3（2026-12-25 结项 PASS）：混合、深度/模板、多纹理/采样器、`MTLFence`、mipmap/LOD、函数常量、异步双队列提交、WS 完成标记（`wsmark`）与零拷贝翻页（`zcflip`）均已真机验证通过（详见 [milestones.md](../../docs/native/milestones.md)）。
 - M4 进展（2026-12-26 `m4-fix80` 实机已验证）：
   - `m4-fix70`：`flink` 跨进程零拷贝共享 BO（`nx_bo_flink` / `nx_bo_open_flink`，XNU `'N' 0x44/0x45`）；
   - `m4-fix71`–`m4-fix72`：Apple stitcher 桥接、`newDefaultLibrary` / `newBinaryArchiveWithDescriptor:` 防护及 `bitCodeHash`/`label`/`externFunctionNames`；

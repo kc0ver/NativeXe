@@ -39,8 +39,7 @@
 
 - 复用来源：UniXNU/NativeMetal 的 `cpp/air-to-nir`（https://github.com/UniXNU/NativeMetal ，BSD-2-Clause-Patent，与本目录 BSD-2-Clause 兼容）；每个搬入文件保留原文件头。
 - `UniXNU/AirNir` 是另一个独立的 kit（MIT），其 `Frontend.cpp` 只实现 12 条直线算术指令，**不采用**。
-- `translator/`（metal2vulkan，LGPL-3.0）是 legacy：只看“明确拒绝哪些 Metal 特性”的清单，**代码不搬**。
-- 本目录自有代码 BSD-2-Clause。
+- 本目录自有代码 BSD-2-Clause，复用自 UniXNU/NativeMetal 的文件保留 BSD-2-Clause-Patent。
 
 ## 文件（M1 实现）
 

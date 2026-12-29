@@ -18,7 +18,7 @@ XNU（IOKit / Mach / BSD KPI）
 - `shim/`：FreeBSD 内核 API 在 XNU 上的实现（`docs/xg_*.md` 有每个区域的说明）。
 - `xkpi/`：drm-kmod overlay + `xg_i915_*` 胶水；`xg_i915_map.c` 实现 `'N' 0x40/0x41` 映射。
 - `kexts/XeGfxAccel/`：accelerator（`IOAccelerator` family）+ `NMXAccel` 的 `'XGDR'` user client。
-- `kexts/XeGfxIntelFB/`、`kexts/NMIntelFB/`、`kexts/XeGfxAGDC/`：framebuffer + AGDC，负责上屏。
+- `kexts/XeGfxIntelFB/`、`kexts/XeGfxAGDC/`：framebuffer + AGDC，负责上屏。
 - GuC：`compat.linuxkpi.i915_enable_guc=3` 由上游默认打开；Arrow Lake 没有 execlist 提交，必须走 GuC。
 
 ## 提交为什么只有一条路
@@ -37,24 +37,12 @@ XNU（IOKit / Mach / BSD KPI）
      `eb.flags = engine | I915_EXEC_NO_RELOC`；`eb.rsvd1 = ctx_id`；`eb.batch_len = cmd_dwords * 4`；
   5. `GEM_WAIT` 等完成，CPU 读回校验。
 
-## ioctl 怎么发：补丁版 libdrm 或 ~40 行自写
+## ioctl 怎么发：自写薄层（不依赖 libdrm）
 
-上游 `userland/patches/libdrm-macos.patch` + `libdrm-xegfx.patch` 已经做完，二选一：
-
-1. **链接补丁版 libdrm**（`userland/scripts/build_libdrm.sh` 产物，上游装在 `/Library/GPUBundles/nvmtl/libdrm.2.dylib`）：
-   - `drm_mmap()` 已改成 `drmNmxMmap()`（`'N' 0x40`）；`drmXeGfxOpen()` 在 O_RDWR 被拒时退回 O_RDONLY；
-   - 所有 `drmIoctl()` 先过 `drmXeGfxRawIoctl()`：发现 fd 是只读 clone 实例（instance 位 `0x800000`、O_RDONLY）时，
-     把 ioctl 转给 `NMXAccel` 服务的 `'XGDR'` user client（`0x58474452`）：
-     `IOServiceOpen(IOServiceMatching("NMXAccel"), mach_task_self(), 0x58474452, &conn)`，
-     `IOConnectCallScalarMethod(conn, 0, in[3] = { minor, request, 指向参数缓冲区的用户指针 }, &out /* = errno */)`（EINTR/EAGAIN 重试）。
-   - 内核侧 `IOAccelXeGfxDRMClient` → `xgDrmIoctl` → `xg_fd_remote_ioctl()`：校验调用进程就是打开该 DRM 实例的进程（否则 EBADF），
-     按 `IOCPARM_LEN` copyin/copyout 后走正常 ioctl 分发。所以 **`drv` 不用改**，`EXECBUFFER2` / `GEM_WAIT` / `MMAP_OFFSET` 都能过。
-2. **不链 libdrm，自写薄层**（推荐放进 `backend/xnu-i915/src/nx_xnu_ioctl.cpp`，约 40 行）：
-   `nx_xnu_open()` 先试 O_RDWR，失败退回 O_RDONLY；`nx_xnu_ioctl(fd, req, arg)` 在只读 clone fd 上走上面的 `IOServiceOpen` + `IOConnectCallScalarMethod`，
-   其余情况直接 `ioctl(2)`。`nx_bo_map` 在 `GEM_MMAP_OFFSET` 后发 `'N' 0x40`（而不是 `mmap(2)`），`nx_bo_unmap` 发 `'N' 0x41`。
-
-注意：`'N' 0x40 / 0x41` 不在 libdrm 的枚举里，自写层里直接 `_IOWR('N', 0x40, struct nmx_drm_mmap)` / `_IOW('N', 0x41, struct nmx_drm_munmap)`。
-上游源码：`shim/` 之外的 `xkpi/src/i915/xg_i915_map.c`、`userland/patches/libdrm-xegfx.patch`（新增文件 `xf86drm_xegfx.c`）、`tools/xgprobe.c`（可编译运行的参考）。
+`backend/xnu-i915/src/nx_xnu_ioctl.cpp` 直接实现全部 DRM/XNU 转发逻辑，无需链接 libdrm：
+- `nx_xnu_open()` 先试 `O_RDWR`，沙盒拒绝时退回 `O_RDONLY` clone 节点；
+- `nx_xnu_ioctl(fd, req, arg)` 发现只读 clone 实例（instance 位 `0x800000`）时，将 ioctl 转给 `NMXAccel` 服务的 `'XGDR'` user client（`0x58474452`，method 0，`in[3] = { minor, request, arg }`，`out = errno`），其余情况直接 `ioctl(2)`；
+- `nx_bo_map` 在 `GEM_MMAP_OFFSET` 后发 `'N' 0x40`，`nx_bo_unmap` 发 `'N' 0x41`，`nx_bo_flink`/`nx_bo_open_flink` 发 `'N' 0x44/0x45`；内核侧实现见 `xkpi/src/i915/xg_i915_map.c` 与 `shim/src/xnu/xg_fd.cpp`。
 
 ## M1 实现（2026-12-21 真机 PASS）
 
@@ -89,19 +77,12 @@ $NX_OUT/m1_backend_submit
 
 `m1_backend_submit` 用同一套 `nx_backend.h` 接口做 `MI_STORE_DWORD_IMM` 读回（期望 `0x4e580001`）；`m1_metal_compute` 跑完整 Metal compute（见 `tests/README.md`）。
 
-**真机结果（2026-12-21，0x7D51）**：`m1_backend_submit` 输出 `readback: 0x4e580001 ok`、`submit_wait: ok`（退出码 0）；`m1_metal_compute` 通过 backend 提交 compute 并读回 `0 of 1024 wrong`。详见 `docs/native/m1-run.md`。
-
-## M1 之后（未做）
-
-- present（M2）：沿用上游上屏链；Arrow Lake-H（7D51）当前拷贝上屏（上游 issue #14）。
-- 真正的异步 fence / 资源写标记（M3/M4）：接口再扩；当前 `nx_submit_exec` 仍在内部 `GEM_WAIT`，命令缓冲的异步提交由 Metal 侧串行队列实现。
+**真机结果（2026-12-21，0x7D51）**：`m1_backend_submit` 输出 `readback: 0x4e580001 ok`、`submit_wait: ok`（退出码 0）；`m1_metal_compute` 通过 backend 提交 compute 并读回 `0 of 1024 wrong`。
 
 ## 不要做的
 
-- 不要改 `shim/`、`xkpi/`、`kexts/`：能跑的内核栈先别动。
-- 不要再引入 Vulkan / ANV：`plugin/`、`translator/` 是 legacy，只读参考。
-- 第一版不要碰 sync_file / dma-buf fd：上游用管道 fd 做替身（`'N' 0x42/0x43` 搬运 fence），不能跨进程共享、不能 `poll()`、不能 merge。
-  v1 同步提交用 `GEM_WAIT` 即可，M3 做异步再评估。
+- 禁止引入 Vulkan / ANV / SPIR-V 依赖。
+- 不要碰旧管道模拟的 sync_file / dma-buf fd（`'N' 0x42/0x43`）；同步优先使用 `GEM_WAIT` 与 `timeline syncobj`。
 
 ## 会踩到的点（上游已验证）
 

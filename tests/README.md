@@ -7,17 +7,17 @@
 
 | 用例 | 做什么 | 通过标准 | 工具 |
 |---|---|---|---|
-| `m0_submit` | 打开 `/dev/dri/renderD128`，读 chipset/softpin、枚举引擎、建 context，softpin 提交 `MI_STORE_DWORD_IMM(target, 0x4e580001) + MI_BATCH_BUFFER_END`（`NO_RELOC`，batch 最后）并 `GEM_WAIT`，CPU 读回 target | **PASS（2026-12-20，0x7D51 真机，见 [docs/native/m0-run.md](../docs/native/m0-run.md)）**：`nx_i915_probe` 退出码 0；输出含 `softpin    : 1`、`engine     : class 0 (render) instance 0`、`readback   : 0x4e580001 ok`、`submit_wait: ok`；chipset = `0x7d51` | `backend/linux-i915/nx_i915_probe`（已可编译，与 XNU 的 `tools/xgprobe.c` 同配方） |
+| `m0_submit` | 打开 `/dev/dri/renderD128`，读 chipset/softpin、枚举引擎、建 context，softpin 提交 `MI_STORE_DWORD_IMM(target, 0x4e580001) + MI_BATCH_BUFFER_END`（`NO_RELOC`，batch 最后）并 `GEM_WAIT`，CPU 读回 target | **PASS（2026-12-20，0x7D51 真机）**：`nx_i915_probe` 退出码 0；输出含 `softpin    : 1`、`engine     : class 0 (render) instance 0`、`readback   : 0x4e580001 ok`、`submit_wait: ok`；chipset = `0x7d51` | `backend/linux-i915/nx_i915_probe`（已可编译，与 XNU 的 `tools/xgprobe.c` 同配方） |
 | `m0_compile_cs` | 手写一个 NIR compute shader，`nx_compile` 编成 Xe 机器码 | **云主机 CPU 验证通过（2026-12-20）**：`nx_i915_probe m0_compile_cs` 退出码 0，打印 `code_size 336 bytes`、`simd 16`、`threads 4`、`grf 128`、`slm 0`；`NX_DUMP=nir,asm` 落盘 `nx_shader.nir` / `nx_shader.lowered.nir` / `nx_shader.asm`（原始 dword hex）。真机 `m0_compute_fill` 会再次编译同一 shader | `backend/linux-i915/nx_i915_probe m0_compile_cs`；`tests/m0_compile_cs.sh` |
-| `m0_compute_fill` | compute shader 用 inline data 拿输入/输出 GPU VA，把 256 字节输入复制到输出，CPU 读回 | **PASS（2026-12-20，0x7D51 真机，见 [docs/native/m0-run.md](../docs/native/m0-run.md)）**：`nx_i915_probe m0_compute_fill` 退出码 0；输出含 `compute    : code_live=336 bytes, output 0x31..0x2a readback ok` 与 `m0_compute_fill: ok`；256/256 bytes 一致 | `backend/linux-i915/nx_i915_probe m0_compute_fill`；`tests/m0_compute_fill.sh` |
+| `m0_compute_fill` | compute shader 用 inline data 拿输入/输出 GPU VA，把 256 字节输入复制到输出，CPU 读回 | **PASS（2026-12-20，0x7D51 真机）**：`nx_i915_probe m0_compute_fill` 退出码 0；输出含 `compute    : code_live=336 bytes, output 0x31..0x2a readback ok` 与 `m0_compute_fill: ok`；256/256 bytes 一致 | `backend/linux-i915/nx_i915_probe m0_compute_fill`；`tests/m0_compute_fill.sh` |
 
 ## M1 — macOS：Metal 插件 compute
 
 | 用例 | 做什么 | 通过标准 | 工具 |
 |---|---|---|---|
 | `m1_compile_air` | CPU 侧把 `.metallib` 的 compute 入口点走完 AIR→NIR→Xe-LPG | **CPU 验证通过（2026-12-21，macOS 26）**：系统 `CoreImage/default.metallib` 的 `convert_rgb8_to_rgba8_buffer` 输出 `COMPILED ... size=1376 simd=16 threads=4 grf=128 slm=0`；`convert_rgb8_to_rgba8_texture` 输出 `size=2592` | `$NX_OUT/m1_compile_air <metallib> [function]` |
-| `m1_backend_submit` | `backend/xnu-i915` 打开 render node、softpin 提交 `MI_STORE_DWORD_IMM` 并 `GEM_WAIT` 读回 | **PASS（2026-12-21，0x7D51 真机，见 [m1-run.md](../docs/native/m1-run.md)）**：`readback: 0x4e580001 ok`、`submit_wait: ok`，退出码 0 | `$NX_OUT/m1_backend_submit`（构建见下） |
-| `m1_device` | 系统枚举 Metal 设备 | **PASS（2026-12-21，0x7D51 真机，见 [m1-run.md](../docs/native/m1-run.md)）**：`Metal devices: 1`、`Intel Arc 130T (NativeXe) \| registryID 0x7d51 \| lowPower 0 \| headless 0`、`m1_device: PASS`；需先装入切换后的 `XeGfxAccel`（`tools/nx/install-m1-plugin.sh` + 重启 + `arm-gpu.sh --no-ws`） | `$NX_OUT/m1_metal_compute`（不设 `NX_TEST_PLUGIN`） |
+| `m1_backend_submit` | `backend/xnu-i915` 打开 render node、softpin 提交 `MI_STORE_DWORD_IMM` 并 `GEM_WAIT` 读回 | **PASS（2026-12-21，0x7D51 真机）**：`readback: 0x4e580001 ok`、`submit_wait: ok`，退出码 0 | `$NX_OUT/m1_backend_submit`（构建见下） |
+| `m1_device` | 系统枚举 Metal 设备 | **PASS（2026-12-21，0x7D51 真机）**：`Metal devices: 1`、`Intel Arc 130T (NativeXe) \| registryID 0x7d51 \| lowPower 0 \| headless 0`、`m1_device: PASS`；需先装入切换后的 `XeGfxAccel`（`tools/nx/install-m1-plugin.sh` + 重启 + `arm-gpu.sh --no-ws`） | `$NX_OUT/m1_metal_compute`（不设 `NX_TEST_PLUGIN`） |
 | `m1_metal_compute` | `MTLComputeCommandEncoder` 跑同一个 fill shader，`MTLBuffer` 读回；可走系统 `MTLCopyAllDevices`，也可进程内 `dlopen(NXMTLDriver)` → `[[NXDevice alloc] initWithAcceleratorPort:]`（`NMXAccel`） | **PASS（2026-12-21，0x7D51 真机）**：系统级（不设 `NX_TEST_PLUGIN`）与进程内两种模式均 `0 of 1024 wrong`、`m1_metal_compute: PASS`；`NX_LOG=info` 可见 BO 列表与 `GEM_WAIT`；连续 3 次通过 | `$NX_OUT/m1_metal_compute`（系统级）；`NX_TEST_PLUGIN=$NX_OUT/metal/NXMTLDriver NX_LOG=info $NX_OUT/m1_metal_compute`（进程内）；可选 `NX_TEST_METALLIB=<file.metallib>` |
 
 M1 构建（先按 `docs/native/dependencies.md` 建好 Mesa 静态库）：

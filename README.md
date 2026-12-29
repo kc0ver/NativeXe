@@ -1,73 +1,92 @@
-# NativeXe — Intel Xe-LPG 原生 Metal 驱动（骨架）
+# NativeXe — Intel Xe-LPG 原生 Metal 驱动
 
-> 工作名 **NativeXe**，仓库沿用 fork 名 `WTLIntelGfx`。
-> Fork 自 [watchthelight-labs/WTLIntelGfx](https://github.com/watchthelight-labs/WTLIntelGfx)（原名 XeGfx），
-> 在它已经跑通的 i915-on-XNU 内核与显示栈之上，重建一个**不经过 Vulkan / metal2vulkan** 的原生 Metal 驱动。
+> 工作名 **NativeXe**，基于 [watchthelight-labs/WTLIntelGfx](https://github.com/watchthelight-labs/WTLIntelGfx)（i915-on-XNU 内核与显示栈），直接实现一条**不经过 Vulkan / metal2vulkan / SPIR-V** 的原生 Metal 图形驱动路径。
 
-**当前状态：M0（Linux）与 M1（macOS Metal 插件 compute）已在 `8086:7D51` 真机全部通过。** M0：`m0_submit`（softpin + `MI_STORE_DWORD_IMM` 读回 `0x4e580001`）、`m0_compile_cs`（Mesa 26.2.5 NIR→Xe-LPG，`336 bytes / SIMD16 / GRF 128`）、`m0_compute_fill`（真机 compute 复制 256 字节并逐字节读回 `ok`）全部 PASS，见 [docs/native/m0-run.md](docs/native/m0-run.md)。M1：`native/metal`（`NXDevice`/`NXCommandQueue`/`NXCommandBuffer`/`NXComputeCommandEncoder`/`NXBuffer`/`NXLibrary`/`NXComputePipelineState`）、`backend/xnu-i915`（softpin 提交 + `'N' 0x40` 映射 + `'XGDR'` 回退）、`native/air-to-nir`（NativeMetal AIR→NIR，接 Intel NIR options）与 `native/nir-to-xe`（`brw_preprocess_nir` + InlineData buffer 访问 lowering）已在真机跑通：`m1_backend_submit` 读回 `0x4e580001`；`m1_compile_air` 在系统 CoreImage compute kernel 上编出 Xe-LPG 机器码；`m1_metal_compute` 通过 `NXDevice`/`MTLComputeCommandEncoder` 跑 fill shader，1024/1024 个 dword 逐字节一致（`0 of 1024 wrong`），`NX_LOG=info` 可见 BO 列表与 `GEM_WAIT`。系统级 `m1_device` 枚举也已通过：`XeGfxAccel` 插件切到 `../../../Library/GPUBundles/NXMTLDriver` / `NXDevice` 并重建 AuxKC，重启 + `arm-gpu.sh --no-ws` 后 `out/m1_metal_compute` 输出 `Metal devices: 1`、`Intel Arc 130T (NativeXe)`、`m1_device: PASS`、`m1_metal_compute: PASS`。完整记录见 [docs/native/m1-run.md](docs/native/m1-run.md)。里程碑与验收见 [docs/native/milestones.md](docs/native/milestones.md)。
+**当前状态（2026-12-29）：M0–M3 全部完成，进入 M4 治本阶段。**
+- **已验证能力**：Intel Arc 130T（`8086:7D51` / macOS 26.7.3 x86_64）上已跑通完整 `Metal → AIR → NIR → Xe-LPG ISA → genxml → i915 softpin → GuC` 管线；支持 `WindowServer` 硬件合成 + 零拷贝翻页（`zcflip`）、Compute、3D Render（含 2-RT MRT、双源混合、深度/模板、Mipmap/LOD、多顶点缓冲、实例步进、`CutIndex`、无条件 `3DPRIMITIVE_EXTENDED`）、`I915_EXEC_BLT` 硬件拷贝、`flink` 跨进程零拷贝、4 槽并发子进程隔离着色器磁盘缓存（`NXSC-v5`），以及 Chromium/ANGLE/Skia 硬件加速。
+- **M4 三条治本主线**（详见 [docs/native/milestones.md](docs/native/milestones.md)）：
+  1. **主线 1（最高优先）**：根治 `XeGfx.kext` 内核内存/同步缺陷（`pmap_recycle_page`、`idr_preload` `preemption_level 1`），为**彻底移除 `nvmtl-allow.txt` 白名单**与启用硬件 timeline 同步清路；
+  2. **主线 2**：全桌面 60fps 瓶颈定量归因（打开 App 菜单 / 控制中心掉帧拆解），去除驱动内进程名特判，统一所有客户端的 `IOSurface`/BO/零拷贝内存架构；
+  3. **主线 3**：对照 Metal 2 与 Intel Xe-LPG+（Mesa ANV）硬件规格系统盘点渲染/编译缺口，沉淀自动化离线与真机回归测试。
 
-## 目标
+## 目标硬件与软件栈
 
 | 项 | 值 |
 |---|---|
 | GPU | Intel Arc 130T（Core Ultra 5 225H，Arrow Lake-H） |
 | PCI ID | `8086:7D51` |
-| GPU 架构 | Xe-LPG+，GMD_ID graphics 12.70（与 Meteor Lake 同代，i915 按 MTL family 处理），7 Xe-core / 112 EU，2.2 GHz，XMX（DPAS），带光追单元 |
+| GPU 架构 | Xe-LPG+（graphics 12.70，7 Xe-core / 112 EU，480 KiB URB，GuC 提交） |
 | 系统 | macOS 26 Tahoe（x86_64）Hackintosh，i915-on-XNU |
-| 图形路径 | Metal API → AIR → NIR → Xe-LPG ISA → genxml 命令流 → i915 execbuffer → GuC → Xe-LPG |
+| 图形路径 | `Metal API → AIR 2.9 → NIR → Xe-LPG ISA → genxml → i915 softpin → GuC → Xe-LPG` |
 
 ```
-Metal API（WindowServer / QuartzCore / CoreImage / MPS / App）
+Metal API（WindowServer / QuartzCore / CoreImage / Chromium ANGLE / App）
    │
    ▼
-native/metal        Metal 设备插件（ObjC++，MTLIOAccelDevice 子类）
-   │  AIR（.metallib 内的 AIR 2.9 模块）
+native/metal        Metal 设备插件（ObjC++，NXDevice : MTLIOAccelDevice）
+   │  AIR (.metallib)
    ▼
-native/air-to-nir   AIR → Mesa NIR
+native/air-to-nir   AIR 2.4–2.9 → Mesa NIR（零 libLLVM）
    │
    ▼
-native/nir-to-xe    NIR → Xe-LPG ISA（封装 Mesa intel/compiler 的 brw 后端）+ 磁盘缓存
-   │  编译好的着色器 + 元数据（SIMD、寄存器数、SLM、绑定表）
-   ▼
-native/xe-plan      Metal 编码状态 → 画面通道 / 资源 / 同步 的“计划”
+native/nir-to-xe    NIR → Xe-LPG ISA（Mesa 26.2.5 brw 后端）+ fork 隔离 + 磁盘缓存
    │
    ▼
-native/xe-cmd       genxml 打包：3DSTATE_*、MEDIA_*、GPGPU_WALKER、3DPRIMITIVE …
-   │  命令流（dword 数组）
-   ▼
-backend/linux-i915  M0 验证后端（Linux，/dev/dri/renderD128）
-backend/xnu-i915    WTLIntelGfx 的 i915-on-XNU（LinuxKPI shim + shim/ + xkpi/ + kexts/）
+native/xe-cmd       genxml 打包：3DSTATE_*、COMPUTE_WALKER、XY_BLOCK_COPY_BLT、3DPRIMITIVE_EXTENDED
    │
    ▼
-Xe-LPG → 显示（XeGfxIntelFB / NMIntelFB / XeGfxAGDC）
+backend/xnu-i915    softpin + NO_RELOC + 'N' 0x40..0x45 + 'XGDR'（backend/linux-i915 为 Linux M0 harness）
+   │
+   ▼
+shim/ + xkpi/ + kexts/（XeGfx / XeGfxAccel / XeGfxIntelFB / XeGfxAGDC）
 ```
 
-## 目录
+## 目录结构
 
-| 路径 | 是什么 | 来源 |
-|---|---|---|
-| `native/` | **新**：原生 Metal 驱动的全部新代码（`metal` / `air-to-nir` / `nir-to-xe` / `xe-cmd` / `xe-plan`） | 本仓库新增 |
-| `backend/` | **新**：提交后端。`linux-i915/` 是 M0 验证 harness，`xnu-i915/` 是对接 WTLIntelGfx 的说明与接口 | 本仓库新增 |
-| `tests/` | **新**：M0–M3 验收用例清单 | 本仓库新增 |
-| `docs/native/` | **新**：架构、里程碑、依赖、裁剪清单、约定 | 本仓库新增 |
-| `tools/nx/prune-legacy.sh` | **新**：一条命令删掉旧 Vulkan 链（本地执行） | 本仓库新增 |
-| `shim/` `xkpi/` `kext/` `kexts/` `harness/` `tools/` `build/` `docs/xg_*.md` | 沿用：FreeBSD shim → LinuxKPI → drm-kmod/i915 内核栈、accelerator、framebuffer、AGDC | WTLIntelGfx 原样保留 |
-| `userland/patches/libdrm-*.patch`、`userland/scripts/build_libdrm.sh`、`userland/tools/{drmdiag,drmlist,mtlprobe,mtlbench,tri.*}` | 沿用：libdrm 的 Darwin 补丁与基础测试工具 | WTLIntelGfx 保留 |
-| `plugin/` `translator/` `userland/patches/mesa-*.patch` 等 | **legacy（冻结）**：旧 Metal→Vulkan 路径，只作对照参考，新代码不得依赖 | 待 `prune-legacy.sh` 移除 |
+| 路径 | 职责 |
+|---|---|
+| `native/` | 原生 Metal 驱动核心（`metal` / `air-to-nir` / `nir-to-xe` / `xe-cmd` / `xe-plan`） |
+| `backend/` | 提交后端：`xnu-i915/`（macOS 生产后端，自带 UAPI 头、不依赖 libdrm）、`linux-i915/`（Linux M0 探针） |
+| `tests/` | CPU 离线 genxml 守护（`m4_offline_checks`）及 M1–M4 真机回归用例 |
+| `docs/native/` | NativeXe 架构、里程碑路线图、工程知识库、依赖与编码约定 |
+| `tools/nx/` | 插件安装与看护脚本（`install-m1-plugin.sh`、`install-onscreen-plugin.sh`、`onscreen-watch.sh`） |
+| `shim/` `xkpi/` `kext/` `kexts/` `harness/` `build/` `tools/` `docs/xg_*.md` | i915-on-XNU 内核栈、显示/AGDC kext 与内核构建工具（主线 1 维护范围） |
 
-逐项取舍见 [docs/native/upstream-map.md](docs/native/upstream-map.md)。上游的 README 在 git 历史里，或看<https://github.com/watchthelight-labs/WTLIntelGfx>。
+## 构建与离线检查（macOS）
 
-## 文档
+依赖准备见 [docs/native/dependencies.md](docs/native/dependencies.md)（Mesa 26.2.5 静态库构建在 `$HOME/nx-deps/mesa-build`）。
 
-- [docs/native/architecture.md](docs/native/architecture.md) — 分层、接口、内存与同步模型
-- [docs/native/milestones.md](docs/native/milestones.md) — M0 → M4 的验收标准
-- [docs/native/dependencies.md](docs/native/dependencies.md) — 需要从 Mesa 取哪些组件
-- [docs/native/upstream-map.md](docs/native/upstream-map.md) — 保留 / 裁剪 / 新增清单
-- [docs/native/conventions.md](docs/native/conventions.md) — 命名、目录、错误处理约定
-- [docs/native/findings.md](docs/native/findings.md) — 调研笔记：从 WTLIntelGfx 与 UniXNU 代码里可直接借用的东西
-- [AGENTS.md](AGENTS.md) — 给 AI 编码助手的项目约定
-- [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md) — 上游的内核栈说明（仍然有效）
+```bash
+# 构建 NXMTLDriver.bundle
+NX_OUT=$PWD/out/latest MESA_SRC=$HOME/nx-deps/mesa-26.2.5 MESA_BUILD=$HOME/nx-deps/mesa-build \
+PATH=$HOME/nx-deps/pybin:$HOME/nx-deps/py312/bin:$PATH PYTHONPATH=$HOME/nx-deps/py312 \
+bash native/metal/build.sh
+
+# 运行 CPU 离线不变量检查（无需加载 XeGfx）
+clang++ -std=c++20 -O2 -DNDEBUG -DHAVE_FUNC_ATTRIBUTE_PACKED=1 -DHAVE_ENDIAN_H=1 \
+  -Inative/xe-cmd/include -Inative/nir-to-xe/include -Ibackend/include \
+  -I$HOME/nx-deps/mesa-26.2.5/src -I$HOME/nx-deps/mesa-26.2.5/include \
+  -I$HOME/nx-deps/mesa-build/src/intel/genxml -I$HOME/nx-deps/mesa-build/src \
+  tests/m4_offline_checks.cpp native/xe-cmd/src/*.cpp \
+  $HOME/nx-deps/mesa-build/src/intel/dev/libintel_dev.a \
+  $HOME/nx-deps/mesa-build/src/intel/isl/libisl.a \
+  $HOME/nx-deps/mesa-build/src/intel/isl/libisl_per_hw_ver125.a \
+  $HOME/nx-deps/mesa-build/src/intel/isl/libisl_tiled_memcpy.a \
+  $HOME/nx-deps/mesa-build/src/util/libmesa_util.a \
+  -o /tmp/m4_offline_checks && /tmp/m4_offline_checks
+```
+
+## 文档索引
+
+- [docs/native/milestones.md](docs/native/milestones.md) — M0–M3 验收摘要与 M4 三条治本主线
+- [docs/native/architecture.md](docs/native/architecture.md) — 分层架构、内存模型、同步与调试开关
+- [docs/native/findings.md](docs/native/findings.md) — 工程知识库：硬件/i915/XNU 契约、已验证根因与当前待解决清单
+- [docs/native/dependencies.md](docs/native/dependencies.md) — Mesa 26.2.5 依赖与 macOS 构建步骤
+- [docs/native/upstream-map.md](docs/native/upstream-map.md) — 相对 WTLIntelGfx 的保留与裁剪清单
+- [docs/native/conventions.md](docs/native/conventions.md) — 命名、错误处理与提交规范
+- [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md) / `docs/xg_*.md` — i915-on-XNU 内核栈设计文档
+- [AGENTS.md](AGENTS.md) — AI 协作约束与真机安全红线
 
 ## 许可
 
-沿用上游的混合许可：`shim/`、`harness/`、`tools/`、`build/` 为 BSD-2-Clause（`LICENSE`）；`kexts/XeGfxAccel`、`kexts/XeGfxAGDC`、`kexts/NMIntelFB`、`plugin/` 为 PolyForm Noncommercial 1.0.0；`translator/` 为 LGPL-3.0。新增的 `native/`、`backend/`、`tests/`、`docs/native/`、`tools/nx/` 按 BSD-2-Clause 发布（文件头带 SPDX）。详见 `NOTICE`。
+沿用上游混合许可：`shim/`、`harness/`、`tools/`、`build/` 为 BSD-2-Clause（`LICENSE`）；`kexts/XeGfxAccel`、`kexts/XeGfxAGDC` 为 PolyForm Noncommercial 1.0.0；`native/`、`backend/`、`tests/`、`docs/native/`、`tools/nx/` 为 BSD-2-Clause（复用自 UniXNU/NativeMetal 的 `air-to-nir` 前端保留 BSD-2-Clause-Patent）。详见 `NOTICE`。

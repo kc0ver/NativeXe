@@ -46,7 +46,7 @@ Mesa 26.2.5 不再带 BRW 反汇编器，`asm` 文件是**原始 dword 十六进
 
 ## 期望输出（0x7D51 真机）
 
-**2026-12-20 已在 0x7D51 真机验证通过**：`softpin : 1`、`revision : 0x3`、render/copy/video/video-enhance 引擎、`readback : 0x4e580001 ok`、`submit_wait: ok`，退出码 0。完整日志见 [docs/native/m0-run.md](../../docs/native/m0-run.md)。
+**2026-12-20 已在 0x7D51 真机验证通过**：`softpin : 1`、`revision : 0x3`、render/copy/video/video-enhance 引擎、`readback : 0x4e580001 ok`、`submit_wait: ok`，退出码 0。
 
 ```
 chipset    : 0x7d51  (Arc 130T / Arrow Lake-H)
