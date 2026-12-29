@@ -37,7 +37,7 @@
   - 双源混合 `MTLBlendFactor*Source1*`（`FRAG_RESULT_DUAL_SRC_BLEND`，`NXSC-v5`）；
   - 无条件发射 `3DPRIMITIVE_EXTENDED` 覆写硬件持久化 `ExtendedParameter0`（修复索引绘制后清屏退化与离屏残影）；
   - CPU 离线 genxml 守护测试 `tests/m4_offline_checks.cpp`。
-- **硬件 timeline 同步底层**：`backend/xnu-i915` 已实现 `nx_timeline_*`（`I915_EXEC_USE_EXTENSIONS` + `TIMELINE_FENCES`），当前在 `NXDevice` 默认受 `NX_USE_TIMELINE=1` 门控以绕开内核 `idr_preload` panic（待主线 1 根治后默认开启）。
+- **硬件 timeline 同步底层**：`backend/xnu-i915` 已实现 `nx_timeline_*`（`I915_EXEC_USE_EXTENSIONS` + `TIMELINE_FENCES`），随着主线 1 根治内核 `idr_preload` panic，`NXDevice` 现已默认启用（设 `NX_USE_TIMELINE=0` 可回退 `GEM_WAIT`）。
 
 ---
 
@@ -48,12 +48,10 @@
 #### 主线 1：根治 `XeGfx.kext` 内核崩溃底座，移除白名单/黑名单（最高优先）
 - **目标**：从内核根因消除随机 panic，让系统能**撤掉 `/Library/GPUBundles/nvmtl-allow.txt` 的 7 进程白名单**，进入全系统无白名单 GPU 加速开发环境。
 - **核心任务**：
-  1. **统一内核源码树**：将当前本机运行的 `/Users/xiake/src/wtl-scratch` 有效改动（如 `flink` `'N' 0x44/0x45`、已验证的 `xg_vm.c` 修正）审阅并同步到本仓库 `shim/` / `xkpi/`，结束双树分裂。
-  2. **根治 `pmap_recycle_page` panic**：
-     - 核查 `xg_vm_x_map_user` 使用 `kIOMemoryTypePhysical64` 映射托管 RAM（`IOBufferMemoryDescriptor`）进用户 `pmap` 导致 `pv_head_table[pn].pmap != NULL` 残留的机制，改为直接基于 backing `IOMemoryDescriptor` 映射或修正 unmap/进程退出/并发竞态生命周期；
-     - 核查 `xg_vm_x_hold_user`（`GEM_USERPTR`）在缺少 `mmu_notifier` 与异步 `md->complete()` 场景下的 `vm_map` / `pmap` 竞态，同时排查 `Zone: maps / VM map nodes` UAF。
-  3. **根治 `idr_preload` `preemption_level 1` panic**：修复 `DRM_IOCTL_SYNCOBJ_CREATE` → `_idr_preload` 在关抢占状态下调用可阻塞 `IOMallocZero` 的内核缺陷，解除 `NX_USE_TIMELINE=1` 限制。
-  4. **排查并解决 `SecurityAgent` 登录崩溃**：定位 `LoginUIKit → AvatarKit → VFX` 崩溃，消除最后一块不能放行的系统进程障碍。
+  1. **统一内核源码树**（已完成，2026-12-29）：已将 `/Users/xiake/src/wtl-scratch` 有效改动合入本仓库 `shim/` / `xkpi/`。
+  2. **根治 `pmap_recycle_page` panic**（已完成，2026-12-29）：改为 backing `IOBufferMemoryDescriptor` + `IOMultiMemoryDescriptor` 映射、`xg_fd` 关闭排空、`GEM_USERPTR` 同步 wait/flush 与重叠 hold 链表，经 `m4_ktest_vm_stress` 真机并发压测通过。
+  3. **根治 `idr_preload` `preemption_level 1` panic**（已完成，2026-12-29）：覆盖修复 `xkpi/src/lkpi/linux_idr.c` 并加固 `xg_mem.c`，经 `m4_ktest_syncobj` 230 万次压测通过，已恢复默认启用 timeline syncobj。
+  4. **排查并解决 `SecurityAgent` 登录崩溃**（已完成单进程验证，2026-12-29）：修复 `NXDevice.registryID` 硬编码 `0x7d51` 导致 `VFX` 调用 `MTLCopyDeviceForRegistryID` 返回 `nil` 触发 UAF `SIGSEGV`，并补齐 `NXTexture setPurgeableState:` / `resourceOptions` 移位消除 `RenderBox precondition failure`；`tests/m4_avt_vfx_probe.m` 单进程复现旧崩溃并验证新插件 `AVTView` 全通。待装入新 `NXMTLDriver.bundle` 后即可撤除白名单做全系统桌面验收。
 - **验收**：无白名单/全系统 GPU 加速状态下连续稳定运行 + 多应用并发压力测试零 kernel panic；`NX_USE_TIMELINE=1` 默认开启无 `preemption_level` panic。
 
 #### 主线 2：全桌面 60fps 定量归因与通用内存架构重构（紧随主线 1）

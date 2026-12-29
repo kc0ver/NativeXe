@@ -149,6 +149,6 @@
   - `m4-fix88`（P2.4）：`NXDevice` 持有 `_renderTimeline` / `_renderTimelineSeq`；异步 render batch 提交通过 `signal_timeline` 触发递增 seq，`_waitQueue` 优先走 `nx_timeline_wait`（不支持时回退 `GEM_WAIT`）。
   - `m4-fix94`（ANGLE/Skia 跨阶段 varying 链接）：`NXRenderPipelineState` 经 `nx_air_options.varying_names` 按 `[[user(...)]]` / `generated(...)` 名称将 FS 的 `varying_locations[i]` 重映射到匹配的 VS `vsVar + 1`，修复 VS 含未引用/插入 varying 时 FS 错读 URB 未初始化槽位导致的文本偏青/偏绿/发黑问题（不改 `NXSC-v4` 缓存格式）。
   - `m4-fix95`（双源混合）：支持 `MTLBlendFactor*Source1*`（`FRAG_RESULT_DUAL_SRC_BLEND`、`NX_BLEND_*SRC1*`、`NXSC-v5`），解决 Skia `ONE, ONE_MINUS_SRC1_ALPHA` 管线创建失败；`8086:7D51` 独立双源混合单测 PASS。
-  - `m4-fix96`（规避 `XeGfx.kext` `idr_preload` 并发 panic）：`NXDevice` 默认不调用 `nx_timeline_create()`（回退 `GEM_WAIT`，仅当 `NX_USE_TIMELINE=1` 时启用），绕开内核 `DRM_IOCTL_SYNCOBJ_CREATE` → `_idr_preload` 在关抢占下调用 `IOMallocZero` 触发的 `preemption_level 1` panic。
+  - `m4-fix96`（曾临时规避 `XeGfx.kext` `idr_preload` 并发 panic）：M4 主线 1 已修复内核 `idr_preload`，现 `NXDevice` 默认启用硬件 timeline syncobj（`nx_timeline_create()`），需要回退 `GEM_WAIT` 时设 `NX_USE_TIMELINE=0`。
   - `m4-fix97`（修复索引绘制后清屏失效）：`nx_state_render.cpp` 对齐 ANV GFX11+ 无条件发射 `3DPRIMITIVE_EXTENDED`（`ExtendedParametersPresent = true`），防止索引绘制写入的硬件持久化 `ExtendedParameter0 (base_vertex)` 污染后续非索引 `[[vertex_id]]` 清屏/绘制（彻底修复 `Antigravity` 复用离屏纹理残影堆叠与滚动重影）。
 - 全程：NSError 统一用 `NXErrorDomain`（见 `docs/native/conventions.md`）。

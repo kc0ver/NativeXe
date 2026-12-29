@@ -83,7 +83,7 @@
 ## 4. 同步与显示呈现
 
 - **双队列异步提交**：`NXDevice` 持 `_execQueue`（串行编码与 `EXECBUFFER2` 提交）与 `_waitQueue`（串行等待完成、触发 `Completed` 回调与释放槽位），配合 3 槽渲染池与持久化 compute/BLT 池。
-- **硬件同步**：`backend/xnu-i915` 支持 `DRM_I915_GEM_EXECBUFFER_EXT_TIMELINE_FENCES` 与 `SYNCOBJ_TIMELINE_WAIT`；因当前内核存在 `idr_preload` `preemption_level 1` 缺陷，`NXDevice` 默认使用 `GEM_WAIT`，设 `NX_USE_TIMELINE=1` 启用 timeline（待主线 1 修复内核后默认打开）。
+- **硬件同步**：`backend/xnu-i915` 支持 `DRM_I915_GEM_EXECBUFFER_EXT_TIMELINE_FENCES` 与 `SYNCOBJ_TIMELINE_WAIT`；`NXDevice` 默认启用硬件 timeline syncobj 等待（设 `NX_USE_TIMELINE=0` 可回退 `GEM_WAIT`）。
 - **零拷贝翻页（`zcflip`）**：`WindowServer` 在 `debug.nvaccel_surface_gpu_on=1` 下，通过 `'XGDR'` selector 1（`wsmark`）标记写入中的 `IOSurface` pending/ready，`commitAndWaitUntilSubmitted` 仅等待 `Scheduled`，由 `XeGfxAccel` 异步翻页线程等待完成并直扫上屏；非 `WindowServer` 进程写 `IOSurface` 时在 commit 等待完成，防止撕裂与横纹。
 - **显示栈**：由 `XeGfxIntelFB`（硬件光标、eDP/EDID、`NVRMTiming`）+ `XeGfxAGDC`（K5 link / plane-scaler）提供。
 
@@ -94,7 +94,7 @@
 | `NX_LOG=info\|all` | 输出提交 BO 列表、诊断与调试日志（默认仅记录关键 `NativeXe:` 错误到 `os_log`） |
 | `NX_SHADER_CACHE_DIR=<dir>` | 指定着色器磁盘缓存目录（默认 `$DARWIN_USER_CACHE_DIR/org.nativexe.sc`） |
 | `NX_NO_SHADER_CACHE=1` | 禁用着色器磁盘缓存 |
-| `NX_USE_TIMELINE=1` | 启用硬件 timeline syncobj 等待（默认关闭以规避内核 `idr_preload` panic） |
+| `NX_USE_TIMELINE=0` | 禁用硬件 timeline syncobj 等待并回退 `GEM_WAIT`（默认启用） |
 | `NX_TEST_PLUGIN=<path>` | 进程内 `dlopen` 测试指定 `NXMTLDriver`，绕过系统 bundle 与白名单 |
 | `NX_TEST_METALLIB=<path>` | 测试时跳过 MSL 源码编译，直接加载 `.metallib` |
 | `/Library/XeGfx/nolazysnap` / `nosurfpin` / `noshmstage` / `noshmseed` / `notriplebuf` | 无需重启 `WindowServer` 的 1 秒热关调试开关 |

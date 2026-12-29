@@ -102,6 +102,7 @@ bash tests/build_m1.sh
 | `m4_backend_timeline` | 通过 `nx_backend.h` 验证 `nx_timeline_*` 与跨引擎 `RENDER → BLT` 依赖 | **PASS（2026-12-26 真机）**：`RENDER->BLT wait=128us q=2 readback=0xbbbb0002` |
 | `m4_ktest_syncobj` | 8 线程高频 `DRM_IOCTL_SYNCOBJ_CREATE/DESTROY`（独立 fd 与 `--shared-fd`），验证 `_idr_preload` `preemption_level 1` 修复 | **PASS（2026-12-29 真机，`XeGfx` UUID `80B8EEE0`）**：累计 2,304,000 次 create/destroy `errs=0`，`nowait reserve misses=0`，0 panic |
 | `m4_ktest_vm_stress` | 单进程内核 VM 压测：`mmap`（4 KiB..16 MiB WC/WB + 并发 `fork`/`vmmap`）、`close`（并发 mmap/close 竞态）、`userptr`（anon + `IOSurface` + 双 fd 重叠 + 子进程带未完成 GPU batch 直接 `_exit(0)`） | **PASS（2026-12-29 真机，`XeGfx` UUID `80B8EEE0`）**：60s 并发 soak `mmap ops=1659 forks=160 vmmaps=16`、`close races=500`、`userptr mmap_ops=17704 surf_ops=17704 dual_ops=4426`（含 553 次子进程 `_exit`），`errs=0`，0 panic |
+| `m4_avt_vfx_probe` | 单进程验证 `NXDevice.registryID` 与 `MTLCopyDeviceForRegistryID`、`NXTexture setPurgeableState:`/`resourceOptions`，以及 `AvatarKit` `-[AVTView initWithFrame:options:]`（`SecurityAgent` 崩溃路径） | **PASS（2026-12-29 真机）**：旧 bundle 复现 `registryID=0x7d51`、`MTLCopyDeviceForRegistryID=nil`、`exit=139`；新插件 `registryID=0x100000867`、`setPurgeableState=2`、`AVTView` 初始化成功且 0 stub 告警 |
 | `m4_perf` | 记录桌面帧率与 CPU 时间 | GPU 帧率 ≥ 60 fps（120 Hz 面板），CPU 占用不高于上游 Vulkan 路径 |
 
 ## 约定

@@ -1303,9 +1303,20 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
 - (MTLStorageMode)storageMode { return _storageMode; }
 - (MTLCPUCacheMode)cpuCacheMode { return MTLCPUCacheModeDefaultCache; }
 - (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeDefault; }
-- (NSUInteger)resourceOptions { return _storageMode; }
+- (NSUInteger)resourceOptions
+{
+    return ((NSUInteger)_storageMode << MTLResourceStorageModeShift);
+}
 - (NSUInteger)allocatedSize { return _allocSize; }
+- (id<MTLHeap>)heap { return nil; }
 - (NSUInteger)heapOffset { return 0; }
+- (void)makeAliasable {}
+- (BOOL)isAliasable { return NO; }
+- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state
+{
+    (void)state;
+    return MTLPurgeableStateNonVolatile;
+}
 - (NSUInteger)parentRelativeLevel { return 0; }
 - (NSUInteger)parentRelativeSlice { return 0; }
 - (BOOL)isFramebufferOnly { return NO; }

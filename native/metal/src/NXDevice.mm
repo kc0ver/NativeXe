@@ -142,6 +142,10 @@ static bool nx_process_allowed(const char *me)
     return allowed;
 }
 
+@interface MTLIOAccelDevice (NXRegistryID)
+- (uint64_t)registryID;
+@end
+
 @implementation NXDevice
 
 + (BOOL)resolveInstanceMethod:(SEL)sel
@@ -182,11 +186,10 @@ static bool nx_process_allowed(const char *me)
     _waitQueue = dispatch_queue_create("org.nativexe.wait", DISPATCH_QUEUE_SERIAL);
     for (uint32_t s = 0; s < NX_RENDER_SCRATCH_SLOTS; s++)
         _renderSlotFree[s] = dispatch_semaphore_create(1);
-    // Work around XeGfx.kext _idr_preload calling blocking IOMallocZero under preemption_level 1
-    // during concurrent DRM_IOCTL_SYNCOBJ_CREATE (Kernel-2026-12-29-153848.panic). Default to
-    // GEM_WAIT; opt in with NX_USE_TIMELINE=1 once the kernel idr_preload path is fixed.
+    // Hardware timeline syncobj wait is enabled by default (XeGfx.kext _idr_preload
+    // preemption_level 1 panic is fixed in M4 Track 1); set NX_USE_TIMELINE=0 to fall back to GEM_WAIT.
     const char *useTl = getenv("NX_USE_TIMELINE");
-    if (useTl && strcmp(useTl, "1") == 0 && nx_device_has_timeline(_dev)) {
+    if ((!useTl || strcmp(useTl, "0") != 0) && nx_device_has_timeline(_dev)) {
         char terr[128] = {};
         _renderTimeline = nx_timeline_create(_dev, 0, terr, sizeof(terr));
         if (!_renderTimeline)
@@ -469,7 +472,13 @@ static bool nx_process_allowed(const char *me)
 }
 
 - (NSString *)name { return @"Intel Arc 130T (NativeXe)"; }
-- (uint64_t)registryID { return 0x7d51; }
+- (uint64_t)registryID
+{
+    uint64_t rid = [super registryID];
+    if (!rid && _accelPort)
+        IORegistryEntryGetRegistryEntryID(_accelPort, &rid);
+    return rid;
+}
 - (BOOL)isLowPower { return NO; }
 - (BOOL)isHeadless { return NO; }
 - (BOOL)hasUnifiedMemory { return YES; }
