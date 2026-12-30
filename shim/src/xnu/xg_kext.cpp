@@ -14,6 +14,7 @@
 #include <IOKit/pci/IOPCIDevice.h>
 #include <architecture/i386/pio.h>
 #include <kern/thread_call.h>
+#include <kern/kern_types.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <mach/kmod.h>
@@ -24,6 +25,15 @@
 #include "xg_fd.h"
 #include "xg_vmap.h"
 #include "xg_fbreloc.h"
+#include "xg_wait.h"
+#include "xg_dma.h"
+#include "xg_misc.h"
+#include "xg_td.h"
+
+/* the FreeBSD side cannot see XNU's headers, so the wait flags it uses are checked here */
+static_assert(XG_THREAD_UNINT == THREAD_UNINT && XG_THREAD_ABORTSAFE == THREAD_ABORTSAFE, "XG_THREAD_* flags");
+static_assert(XG_THREAD_AWAKENED == THREAD_AWAKENED && XG_THREAD_TIMED_OUT == THREAD_TIMED_OUT &&
+    XG_THREAD_INTERRUPTED == THREAD_INTERRUPTED, "XG_THREAD_* results");
 
 extern "C" {
 void xg_start_stage(int stage);
@@ -73,6 +83,7 @@ xg_irqoff_check(thread_call_param_t, thread_call_param_t)
 extern int xg_spin_panic;
 extern unsigned long long xg_spin_max_us;
 extern unsigned int xg_spin_long;
+unsigned long long xg_spin_where(char *b, unsigned long n);
 /* the firmware's console image, when pipe A scans it out at probe; i915's stolen allocator starts after it */
 unsigned long long xg_boot_fb_phys, xg_boot_fb_size;
 }
@@ -98,7 +109,7 @@ static int gHold;
  * while a stage runs, "xegfx-step" gets the stage, the breadcrumb and the newest console line, synced at once.
  */
 static thread_call_t gTraceCall;
-static bool gTraceOn;
+static bool gTraceOn, gTraceSysctl, gTraceStage;
 static char gLast[600];	/* the newest console lines, oldest dropped first */
 static unsigned gLastSeq, gTraceSeq;
 static char gAccel[96];	/* XeGfxAccel's breadcrumb (xgTrace), NVRAM xegfx-accel */
@@ -124,9 +135,15 @@ xg_env_has(const char *kv)
 {
 	size_t n = strlen(kv);
 
-	for (const char *p = xg_env; *p; p++)
-		if (strncmp(p, kv, n) == 0)
+	/* whole space separated tokens only, as xg_env_lookup reads them */
+	for (const char *p = xg_env; *p;) {
+		while (*p == ' ')
+			p++;
+		if (strncmp(p, kv, n) == 0 && (p[n] == ' ' || p[n] == 0))
 			return true;
+		while (*p && *p != ' ')
+			p++;
+	}
 	return false;
 }
 static IOLock *gStageLock;
@@ -246,15 +263,48 @@ xg_find_igpu(void)
 	return gpu ? gpu : xg_find_pci(0x8086, 0x03, 0x80);
 }
 
+/*
+ * Stage 3 and up start i915 on the iGPU, which needs the GuC image of its family. This build links only some blobs
+ * (xg_dma_igpu_guc_fw and tools/link.sh), so a chip of another family is refused with a result and a property instead
+ * of a hung GPU (issue 33). Stages 1 and 2 only read, and stay open. xegfx.allow_unlisted=1 goes on anyway.
+ */
+static int
+xg_fw_gate(int s)
+{
+	IOPCIDevice *gpu;
+	unsigned int dev;
+	const char *fw;
+	char buf[128];
+	bool ok;
+
+	if (s < 3 || xg_env_has("xegfx.allow_unlisted=1"))
+		return 1;
+	if ((gpu = xg_find_igpu()) == nullptr)
+		return 1;	/* stage 3 reports the missing iGPU itself */
+	dev = gpu->configRead16(kIOPCIConfigDeviceID);
+	fw = xg_dma_igpu_guc_fw(dev);
+	ok = fw != nullptr && xg_misc_fw_embedded(fw);
+	if (!ok) {
+		if (fw == nullptr)
+			snprintf(buf, sizeof(buf), "stage %d refused: no GuC firmware for iGPU 8086:%04x in this build", s, dev);
+		else
+			snprintf(buf, sizeof(buf), "stage %d refused: %s is not linked into this build (iGPU 8086:%04x)", s, fw, dev);
+		IOLog("XeGfx: %s\n", buf);
+		gpu->setProperty("xegfx-refused", buf);
+	}
+	gpu->release();
+	return ok ? 1 : -ENOTSUP;
+}
+
 static int
 xg_probe(void)
 {
 	OSDictionary *d = OSDictionary::withCapacity(32);
+	if (!d)
+		return -12;
 	IOPCIDevice *gpu = xg_find_igpu(), *smb = xg_find_pci(0x8086, 0x0c, 0x05);
 	int rc = 1;
 
-	if (!d)
-		return -12;
 	if (!gpu) {
 		rc = -19;
 		goto out;
@@ -540,19 +590,61 @@ xg_fbmove_stage4(void)
 	return rc;
 }
 
+/*
+ * The NVRAM trace has two owners: a stage with xegfx.nvram_trace=1 in debug.xegfx_env (for the length of the stage) and
+ * the debug.xegfx_trace sysctl (until written 0). gTraceOn is "the thread call runs" and is set while either wants it.
+ */
+static void
+xg_trace_update(void)
+{
+	bool want = gTraceSysctl || gTraceStage;
+
+	if (want && !gTraceOn) {
+		gTraceOn = true;
+		xg_trace_write();
+		thread_call_enter(gTraceCall);
+	} else if (!want && gTraceOn) {
+		gTraceOn = false;
+		thread_call_cancel(gTraceCall);
+		xg_trace_write();	/* the end state, s0 */
+	}
+}
+
+static bool
+xg_trace_stage_begin(bool env)
+{
+	gTraceStage = env;
+	xg_trace_update();
+	return env;
+}
+
+static void
+xg_trace_stage_end(bool env)
+{
+	if (!env)
+		return;
+	gTraceStage = false;
+	xg_trace_update();
+}
+
+static void
+xg_trace_sysctl_set(bool on)
+{
+	gTraceSysctl = on;
+	xg_trace_update();
+}
+
 static int
 xg_run_stage(int s)
 {
 	int rc = 1;
 
+	if ((rc = xg_fw_gate(s)) < 0)
+		return rc;
 	gRunning = s;
 	xg_progress = s * 10;
-	gTraceOn = xg_env_has("xegfx.nvram_trace=1");
+	bool stageTrace = xg_trace_stage_begin(xg_env_has("xegfx.nvram_trace=1"));
 	xg_spin_panic = !xg_env_has("xegfx.spin_panic=0");
-	if (gTraceOn) {
-		xg_trace_write();
-		thread_call_enter(gTraceCall);
-	}
 	/* xegfx.irqoff_check=0 turns the checker off: N-290 passed with it, is its 20 ms wakeup the fix? */
 	if (gIrqoffCall && !xg_env_has("xegfx.irqoff_check=0") && OSCompareAndSwap(0, 1, &gIrqoffArmed))
 		xg_irqoff_check(nullptr, nullptr);
@@ -605,11 +697,7 @@ xg_run_stage(int s)
 		rc = xg_accel_claim();
 	if (gWdogCall)
 		thread_call_cancel(gWdogCall);
-	if (gTraceOn) {
-		gTraceOn = false;
-		thread_call_cancel(gTraceCall);
-		xg_trace_write();	/* the stage's end state, s0 */
-	}
+	xg_trace_stage_end(stageTrace);
 	gRunning = 0;
 	return rc;
 }
@@ -623,6 +711,7 @@ xegfx_stage_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 		return err;
 	if (v < 0 || v > 7)
 		return EINVAL;
+	xg_td_in in(XG_TD_MUST);
 	IOLockLock(gStageLock);
 	while (gStage < v) {
 		int s = gStage + 1, rc = xg_run_stage(s);
@@ -737,27 +826,22 @@ xegfx_trace_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 
 	if (err || !req->newptr)
 		return err;
-	if (v && !gTraceOn && gTraceCall) {
-		gTraceOn = true;
-		xg_trace_write();
-		thread_call_enter(gTraceCall);
-	} else if (!v && gTraceOn) {
-		gTraceOn = false;
-		thread_call_cancel(gTraceCall);
-	}
+	if (gTraceCall)
+		xg_trace_sysctl_set(v != 0);
 	return 0;
 }
 static int
 xegfx_spin_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
-	char b[120];
+	char b[200], where[80];
+	unsigned long long max_us = xg_spin_where(where, sizeof(where));
 
-	snprintf(b, sizeof(b), "max_us %llu long %u panic %d irqs %u handled %u", xg_spin_max_us, xg_spin_long, xg_spin_panic,
-	    xg_pci_irqs, xg_pci_handled);
+	snprintf(b, sizeof(b), "max_us %llu long %u panic %d irqs %u handled %u longest: %s", max_us, xg_spin_long,
+	    xg_spin_panic, xg_pci_irqs, xg_pci_handled, where);
 	return SYSCTL_OUT(req, b, strlen(b) + 1);
 }
 SYSCTL_PROC(_debug, OID_AUTO, xegfx_spin, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, xegfx_spin_sysctl, "A",
-    "the longest lock spin seen, spins over 10 ms, whether a spin past its limit panics");
+    "the longest lock spin seen, spins over 10 ms, whether a spin past its limit panics, where the longest one waited");
 SYSCTL_PROC(_debug, OID_AUTO, xegfx_trace, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, xegfx_trace_sysctl,
     "I", "1 = write the newest console line to NVRAM xegfx-step whenever it changes, outside the stages too");
 SYSCTL_PROC(_debug, OID_AUTO, xegfx_stage, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, xegfx_stage_sysctl,
@@ -781,6 +865,16 @@ xegfx_mem_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 	xg_mem_diag(b, sizeof(b));
 	return SYSCTL_OUT(req, b, strlen(b) + 1);
 }
+static int
+xegfx_threads_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+	char b[192];
+
+	xg_td_diag(b, sizeof(b));
+	return SYSCTL_OUT(req, b, strlen(b) + 1);
+}
+SYSCTL_PROC(_debug, OID_AUTO, xegfx_threads, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+    xegfx_threads_sysctl, "A", "XeGfx thread shadows in use, and calls refused because there were too many");
 SYSCTL_PROC(_debug, OID_AUTO, xegfx_mem, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, xegfx_mem_sysctl, "A",
     "XeGfx M_NOWAIT reserve per size class and its misses");
 SYSCTL_PROC(_debug, OID_AUTO, xegfx_fd, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, xegfx_fd_sysctl, "A",
@@ -829,6 +923,7 @@ static struct sysctl_oid *const gOids[] = {
 	&sysctl__debug_xegfx_hold,
 	&sysctl__debug_xegfx_trace,
 	&sysctl__debug_xegfx_spin,
+	&sysctl__debug_xegfx_threads,
 	&sysctl__debug_xegfx_gt_act,
 	&sysctl__debug_xegfx_gt_min,
 };

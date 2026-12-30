@@ -84,6 +84,21 @@
 - **OpenGL-over-Metal 兼容性（`AppleMetalOpenGLRenderer` / `WKWebView`）**：`NXProtocolStub` 的 catch-all stub 曾误拦截 `originalObject` 并返回 `nil`，导致 `GLDDeviceRec::initWithDisplayMask` 将有效 `NXDevice` 覆写为 `nil` 并 `strdup(NULL)` 崩溃；现拒绝拦截 `originalObject`/`baseObject` 并为 `NXDevice` 补齐 `vendorName = @"Intel"`。
 - **全系统实机验收**：新 `NXMTLDriver.bundle` 安装至 `/Library/GPUBundles/` 并将 `/Library/GPUBundles/nvmtl-allow.txt` 放开为 `!*` 后，系统态 `m4_avt_vfx_probe --system` 与 `CGLQueryRendererInfo` 均 `PASS`；重启 `WindowServer` 后 `SecurityAgent` 正常登录、25+ 系统与应用进程稳定运行，`clash-verge` 等 `WKWebView` 应用不再闪退，0 kernel panic。
 
+### 5.4 Lenovo `cbmr_driver.efi` 遗留 `0x1800xx000` 崩溃根治与上游 PR 合入（2026-12-30）
+- **真根因（复发 14 次 `pmap_recycle_page` + 1 次 `PTE Corruption`）**：
+  - 核对 `/Library/Logs/DiagnosticReports/Retired/Kernel-*.panic` 全部记录确认：所有 `pmap_recycle_page`（`0x180002, 0f, 10, 14, 16, 17, 18, 1b, 1d, 23×2, 26×2, 28`）与 `PTE Corruption`（`0x180027`）100% 落入固定物理区间 **`0x180000000..0x180028fff`（41 页 = 164 KiB）**。
+  - 本机为 Lenovo（`subsystem 17aa:3803`，`INSYDE Corp.`），该区间系固件加载 Microsoft `cbmr_driver.efi`（`EfiBootServicesCode`）所致；对应上游修复为 [`watchthelight-labs/WTLLegionCbmrFix`](https://github.com/watchthelight-labs/WTLLegionCbmrFix)。
+  - `f0ffbb5` 的 `IOMultiMemoryDescriptor` / `_idr_preload` / 同步 userptr 冲刷仍为有效驱动修复，予以完整保留。
+- **EFI 修复与启动验证**：
+  - 已安装 `LegionCbmrFix.efi` v1.0.0（SHA-256 `13cb762ed028f5326cecb57a61c7496e90fb3d44fdbeea5c4e978ca8a9cfe4e9`）至 `EFI/OC/Drivers/` 并启用（原配置备份为 `config.plist.before-cbmr-20261230`）。
+  - 重启后 `cbmr-status.sh` 实测：`record RBMC`、`cbmr found and unloaded`、`range 0x180000000, 41 pages (164 KiB)`、`reserve success`。
+- **上游 `XeGfx.kext` PR 合入（保留全部 `f0ffbb5` 本地改动）**：
+  - **`WTLIntelGfx` PR #55**（含 #46/#47）：`xg_vm_prefault()`（`wireRange` 预填充内核多段映射，stage 1 自检扩展为 3+1+5 页并用 `xg_vm_x_entered()` 校验）、`XG_THREAD_ABORTSAFE=2` + `static_assert`、`critical_exit_KBI` 顺序修复、`xg_map_mmap` 权限检查移出 RCU 与 `kvcalloc`、`cv_signal`/`cv_broadcastpri`、`taskqueue_free`、`vmap()` 拒绝混杂缓存属性、GuC G2H 边界校验、PCI/VT-d 检查、`xg_fw_gate` 与 `xg_env_has` 整词匹配。
+  - **`WTLIntelGfx` PR #59**：`spin_unlock()` 先释放互斥锁再恢复抢占（`shim/include/linux/spinlock.h`）、单共享有序 callout 队列（消除每请求 `thread_call` 泄漏）、`M_NOWAIT` 跨档借用与关中断锁及 >2 GiB 分配返回 `NULL`、`xg_fd` 所有者/close 竞态防护（保留 `XI_CLOSING`/`xi_busy`）、`linux_xarray.c` `__xa_next()` 跳过保留 `NULL_VALUE`、`debug.xegfx_spin` 输出最长自旋位置。
+  - **`WTLIntelGfx` PR #60**：`struct thread` shadow 回收复用与 32 字节对齐（`shim/include/xg_td.h`、`td_locks` 追踪、`debug.xegfx_threads`）。
+  - **`bayernliga123` (`f6611f98`)**：`intel_guc_invalidate_tlb_engines()` 超时重试一次、`__xa_alloc_cyclic()` 真正循环递增 seqno、`linux_schedule.c` 唤醒全部非独占等待者 / `sleepq_broadcast` / `1UL << bit`。
+- **构建与上机验证**：`out/XeGfx.kext` 编译零错误、`tools/kpi_check.py` 通过（450 symbols，UUID `F126A32C-1635-3993-A2C5-7F662F5B9CB8`），安装并重建 AuxKC 后完成重启与全管线武装（`agdc=1`、`nvaccelfb=1`、`heads_piped=16`、`zcflip=1`），`!*` 加速桌面实测：`debug.xegfx_threads` `refused 0, left busy 0, lost 0`、`debug.xegfx_mem` `unsafe 0 up to 0`、`debug.xegfx_spin` `max_us 352 long 0`、`nvaccel_iop_ok` 持续递增、0 kernel panic。
+
 ---
 
 ## 6. 主线 2 完结沉淀（全桌面 60fps 与通用内存架构，2026-12-30 结项）

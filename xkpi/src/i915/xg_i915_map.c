@@ -85,7 +85,7 @@ xg_map_descs(struct sg_table *sgt, u64 skip, u64 size, struct xg_vm_xseg **segsp
 	max_segs = (unsigned int)(size >> PAGE_SHIFT);
 	if (max_segs == 0)
 		return -EINVAL;
-	segs = kcalloc(max_segs, sizeof(*segs), GFP_KERNEL);
+	segs = kvcalloc(max_segs, sizeof(*segs), GFP_KERNEL);
 	if (segs == NULL)
 		return -ENOMEM;
 
@@ -93,7 +93,7 @@ xg_map_descs(struct sg_table *sgt, u64 skip, u64 size, struct xg_vm_xseg **segsp
 		u64 p, l = sg->length;
 
 		if (sg_page(sg) == NULL) {
-			kfree(segs);
+			kvfree(segs);
 			return -ENODEV;	/* stolen memory has no backing IOBMD pages */
 		}
 		p = page_to_phys(sg_page(sg)) + sg->offset;
@@ -111,7 +111,7 @@ xg_map_descs(struct sg_table *sgt, u64 skip, u64 size, struct xg_vm_xseg **segsp
 			unsigned long long boff = 0, rlen = 0, chunk;
 			int err = xg_vm_backing_of_pa(p, &bxm, &boff, &rlen);
 			if (err != 0 || bxm == NULL || boff >= rlen) {
-				kfree(segs);
+				kvfree(segs);
 				return -ENODEV;
 			}
 			chunk = min_t(unsigned long long, l, rlen - boff);
@@ -119,7 +119,7 @@ xg_map_descs(struct sg_table *sgt, u64 skip, u64 size, struct xg_vm_xseg **segsp
 				segs[n - 1].len += chunk;
 			} else {
 				if (n >= max_segs) {
-					kfree(segs);
+					kvfree(segs);
 					return -ENOMEM;
 				}
 				segs[n].xm = bxm;
@@ -135,7 +135,7 @@ xg_map_descs(struct sg_table *sgt, u64 skip, u64 size, struct xg_vm_xseg **segsp
 			break;
 	}
 	if (size != 0 || n == 0) {
-		kfree(segs);
+		kvfree(segs);
 		return -EINVAL;
 	}
 	*segsp = segs;
@@ -149,7 +149,7 @@ xg_map_mmap(struct file *filp, void *key, struct xg_drm_mmap *a)
 	struct drm_file *priv = filp->private_data;
 	struct drm_device *dev = priv->minor->dev;
 	struct drm_vma_offset_node *node;
-	struct drm_i915_gem_object *obj = NULL;
+	struct drm_i915_gem_object *obj = NULL, *refused = NULL;
 	struct i915_mmap_offset *mmo = NULL;
 	struct xg_map *m;
 	struct xg_vm_xseg *segs;
@@ -167,12 +167,19 @@ xg_map_mmap(struct file *filp, void *key, struct xg_drm_mmap *a)
 	rcu_read_lock();
 	node = drm_vma_offset_lookup_locked(dev->vma_offset_manager, a->offset >> PAGE_SHIFT,
 	    a->size >> PAGE_SHIFT);
-	if (node && drm_vma_node_is_allowed(node, priv) && !node->driver_private) {
+	if (node && !node->driver_private) {
 		mmo = container_of(node, struct i915_mmap_offset, vma_node);
 		obj = i915_gem_object_get_rcu(mmo->obj);
 	}
 	rcu_read_unlock();
+	/* the permission check takes the node's rwlock, which can sleep: not under RCU. The lookup lock keeps node alive */
+	if (obj != NULL && !drm_vma_node_is_allowed(node, priv)) {
+		refused = obj;	/* dropped after the unlock: the last put may free inline and take the lookup lock */
+		obj = NULL;
+	}
 	drm_vma_offset_unlock_lookup(dev->vma_offset_manager);
+	if (refused != NULL)
+		i915_gem_object_put(refused);
 	if (obj == NULL)
 		return node ? -EACCES : -EINVAL;
 
@@ -217,7 +224,7 @@ xg_map_mmap(struct file *filp, void *key, struct xg_drm_mmap *a)
 		err = -ENOMEM;
 		goto descs;
 	}
-	kfree(segs);
+	kvfree(segs);
 	m->key = key;
 	m->size = a->size;
 	m->obj = obj;	/* keeps the reference and the page pin */
@@ -227,7 +234,7 @@ xg_map_mmap(struct file *filp, void *key, struct xg_drm_mmap *a)
 	a->addr = m->addr;
 	return 0;
 descs:
-	kfree(segs);
+	kvfree(segs);
 unpin:
 	i915_gem_object_unpin_pages(obj);
 put:

@@ -5044,7 +5044,17 @@ out:
 /* Send a H2G command to invalidate the TLBs at engine level and beyond. */
 int intel_guc_invalidate_tlb_engines(struct intel_guc *guc)
 {
-	return guc_send_invalidate_tlb(guc, INTEL_GUC_TLB_INVAL_ENGINES);
+	int err = guc_send_invalidate_tlb(guc, INTEL_GUC_TLB_INVAL_ENGINES);
+
+	/*
+	 * The caller frees the pages whatever comes back from here, so ask once more, with a new number, when no
+	 * answer came in time. A GuC that is not ready is being reset, and that empties the TLBs too.
+	 */
+	if (err == -ETIME && intel_guc_is_ready(guc)) {
+		err = guc_send_invalidate_tlb(guc, INTEL_GUC_TLB_INVAL_ENGINES);
+		guc_notice(guc, "TLB invalidation repeated: %s\n", err ? "no answer again" : "done");
+	}
+	return err;
 }
 
 /* Send a H2G command to invalidate the GuC's internal TLB. */
@@ -5069,6 +5079,18 @@ int intel_guc_deregister_done_process_msg(struct intel_guc *guc,
 	ce = g2h_context_lookup(guc, ctx_id);
 	if (unlikely(!ce))
 		return -EPROTO;
+
+	/*
+	 * A deregister H2G is only ever sent for a context that has been put in
+	 * one of these two states first, so anything else means this G2H does
+	 * not correspond to an outstanding request of ours.
+	 */
+	if (unlikely(!context_wait_for_deregister_to_register(ce) &&
+		     !context_destroyed(ce))) {
+		guc_err(guc, "Unexpected deregister done, ctx_id %u sched_state 0x%x\n",
+			ctx_id, ce->guc_state.sched_state);
+		return -EPROTO;
+	}
 
 	trace_intel_context_deregister_done(ce);
 
@@ -5306,10 +5328,16 @@ struct intel_engine_cs *
 intel_guc_lookup_engine(struct intel_guc *guc, u8 guc_class, u8 instance)
 {
 	struct intel_gt *gt = guc_to_gt(guc);
-	u8 engine_class = guc_class_to_engine_class(guc_class);
+	u8 engine_class;
 
-	/* Class index is checked in class converter */
-	GEM_BUG_ON(instance > MAX_ENGINE_INSTANCE);
+	/*
+	 * Both indices come from the GuC, so range check them here rather than
+	 * relying on the debug-only assertions in the class converter.
+	 */
+	if (guc_class > GUC_LAST_ENGINE_CLASS || instance > MAX_ENGINE_INSTANCE)
+		return NULL;
+
+	engine_class = guc_class_to_engine_class(guc_class);
 
 	return gt->engine_class[engine_class][instance];
 }
