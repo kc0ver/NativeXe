@@ -212,6 +212,108 @@ bool unwrap_bitcode(const uint8_t *data, size_t size,
     return false;
 }
 
+// Legacy pre-MTLB serialized library format (version == 1) emitted by macOS
+// Metal.framework for older SDK clients (e.g. macOS 10.15 SDK apps such as
+// OpenCore Configurator):
+//   0x00: uint32_t version (=1), 12 reserved zero bytes
+//   0x10: 10 x (uint32_t offset, uint32_t length) section descriptors
+//   sec[0]: 12-byte header + fn_count x (7 x u32 [type @0, bc_rel_off @16], name\0)
+//   sec[3]: concatenated (uint32_t wrapper_len, LLVM bitcode wrapper) records
+//   sec[6]: uint32_t fn_count + fn_count x (name\0)
+static bool parse_legacy_mtllib_v1(const uint8_t *data, size_t size,
+                                   MtlbArchive &out, std::string &err) {
+    if (size < 0x60)
+        return false;
+    if (le32(data) != 1u || le32(data + 4) != 0u || le32(data + 8) != 0u || le32(data + 12) != 0u)
+        return false;
+
+    uint32_t sec_off[10], sec_len[10];
+    for (int i = 0; i < 10; ++i) {
+        sec_off[i] = le32(data + 0x10 + static_cast<size_t>(i) * 8u);
+        sec_len[i] = le32(data + 0x14 + static_cast<size_t>(i) * 8u);
+        if (!inside(sec_off[i], sec_len[i], size))
+            return false;
+    }
+    const size_t fn_off = sec_off[0], fn_len = sec_len[0];
+    const size_t bc_off = sec_off[3], bc_len = sec_len[3];
+    const size_t nm_off = sec_off[6], nm_len = sec_len[6];
+    if (fn_len < 12 || bc_len < 4 || nm_len < 4)
+        return false;
+
+    const uint32_t fn_count = le32(data + nm_off);
+    if (fn_count == 0 || fn_count > kMaxFunctions)
+        return false;
+
+    std::vector<std::string> sec6_names;
+    sec6_names.reserve(fn_count);
+    size_t np = nm_off + 4;
+    const size_t nm_end = nm_off + nm_len;
+    for (uint32_t i = 0; i < fn_count; ++i) {
+        const void *nul = std::memchr(data + np, 0, nm_end - np);
+        if (!nul)
+            return false;
+        const size_t slen = static_cast<const uint8_t *>(nul) - (data + np);
+        if (slen == 0)
+            return false;
+        sec6_names.emplace_back(reinterpret_cast<const char *>(data + np), slen);
+        np += slen + 1;
+    }
+
+    MtlbArchive parsed;
+    parsed.version_major = 1;
+    parsed.slice_offset = 0;
+    parsed.slice_size = size;
+    parsed.functions.reserve(fn_count);
+
+    size_t fp = fn_off + 12;
+    const size_t fn_end = fn_off + fn_len;
+    for (uint32_t i = 0; i < fn_count; ++i) {
+        if (!inside(fp, 28, fn_end))
+            return false;
+        const uint32_t ftype = le32(data + fp);
+        const uint32_t bc_rel = le32(data + fp + 16);
+        fp += 28;
+        const void *nul = std::memchr(data + fp, 0, fn_end - fp);
+        if (!nul)
+            return false;
+        const size_t slen = static_cast<const uint8_t *>(nul) - (data + fp);
+        if (slen == 0)
+            return false;
+        std::string name(reinterpret_cast<const char *>(data + fp), slen);
+        fp += slen + 1;
+        if (name != sec6_names[i] || ftype > 8u)
+            return false;
+
+        if (!inside(bc_rel, 4, bc_len))
+            return false;
+        const uint32_t wlen = le32(data + bc_off + bc_rel);
+        if (wlen < 4 || !inside(static_cast<size_t>(bc_rel) + 4u, wlen, bc_len))
+            return false;
+        const uint8_t *wrapper = data + bc_off + bc_rel + 4u;
+        const uint8_t *bc_ptr = nullptr;
+        size_t bc_sz = 0;
+        std::string werr;
+        if (!unwrap_bitcode(wrapper, wlen, bc_ptr, bc_sz, werr))
+            return false;
+
+        MtlbFunctionEntry fn;
+        fn.name = std::move(name);
+        fn.type = static_cast<uint8_t>(ftype);
+        fn.has_bitcode = true;
+        fn.wrapper_ptr = wrapper;
+        fn.wrapper_size = wlen;
+        fn.bitcode_ptr = bc_ptr;
+        fn.bitcode_size = bc_sz;
+        parsed.functions.push_back(std::move(fn));
+    }
+
+    if (fp != fn_end)
+        return false;
+    out = std::move(parsed);
+    err.clear();
+    return true;
+}
+
 bool parse_mtlb(const uint8_t *data, size_t size, bool verify_sha256,
                 MtlbArchive &out, std::string &err) {
     out = MtlbArchive{};
@@ -256,6 +358,8 @@ bool parse_mtlb(const uint8_t *data, size_t size, bool verify_sha256,
     }
 
     if (slice_size < 88 || le32(data + slice_off) != kMtlbMagic) {
+        if (slice_off == 0 && parse_legacy_mtllib_v1(data, size, out, err))
+            return true;
         err = "missing MTLB magic header";
         return false;
     }

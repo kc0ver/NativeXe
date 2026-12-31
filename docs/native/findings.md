@@ -113,10 +113,16 @@
   - **结项实测**：控制中心 + 蓝牙分菜单 `wait-top avg_wait` 从 `15.0–20.2 ms`（R3 `9.75–11.07 ms`）降至 **`4.49–6.39 ms`**、`batch-stat` 降至 **`3.93–5.71 ms`（`max 9.5–12.3 ms < 16.6 ms`）**、`cp` 从 `30.9 (31.6M px)` 归零为 **`0.0`（`dir=29.0–37.9`，`1893/1893` 100% 命中）**；静默稳态 `3.35–3.40 ms`、窗口拖动 `3.06–3.71 ms`、`WindowServer %CPU` 从 `96.5%` 降至 **`7.8%`**，`zcflip` 100%（`78,521/78,521`, `fail=0`），18/18 离线与真机测试全绿。
   - **注**：后续若面向 120 Hz（`8.33 ms`），控制中心长尾可通过单 quad 顶点包围盒收紧 `flushDirtyRow` 与跨 draw `3DSTATE_*` 差量跳过进一步压低；全屏多 pass 毛玻璃（当前 `10.7–13.1 ms`）需在显示栈解锁 120 Hz timing 后结合 Tile4 扫描面 + Flat CCS 压缩根治。
 
-## 7. 待解决问题：主线 3（剩余 UI 缺陷）
-  - [ ] 窗口左上角三色按钮点击缩小后消失、部分窗口圆点内缺 `×`/`-`/`⤢` 符号；
-  - [ ] Safari 右上液态玻璃工具栏下载按钮不可见；
-  - [ ] Dock 右键菜单透明无高斯模糊；
-  - [ ] 访达左上角 Liquid Glass 白色高光闪烁；
+## 7. 待解决问题：主线 3（已知缺陷与当前状态，2026-12-31 盘点）
+- **已修复 / 阶段进展**：
   - [x] `Spotlight` 空 compute encoder（`compute encoder without dispatch`）契约确认（已于 M4 主线 2 按 Metal 2 规范改为合法 no-op 并纳入 `m4_unified_mem_test` 回归）。
+  - [x] 访达（Finder）左上角 Liquid Glass 白色高光闪烁已修复。
+  - [x] Chromium / Microsoft Edge GPU 沙盒与渲染管线兼容（Gate 1 Seatbelt `'XGDR'` 沙盒直通、Gate 2 MSAA / Skia Graphite / ANGLE WebGL 跑通，并完成 5 轮用户态渲染/BO/锁竞争优化；`edge://gpu` 显示 `Intel Arc 130T (NativeXe)` 硬件加速生效且 `GPU process crash count: 0`）。
+- **待解决问题（主线 3 继续攻关，请勿误判为已解决）**：
+  - [ ] **Safari**：右上液态玻璃工具栏下载按钮与闪烁问题虽然现象消失，但实际**回退到了软件渲染**（需排查为何未走硬件加速并恢复 NativeXe 硬件渲染且保持画面正常）；
+  - [ ] **终端（Terminal）与系统信息（System Information）**：原有渲染/显示 bug 仍存在；
+  - [ ] **Microsoft Edge**：已支持 GPU 渲染，但**性能仍待优化**（打开 B站、Apple 官网流畅，但登录态 `gemini.google.com` 仍会卡顿/卡死，待排查密集 `EXECBUFFER2` 与单 render 环抢占）；
+  - [ ] **Trae 客户端**：开启 GPU 渲染后打开界面**无文字**；
+  - [ ] **反重力（Antigravity）等应用三色按钮**：窗口左上角三色按钮点击缩小后消失、部分窗口圆点内缺 `×`/`-`/`⤢` 符号；
+  - [ ] **Dock 右键菜单**：偶发性背景透明无高斯模糊。
 - **无关外部问题备忘**：`WeType`（微信输入法）闪退为 TFLite `ruy::CpuInfo::Initialize()` 在 Arrow Lake 上的 `SIGSEGV`，与 NativeXe 无关。

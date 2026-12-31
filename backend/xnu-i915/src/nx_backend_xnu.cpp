@@ -69,6 +69,7 @@ struct nx_bo {
     uint64_t map_flag;  // I915_MMAP_OFFSET_WC / I915_MMAP_OFFSET_WB（0 = 未映射）
     bool userptr;       // GEM_USERPTR：map 是调用方的页，不能 munmap
     bool foreign;       // GEM_OPEN：外部共享 BO，不进 bo_pool、不 munmap
+    bool fresh_zeroed;  // 新建内核 shmem BO（未复用），页内容已由内核清零
     uint32_t flink_name;// 缓存的 GEM_FLINK 全局名（0 = 未导出）
 };
 
@@ -93,9 +94,12 @@ struct nx_device {
     bool closing;
     bool has_timeline;
     uint32_t chipset;
-    /* 保护 d->next_va / d->free_va / d->bo_pool、bo->map 惰性映射与 EXECBUFFER2 提交串行化；
+    /* 保护 d->next_va / d->free_va / d->bo_pool 与 bo->map 惰性映射；
      * 锁顺序严格为 d->lock -> g_nx_vm_lock。 */
     pthread_mutex_t lock;
+    /* 独立串行化 EXECBUFFER2 提交，避免慢 ioctl 阻塞 bo_pool / nx_bo_free / nx_bo_alloc；
+     * 绝不与 d->lock 同时持有。 */
+    pthread_mutex_t exec_lock;
 };
 
 namespace {
@@ -209,7 +213,7 @@ extern "C" nx_device *nx_device_open(const char *node, char *err, size_t errlen)
     gp.value = &chipset;
     if (nx_xnu_ioctl(fd, DRM_IOCTL_I915_GETPARAM, &gp) != 0) {
         nx_err(err, errlen, "nx_device_open: I915_GETPARAM(CHIPSET_ID): %s", strerror(errno));
-        close(fd);
+        nx_xnu_close(fd);
         return NULL;
     }
     int softpin = 0;
@@ -217,14 +221,14 @@ extern "C" nx_device *nx_device_open(const char *node, char *err, size_t errlen)
     gp.value = &softpin;
     if (nx_xnu_ioctl(fd, DRM_IOCTL_I915_GETPARAM, &gp) != 0 || softpin == 0) {
         nx_err(err, errlen, "nx_device_open: i915 softpin not available");
-        close(fd);
+        nx_xnu_close(fd);
         return NULL;
     }
 
     drm_i915_gem_context_create cc{};
     if (nx_xnu_ioctl(fd, DRM_IOCTL_I915_GEM_CONTEXT_CREATE, &cc) != 0) {
         nx_err(err, errlen, "nx_device_open: GEM_CONTEXT_CREATE: %s", strerror(errno));
-        close(fd);
+        nx_xnu_close(fd);
         return NULL;
     }
 
@@ -233,7 +237,7 @@ extern "C" nx_device *nx_device_open(const char *node, char *err, size_t errlen)
         drm_i915_gem_context_destroy cd{};
         cd.ctx_id = cc.ctx_id;
         (void)nx_xnu_ioctl(fd, DRM_IOCTL_I915_GEM_CONTEXT_DESTROY, &cd);
-        close(fd);
+        nx_xnu_close(fd);
         nx_err(err, errlen, "nx_device_open: out of memory");
         return NULL;
     }
@@ -258,6 +262,7 @@ extern "C" nx_device *nx_device_open(const char *node, char *err, size_t errlen)
     pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
     pthread_mutex_init(&d->lock, &attr);
     pthread_mutexattr_destroy(&attr);
+    pthread_mutex_init(&d->exec_lock, nullptr);
     return d;
 }
 
@@ -277,8 +282,9 @@ extern "C" void nx_device_close(nx_device *d)
         drm_i915_gem_context_destroy cd{};
         cd.ctx_id = d->ctx_id;
         (void)nx_xnu_ioctl(d->fd, DRM_IOCTL_I915_GEM_CONTEXT_DESTROY, &cd);
-        close(d->fd);
+        nx_xnu_close(d->fd);
     }
+    pthread_mutex_destroy(&d->exec_lock);
     pthread_mutex_destroy(&d->lock);
     delete d;
 }
@@ -326,8 +332,10 @@ extern "C" nx_bo *nx_bo_alloc(nx_device *d, size_t size, char *err, size_t errle
         d->stat_pool_miss++;
     }
     nx_dev_unlock(d);
-    if (reused)
+    if (reused) {
+        reused->fresh_zeroed = false;
         return reused;
+    }
 
     uint32_t create_handle = 0;
     int create_ret = -1;
@@ -400,6 +408,7 @@ extern "C" nx_bo *nx_bo_alloc(nx_device *d, size_t size, char *err, size_t errle
     bo->size = alloc_size;
     bo->gpu_va = va;
     bo->va_size = va_size;
+    bo->fresh_zeroed = true;
     return bo;
 }
 
@@ -715,6 +724,11 @@ extern "C" size_t nx_bo_size(const nx_bo *bo)
     return bo ? bo->size : 0;
 }
 
+extern "C" int nx_bo_is_fresh_zeroed(const nx_bo *bo)
+{
+    return (bo && bo->fresh_zeroed) ? 1 : 0;
+}
+
 extern "C" int nx_device_has_timeline(const nx_device *d)
 {
     return (d && d->has_timeline) ? 1 : 0;
@@ -952,30 +966,43 @@ extern "C" int nx_submit_async(nx_device *d, const nx_submit *s, uint32_t *out_b
         tf.values_ptr = (uint64_t)(uintptr_t)fence_vals;
     }
 
+    const uint32_t batch_handle = batch->handle;
+    const uint32_t ctx_id = d->ctx_id;
+    const int fd = d->fd;
+    nx_dev_unlock(d);
+
     drm_i915_gem_execbuffer2 eb{};
     eb.buffers_ptr = (uint64_t)(uintptr_t)objs;
     eb.buffer_count = (uint32_t)s->n_bos;
     eb.batch_start_offset = 0;
     eb.batch_len = (uint32_t)batch_bytes;
     eb.flags = engine | I915_EXEC_NO_RELOC | (n_fences ? I915_EXEC_USE_EXTENSIONS : 0u);
-    eb.rsvd1 = d->ctx_id;
+    eb.rsvd1 = ctx_id;
     if (n_fences)
         eb.cliprects_ptr = (uint64_t)(uintptr_t)&tf;
 
-    const uint32_t batch_handle = batch->handle;
-    const int fd = d->fd;
-    const uint64_t t_exec0 = s->exec_us ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
+    pthread_mutex_lock(&d->exec_lock);
+    const uint64_t t_exec0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     const int eb_ret = nx_xnu_ioctl(fd, DRM_IOCTL_I915_GEM_EXECBUFFER2, &eb);
     const int eb_err = eb_ret != 0 ? errno : 0;
+    const uint64_t eb_us = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t_exec0) / 1000ull;
+    pthread_mutex_unlock(&d->exec_lock);
     free(objs_heap);
+    if (eb_us >= 20000ull) {
+        static uint32_t s_slow_eb = 0;
+        if (s_slow_eb < 20 || (s_slow_eb % 20 == 0)) {
+            os_log(OS_LOG_DEFAULT,
+                   "NativeXe: slow-eb: #%u us=%llu n_bos=%zu batch=%zuB ring=%d ret=%d",
+                   s_slow_eb, (unsigned long long)eb_us, s->n_bos, batch_bytes, (int)s->ring, eb_ret);
+        }
+        s_slow_eb++;
+    }
     if (eb_ret != 0) {
         nx_err(err, errlen, "nx_submit_async: EXECBUFFER2: %s", strerror(eb_err));
-        nx_dev_unlock(d);
         return -eb_err;
     }
     if (s->exec_us)
-        *s->exec_us = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t_exec0) / 1000ull;
-    nx_dev_unlock(d);
+        *s->exec_us = eb_us;
     *out_batch_handle = batch_handle;
     return 0;
 }

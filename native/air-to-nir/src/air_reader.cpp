@@ -203,7 +203,7 @@ nx_air_to_nir_ex(nx_air_module *m, size_t i,
     lopts.allow_fp16 = false;     // M1：fp16 降成 fp32，先保证整数 compute 链路
     lopts.bindless = false;       // 直绑 buffer 走 NIR SSBO/UBO；绑定描述符留给 M2
     lopts.fs_desc_set_1 = false;
-    lopts.single_sample = true;
+    lopts.single_sample = false;
     lopts.tier2_argbuf = false;
     lopts.binning_pass = false;
     lopts.capture_nir = false;

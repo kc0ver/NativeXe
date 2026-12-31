@@ -125,24 +125,36 @@ bool nx_texture_desc_ok(MTLTextureDescriptor *desc)
                desc.depth > 0 && desc.depth <= 2048 &&
                desc.sampleCount == 1 && desc.mipmapLevelCount == 1 && desc.arrayLength == 1 &&
                !(desc.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite));
-    if (desc.textureType != MTLTextureType2D)
+    if (desc.textureType != MTLTextureType2D &&
+        desc.textureType != MTLTextureType2DMultisample)
         return false;
     if (!(nx_texture_color_format(desc.pixelFormat) ||
           nx_texture_depth_format(desc.pixelFormat)))
         return false;
     if (desc.width == 0 || desc.height == 0)
         return false;
-    if (desc.sampleCount > 1 || desc.arrayLength > 1)
+    const NSUInteger samples = desc.sampleCount ? desc.sampleCount : 1;
+    if (desc.textureType == MTLTextureType2DMultisample) {
+        if (samples != 2 && samples != 4)
+            return false;
+    } else if (samples != 1) {
+        return false;
+    }
+    if (desc.arrayLength > 1)
         return false;
     if (desc.depth > 1)
         return false;
     const NSUInteger levels = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
     if (levels > NX_MAX_TEXTURE_MIP_LEVELS)
         return false;
+    if (desc.textureType == MTLTextureType2DMultisample && levels > 1)
+        return false;
     if (nx_texture_depth_format(desc.pixelFormat)) {
         if (levels > 1)
             return false;
-        if ((desc.usage & ~(MTLTextureUsageRenderTarget)) != 0)
+        if ((desc.usage & ~(MTLTextureUsageRenderTarget |
+                            MTLTextureUsageShaderRead |
+                            MTLTextureUsagePixelFormatView)) != 0)
             return false;
     } else {
         NSUInteger maxLevels = 1;
@@ -218,12 +230,15 @@ void nx_texture_common_init(NXTexture *t, NXDevice *dev, MTLTextureDescriptor *d
     t->_height = height;
     t->_depth = desc.textureType == MTLTextureType3D ? desc.depth : 1;
     t->_arrayLength = desc.arrayLength ? desc.arrayLength : 1;
+    t->_sampleCount = desc.sampleCount ? desc.sampleCount : 1;
     t->_bytesPerRow = bpr;
     t->_bpp = nx_mtl_format_bpp(desc.pixelFormat) ? nx_mtl_format_bpp(desc.pixelFormat) : 4;
     t->_allocSize = nx_bo_size(bo);
     t->_pixelFormat = desc.pixelFormat;
     t->_usage = desc.usage;
-    t->_storageMode = desc.storageMode;
+    t->_storageMode = desc.storageMode == MTLStorageModeMemoryless
+                          ? MTLStorageModePrivate
+                          : desc.storageMode;
     t->_textureType = desc.textureType;
     t->_swizzle = desc.swizzle;
     t->_hasCustomSwizzle = !nx_swizzle_is_default(t->_swizzle);
@@ -529,7 +544,7 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
     _surface = NULL;
 
     if (raw && dev && dev->_dev) {
-        if ((isShmem || isFlink) && dev->_waitQueue) {
+        if (dev->_waitQueue) {
             /* 延后到串行 _waitQueue 再回收或释放：保证此前提交并引用该 BO 的 GPU 批已完成，
              * 且先完成 GEM_CLOSE（触发 userptr 同步 flush）再 CFRelease(surf) 释放底层 IOSurface。 */
             dispatch_async(dev->_waitQueue, ^{
@@ -591,12 +606,18 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
     const NSUInteger width = desc.width;
     const NSUInteger height = desc.height;
     char err[256] = {};
+    static const bool s_force_zero_fill = []() {
+        const char *v = getenv("NX_FORCE_ZERO_FILL");
+        return v && v[0] == '1';
+    }();
+    const NSUInteger samples = desc.sampleCount ? desc.sampleCount : 1;
     if (nx_texture_depth_format(desc.pixelFormat)) {
         const uint32_t dfmt = nx_texture_cmd_depth_format(desc.pixelFormat);
         size_t depth_size = 0, stencil_size = 0;
-        if (!dfmt || nx_cmd_depth_surface_size(dev->_devinfo.pci_device, dfmt,
-                                               (uint32_t)width, (uint32_t)height,
-                                               &depth_size, &stencil_size) != 0) {
+        if (!dfmt || nx_cmd_depth_surface_size_msaa(dev->_devinfo.pci_device, dfmt,
+                                                    (uint32_t)width, (uint32_t)height,
+                                                    (uint32_t)samples,
+                                                    &depth_size, &stencil_size) != 0) {
             nx_log_msg("depth texture %lux%lu format %lu: surface size query failed",
                        (unsigned long)width, (unsigned long)height,
                        (unsigned long)desc.pixelFormat);
@@ -611,14 +632,16 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
                            (unsigned long)height, err);
                 return nil;
             }
-            void *map = nx_bo_map(depth_bo);
-            if (!map) {
-                nx_bo_free(dev->_dev, depth_bo);
-                nx_log_msg("depth texture map %lux%lu failed", (unsigned long)width,
-                           (unsigned long)height);
-                return nil;
+            if (s_force_zero_fill || !nx_bo_is_fresh_zeroed(depth_bo)) {
+                void *map = nx_bo_map(depth_bo);
+                if (!map) {
+                    nx_bo_free(dev->_dev, depth_bo);
+                    nx_log_msg("depth texture map %lux%lu failed", (unsigned long)width,
+                               (unsigned long)height);
+                    return nil;
+                }
+                memset(map, 0, nx_bo_size(depth_bo));
             }
-            memset(map, 0, nx_bo_size(depth_bo));
         }
         if (stencil_size) {
             stencil_bo = nx_bo_alloc(dev->_dev, stencil_size, err, sizeof(err));
@@ -629,16 +652,18 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
                            (unsigned long)height, err);
                 return nil;
             }
-            void *map = nx_bo_map(stencil_bo);
-            if (!map) {
-                nx_bo_free(dev->_dev, stencil_bo);
-                if (depth_bo)
-                    nx_bo_free(dev->_dev, depth_bo);
-                nx_log_msg("stencil texture map %lux%lu failed", (unsigned long)width,
-                           (unsigned long)height);
-                return nil;
+            if (s_force_zero_fill || !nx_bo_is_fresh_zeroed(stencil_bo)) {
+                void *map = nx_bo_map(stencil_bo);
+                if (!map) {
+                    nx_bo_free(dev->_dev, stencil_bo);
+                    if (depth_bo)
+                        nx_bo_free(dev->_dev, depth_bo);
+                    nx_log_msg("stencil texture map %lux%lu failed", (unsigned long)width,
+                               (unsigned long)height);
+                    return nil;
+                }
+                memset(map, 0, nx_bo_size(stencil_bo));
             }
-            memset(map, 0, nx_bo_size(stencil_bo));
         }
         _stencil_bo = stencil_bo;
         nx_texture_common_init(self, dev, desc, width, height, 0, NULL, depth_bo);
@@ -657,7 +682,22 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
     NSUInteger bpr = 0;
     NSUInteger need = 0;
     BOOL tiled = NO;
-    if (desc.textureType == MTLTextureType3D) {
+    if (desc.textureType == MTLTextureType2DMultisample || samples > 1) {
+        uint32_t pitch = 0;
+        size_t total = 0;
+        if (nx_cmd_msaa_layout(dev->_devinfo.pci_device, nx_mtl_cmd_format(desc.pixelFormat),
+                               (uint32_t)width, (uint32_t)height, (uint32_t)samples,
+                               &total, &pitch) != 0 ||
+            total == 0) {
+            nx_log_msg("msaa texture %lux%lu x%lu format %lu: layout query failed",
+                       (unsigned long)width, (unsigned long)height,
+                       (unsigned long)samples, (unsigned long)desc.pixelFormat);
+            return nil;
+        }
+        bpr = pitch;
+        need = total;
+        tiled = YES;
+    } else if (desc.textureType == MTLTextureType3D) {
         uint32_t pitch = 0;
         if (nx_cmd_volume_layout(dev->_devinfo.pci_device, nx_mtl_cmd_format(desc.pixelFormat),
                                  (uint32_t)width, (uint32_t)height, (uint32_t)desc.depth,
@@ -680,7 +720,17 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
             const char *v = getenv("NX_TILE4");
             return !(v && v[0] == '0');
         }();
-        const bool want_tile4 = s_tile4 &&
+        auto hot_notile4 = []() -> bool {
+            static uint64_t s_last = 0;
+            static bool s_off = false;
+            const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            if (now - s_last > 1000000000ull) {
+                s_last = now;
+                s_off = (access("/Library/XeGfx/notile4", F_OK) == 0);
+            }
+            return s_off;
+        };
+        const bool want_tile4 = s_tile4 && !hot_notile4() &&
             desc.textureType == MTLTextureType2D &&
             desc.arrayLength <= 1 &&
             desc.storageMode == MTLStorageModePrivate &&
@@ -721,7 +771,7 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
                    (unsigned long)height);
         return nil;
     }
-    if (zeroFill)
+    if (zeroFill && (s_force_zero_fill || !nx_bo_is_fresh_zeroed(bo)))
         memset(map, 0, nx_bo_size(bo));
     nx_texture_common_init(self, dev, desc, width, height, bpr, map, bo);
     _tiled = tiled;
@@ -860,15 +910,13 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
      *   3. 支持 /Library/XeGfx/{nosurfpin,noshmstage,noshmseed,novramtag} 1 秒热关。 */
     const uint32_t sid = IOSurfaceGetID(surface);
     bool sidInRtCache = false;
-    const bool zeroPromoteOn = nx_shm_zero_promote_enabled();
     if (sid != 0 && (desc.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) == 0 &&
         dev->_rtSurfCacheBytes > 0) {
         os_unfair_lock_lock(&dev->_rtSurfCacheLock);
         for (NXSurfaceBO *e in dev->_rtSurfCache) {
             if (e->_surfaceID == sid && e->_plane == plane &&
                 e->_aligned == aligned && e->_size == size) {
-                if (!e->_isReadOnlyZero || zeroPromoteOn)
-                    sidInRtCache = true;
+                sidInRtCache = true;
                 break;
             }
         }
@@ -878,13 +926,20 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
     const bool isReadOnlySurf = sid != 0 && !sidInRtCache &&
                                 (desc.usage & MTLTextureUsageShaderRead) != 0 &&
                                 (desc.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) == 0;
-    const bool wantShmStage = isReadOnlySurf &&
-                              copyBytesRaw < (24u << 20) &&
-                              nx_shm_stage_enabled() &&
-                              !nx_shm_sid_bypassed(dev, sid, (uint32_t)desc.width, (uint32_t)desc.height,
-                                                   bpr, (uint32_t)desc.pixelFormat);
-    const bool wantFlink = isReadOnlySurf && nx_shm_stage_enabled() && nx_vram_tag_enabled();
+    const bool wantFlink = isReadOnlySurf && nx_vram_tag_enabled();
     bool promoteReadOnly = false;
+    /* Metal / CoreAnimation 语义要求 IOSurface 纹理直接映射活页，不能对可写 IOSurface 在建纹理时做独立
+     * CPU 快照拷贝（否则缓存复用 MTLTexture 或 GPU/跨进程写入会导致旧帧闪烁、残字与撕裂）。
+     * 优先走 NXVramTag+flink；无有效 tag 且本进程映射可写时直接走 _rtSurfCache 复用 GEM_USERPTR 零拷贝，
+     * 仅对真正只读不可写页（GEM_USERPTR 会 EFAULT）回退 WB shmem staging。 */
+    bool wantShmStage = false;
+    if (isReadOnlySurf && !wantFlink && nx_rt_surfpin_enabled() && nx_vm_range_writable(aligned, size)) {
+        promoteReadOnly = true;
+    } else if (isReadOnlySurf && copyBytesRaw < (24u << 20) && nx_shm_stage_enabled() &&
+               !nx_shm_sid_bypassed(dev, sid, (uint32_t)desc.width, (uint32_t)desc.height,
+                                    bpr, (uint32_t)desc.pixelFormat)) {
+        wantShmStage = true;
+    }
     if (wantFlink || wantShmStage) {
         const size_t copyBytes = copyBytesRaw;
         const size_t stageSize = (copyBytes + 4095u) & ~(size_t)4095u;
@@ -1022,7 +1077,7 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
                             dev->_shmFlinkHits++;
                             dev->_shmHits++;
                             while (dev->_shmSurfCache.count > 1 &&
-                                   (dev->_shmSurfCache.count > 48 || dev->_shmSurfCacheBytes > (256u << 20))) {
+                                   (dev->_shmSurfCache.count > 128 || dev->_shmSurfCacheBytes > (384u << 20))) {
                                 NXSurfaceBO *old = [dev->_shmSurfCache lastObject];
                                 dev->_shmSurfCacheBytes -= old->_size;
                                 if (!evicted)
@@ -1057,6 +1112,19 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
                     return self;
                 }
             }
+        }
+
+        /* wantFlink 未命中且页面可写时直接走 _rtSurfCache 复用 GEM_USERPTR 零拷贝，
+         * 避免对活 IOSurface 做 CPU 快照拷贝导致闪烁/残字；仅不可写页才进入下方 shm staging。 */
+        if (wantFlink && !promoteReadOnly && nx_rt_surfpin_enabled() &&
+            nx_vm_range_writable(aligned, size)) {
+            promoteReadOnly = true;
+            wantShmStage = false;
+        } else if (wantFlink && !wantShmStage && copyBytesRaw < (24u << 20) &&
+                   nx_shm_stage_enabled() &&
+                   !nx_shm_sid_bypassed(dev, sid, (uint32_t)desc.width, (uint32_t)desc.height,
+                                        bpr, (uint32_t)desc.pixelFormat)) {
+            wantShmStage = true;
         }
 
         NXSurfaceBO *hit = nil;
@@ -1099,7 +1167,7 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
          * 首次 seed 变化触发 recopy 时，验证全部页可写后晋升到 _rtSurfCache 复用 GEM_USERPTR 零拷贝，
          * 免去后续每帧 2.5–5.8 ms 主线程 CPU 拷贝与重复 wire（/Library/XeGfx/noshmzero 可 1s 热关）。 */
         if (wantShmStage && !hit && needRecopy && copyBytes >= (2u << 20) &&
-            zeroPromoteOn && nx_rt_surfpin_enabled() &&
+            nx_shm_zero_promote_enabled() && nx_rt_surfpin_enabled() &&
             nx_vm_range_writable(aligned, size)) {
             promoteReadOnly = true;
         }
@@ -1181,7 +1249,7 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
                     }
                     dev->_shmCopies++;
                     while (dev->_shmSurfCache.count > 1 &&
-                           (dev->_shmSurfCache.count > 48 || dev->_shmSurfCacheBytes > (256u << 20))) {
+                           (dev->_shmSurfCache.count > 128 || dev->_shmSurfCacheBytes > (384u << 20))) {
                         NXSurfaceBO *old = [dev->_shmSurfCache lastObject];
                         dev->_shmSurfCacheBytes -= old->_size;
                         if (!evicted)
@@ -1319,7 +1387,7 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
                 [dev->_rtSurfCache insertObject:cached atIndex:0];
                 dev->_rtSurfCacheBytes += alloc;
                 while (dev->_rtSurfCache.count > 1 &&
-                       (dev->_rtSurfCache.count > 64 || dev->_rtSurfCacheBytes > (384u << 20))) {
+                       (dev->_rtSurfCache.count > 512 || dev->_rtSurfCacheBytes > (768u << 20))) {
                     NXSurfaceBO *old = [dev->_rtSurfCache lastObject];
                     dev->_rtSurfCacheBytes -= old->_allocSize;
                     if (!evicted)
@@ -1389,7 +1457,7 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
 - (NSUInteger)height { return _height; }
 - (NSUInteger)depth { return _depth; }
 - (NSUInteger)mipmapLevelCount { return _mipmapLevels ? _mipmapLevels : 1; }
-- (NSUInteger)sampleCount { return 1; }
+- (NSUInteger)sampleCount { return _sampleCount ? _sampleCount : 1; }
 - (NSUInteger)arrayLength { return _arrayLength ? _arrayLength : 1; }
 - (MTLPixelFormat)pixelFormat { return _pixelFormat; }
 - (MTLTextureType)textureType { return _textureType; }
@@ -1402,8 +1470,13 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
     return ((NSUInteger)_storageMode << MTLResourceStorageModeShift);
 }
 - (NSUInteger)allocatedSize { return _allocSize; }
-- (id<MTLHeap>)heap { return nil; }
-- (NSUInteger)heapOffset { return 0; }
+- (NSUInteger)length { return _allocSize; }
+- (NSUInteger)protectionOptions { return _protectionOptions; }
+- (void)setProtectionOptions:(NSUInteger)options { _protectionOptions = options; }
+- (int)responsibleProcess { return _responsibleProcess; }
+- (void)setResponsibleProcess:(int)pid { _responsibleProcess = pid; }
+- (id<MTLHeap>)heap { return _heap; }
+- (NSUInteger)heapOffset { return _heapOffset; }
 - (void)makeAliasable {}
 - (BOOL)isAliasable { return NO; }
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state
@@ -1453,8 +1526,9 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
                                          slices:(NSRange)sliceRange
                                         swizzle:(MTLTextureSwizzleChannels)swizzle
 {
-    if (!_bo || !nx_texture_color_format(pixelFormat) ||
-        nx_mtl_format_bpp(pixelFormat) != _bpp ||
+    const bool depthViewOk = nx_texture_depth_format(pixelFormat) && pixelFormat == _pixelFormat;
+    const bool colorViewOk = nx_texture_color_format(pixelFormat) && nx_mtl_format_bpp(pixelFormat) == _bpp;
+    if ((!_bo && !_stencil_bo) || (!colorViewOk && !depthViewOk) ||
         textureType != _textureType ||
         levelRange.length == 0 ||
         levelRange.location > self.mipmapLevelCount ||
@@ -1484,6 +1558,7 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
         return nil;
     v->_device = _device;
     v->_bo = _bo;
+    v->_stencil_bo = _stencil_bo;
     v->_cpu = _cpu;
     v->_surface = _surface ? (IOSurfaceRef)CFRetain(_surface) : NULL;
     v->_surfacePlane = _surfacePlane;
@@ -1495,6 +1570,7 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
     v->_height = _height;
     v->_depth = _depth;
     v->_arrayLength = sliceRange.length;
+    v->_sampleCount = _sampleCount;
     v->_bytesPerRow = _bytesPerRow;
     v->_volumeSlicePitch = _volumeSlicePitch;
     v->_bpp = _bpp;
@@ -1641,6 +1717,19 @@ void nx_tile4_copy_tiled_to_linear(uint8_t *dstLin, uint32_t dstPitch,
             withBytes:(const void *)pixelBytes bytesPerRow:(NSUInteger)bytesPerRow
         bytesPerImage:(NSUInteger)bytesPerImage
 {
+    /* Wait for any in-flight GPU work referencing this texture (or its parent/buffer backing)
+     * before overwriting bytes from the CPU; idle/fresh textures pay only atomic loads. */
+    if (_device) {
+        bool busy = false;
+        for (NXTexture *t = self; t && !busy; t = t->_parentTexture) {
+            if (__atomic_load_n(&t->_inFlightUses, __ATOMIC_ACQUIRE) > 0)
+                busy = true;
+            else if (t->_buffer && __atomic_load_n(&t->_buffer->_inFlightUses, __ATOMIC_ACQUIRE) > 0)
+                busy = true;
+        }
+        if (busy)
+            [_device nx_drainAllQueues];
+    }
     uint8_t *dst = [self nx_regionAddress:region mipmapLevel:level slice:slice
                               bytesPerRow:bytesPerRow bytesPerImage:bytesPerImage];
     if (!pixelBytes || !dst) {
@@ -1686,6 +1775,25 @@ void nx_tile4_copy_tiled_to_linear(uint8_t *dstLin, uint32_t dstPitch,
 {
     [self replaceRegion:region mipmapLevel:level slice:0 withBytes:pixelBytes
             bytesPerRow:bytesPerRow bytesPerImage:0];
+}
+
+- (uint32_t)swizzleKey
+{
+    return ((uint32_t)(_swizzle.red & 0xf)) |
+           ((uint32_t)(_swizzle.green & 0xf) << 4) |
+           ((uint32_t)(_swizzle.blue & 0xf) << 8) |
+           ((uint32_t)(_swizzle.alpha & 0xf) << 12);
+}
+
+- (BOOL)isWriteComplete
+{
+    return __atomic_load_n(&_inFlightUses, __ATOMIC_ACQUIRE) == 0;
+}
+
+- (void)waitUntilComplete
+{
+    if (__atomic_load_n(&_inFlightUses, __ATOMIC_ACQUIRE) > 0 && _device)
+        [_device nx_drainAllQueues];
 }
 
 @end

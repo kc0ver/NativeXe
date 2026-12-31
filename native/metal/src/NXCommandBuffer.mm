@@ -65,8 +65,10 @@ void nx_ws_mark_pending(NXCommandBuffer *cb)
     for (id enc in cb->_encoders) {
         if ([enc isKindOfClass:[NXRenderCommandEncoder class]]) {
             NXRenderCommandEncoder *re = (NXRenderCommandEncoder *)enc;
-            NXTexture *cts[2] = { re->_colorTexture, re->_colorTexture1 };
-            for (int k = 0; k < 2; k++) {
+            NXTexture *cts[NX_MAX_COLOR_TARGETS] = { re->_colorTexture, re->_colorTexture1 };
+            for (NSUInteger ci = 2; ci < NX_MAX_COLOR_TARGETS; ci++)
+                cts[ci] = re->_colorTextureExtra[ci];
+            for (NSUInteger k = 0; k < NX_MAX_COLOR_TARGETS; k++) {
                 NXTexture *ct = cts[k];
                 if (ct && ct->_surface) {
                     const uint32_t sid = IOSurfaceGetID(ct->_surface);
@@ -171,12 +173,82 @@ static void nx_vram_tag_publish(NXCommandBuffer *cb)
             NXRenderCommandEncoder *re = (NXRenderCommandEncoder *)enc;
             publish_tex(re->_colorTexture);
             publish_tex(re->_colorTexture1);
+            for (NSUInteger ci = 2; ci < NX_MAX_COLOR_TARGETS; ci++)
+                publish_tex(re->_colorTextureExtra[ci]);
         } else if ([enc isKindOfClass:[NXBlitCommandEncoder class]]) {
             NXBlitCommandEncoder *be = (NXBlitCommandEncoder *)enc;
             for (NXTexture *t in be->_writtenTextures)
                 publish_tex(t);
         }
     }
+}
+
+static bool nx_cb_has_event_wait(NXCommandBuffer *cb)
+{
+    if (!cb || !cb->_encoders.count)
+        return false;
+    for (id enc in cb->_encoders) {
+        if ([enc isKindOfClass:[NXEventOp class]] && !((NXEventOp *)enc)->_signal)
+            return true;
+    }
+    return false;
+}
+
+static bool nx_cb_has_event_signal(NXCommandBuffer *cb)
+{
+    if (!cb || !cb->_encoders.count)
+        return false;
+    for (id enc in cb->_encoders) {
+        if ([enc isKindOfClass:[NXEventOp class]] && ((NXEventOp *)enc)->_signal)
+            return true;
+    }
+    return false;
+}
+
+static bool nx_cb_writes_iosurface_for_commit(NXCommandBuffer *cb)
+{
+    if (!cb || !cb->_encoders.count || cb->_wsKernelWaits)
+        return false;
+    bool writesSurface = false;
+    for (id enc in cb->_encoders) {
+        if ([enc isKindOfClass:[NXEventOp class]]) {
+            if (!((NXEventOp *)enc)->_signal)
+                return false; /* 避免等待尚未由调用方触发的 MTLSharedEvent 导致死锁 */
+            continue;
+        }
+        if ([enc isKindOfClass:[NXRenderCommandEncoder class]]) {
+            NXRenderCommandEncoder *re = (NXRenderCommandEncoder *)enc;
+            if ((re->_colorTexture && re->_colorTexture->_surface) ||
+                (re->_colorTexture1 && re->_colorTexture1->_surface)) {
+                writesSurface = true;
+            } else {
+                for (NSUInteger ci = 2; ci < NX_MAX_COLOR_TARGETS; ci++) {
+                    if (re->_colorTextureExtra[ci] && re->_colorTextureExtra[ci]->_surface) {
+                        writesSurface = true;
+                        break;
+                    }
+                }
+            }
+        } else if ([enc isKindOfClass:[NXBlitCommandEncoder class]]) {
+            NXBlitCommandEncoder *be = (NXBlitCommandEncoder *)enc;
+            if (be->_writtenSurfaceIDs.count > 0)
+                writesSurface = true;
+        } else if ([enc isKindOfClass:[NXComputeCommandEncoder class]]) {
+            NXComputeCommandEncoder *ce = (NXComputeCommandEncoder *)enc;
+            for (NXComputeDispatch *d in ce->_dispatches) {
+                for (unsigned s = 0; s < NX_MAX_COMPUTE_TEXTURES; s++) {
+                    if ([d->_textures[s] isKindOfClass:[NXTexture class]] &&
+                        ((NXTexture *)d->_textures[s])->_surface) {
+                        writesSurface = true;
+                        break;
+                    }
+                }
+                if (writesSurface)
+                    break;
+            }
+        }
+    }
+    return writesSurface;
 }
 
 static bool nx_cb_needs_sync_completion(NXCommandBuffer *cb)
@@ -190,8 +262,91 @@ static bool nx_cb_needs_sync_completion(NXCommandBuffer *cb)
         if ((re->_colorTexture && re->_colorTexture->_surface) ||
             (re->_colorTexture1 && re->_colorTexture1->_surface))
             return true;
+        for (NSUInteger ci = 2; ci < NX_MAX_COLOR_TARGETS; ci++) {
+            if (re->_colorTextureExtra[ci] && re->_colorTextureExtra[ci]->_surface)
+                return true;
+        }
     }
     return false;
+}
+
+static void nx_cb_track_inflight(NXCommandBuffer *cb)
+{
+    if (!cb || !cb->_encoders.count)
+        return;
+    NSMutableArray *list = [NSMutableArray new];
+    auto add_res = [&](id res) {
+        if (!res)
+            return;
+        if ([res isKindOfClass:[NXTexture class]]) {
+            for (NXTexture *t = (NXTexture *)res; t; t = t->_parentTexture) {
+                if ([list indexOfObjectIdenticalTo:t] == NSNotFound) {
+                    [list addObject:t];
+                    __atomic_fetch_add(&t->_inFlightUses, 1, __ATOMIC_RELEASE);
+                }
+                if (t->_buffer && [list indexOfObjectIdenticalTo:t->_buffer] == NSNotFound) {
+                    [list addObject:t->_buffer];
+                    __atomic_fetch_add(&t->_buffer->_inFlightUses, 1, __ATOMIC_RELEASE);
+                }
+            }
+        } else if ([res isKindOfClass:[NXBuffer class]]) {
+            NXBuffer *b = (NXBuffer *)res;
+            if ([list indexOfObjectIdenticalTo:b] == NSNotFound) {
+                [list addObject:b];
+                __atomic_fetch_add(&b->_inFlightUses, 1, __ATOMIC_RELEASE);
+            }
+        }
+    };
+    for (id enc in cb->_encoders) {
+        if ([enc isKindOfClass:[NXRenderCommandEncoder class]]) {
+            NXRenderCommandEncoder *re = (NXRenderCommandEncoder *)enc;
+            add_res(re->_colorTexture);
+            add_res(re->_colorTexture1);
+            for (NSUInteger ci = 2; ci < NX_MAX_COLOR_TARGETS; ci++)
+                add_res(re->_colorTextureExtra[ci]);
+            add_res(re->_depthTexture);
+            add_res(re->_stencilTexture);
+            for (unsigned i = 0; i < re->_numDraws; i++) {
+                const nx_mtl_draw &dr = re->_draws[i];
+                if (dr.indexed)
+                    add_res(dr.indexBuffer);
+                for (unsigned s = 0; s < NX_MAX_RENDER_BUFFERS; s++) {
+                    add_res(dr.vertexBuffers[s].buffer);
+                    add_res(dr.fragmentBuffers[s].buffer);
+                }
+                for (unsigned s = 0; s < NX_MAX_RENDER_TEXTURES; s++)
+                    add_res(dr.fragmentTextures[s]);
+            }
+        } else if ([enc isKindOfClass:[NXComputeCommandEncoder class]]) {
+            NXComputeCommandEncoder *ce = (NXComputeCommandEncoder *)enc;
+            for (NXComputeDispatch *d in ce->_dispatches) {
+                for (unsigned s = 0; s < 32; s++)
+                    add_res(d->_buffers[s]);
+                for (unsigned s = 0; s < NX_MAX_COMPUTE_TEXTURES; s++)
+                    add_res(d->_textures[s]);
+            }
+        } else if ([enc isKindOfClass:[NXBlitCommandEncoder class]]) {
+            NXBlitCommandEncoder *be = (NXBlitCommandEncoder *)enc;
+            for (id r in be->_trackedResources)
+                add_res(r);
+        }
+    }
+    if (list.count)
+        cb->_inFlightResources = list;
+}
+
+static void nx_cb_release_inflight(NXCommandBuffer *cb)
+{
+    if (!cb || !cb->_inFlightResources.count)
+        return;
+    NSMutableArray *list = cb->_inFlightResources;
+    cb->_inFlightResources = nil;
+    for (id res in list) {
+        if ([res isKindOfClass:[NXTexture class]])
+            __atomic_fetch_sub(&((NXTexture *)res)->_inFlightUses, 1, __ATOMIC_RELEASE);
+        else if ([res isKindOfClass:[NXBuffer class]])
+            __atomic_fetch_sub(&((NXBuffer *)res)->_inFlightUses, 1, __ATOMIC_RELEASE);
+    }
 }
 
 } // namespace
@@ -250,8 +405,12 @@ static bool nx_cb_needs_sync_completion(NXCommandBuffer *cb)
 
 - (void)nx_syncFromHost:(const char *)reason
 {
-    if (!_hostPtr || !_hostLen || !_bo || _hostUserptr || _hostImmutable)
+    if (!_hostPtr || !_hostLen || !_bo || _hostUserptr || _hostImmutable || _hostExplicitSync)
         return;
+    /* Called on _execQueue while an earlier command buffer may still be reading
+     * this buffer on _waitQueue; drain _waitQueue only when another CB holds it. */
+    if (__atomic_load_n(&_inFlightUses, __ATOMIC_ACQUIRE) > 1 && _device)
+        [_device nx_drainWaitQueue];
     void *m = nx_bo_map_wb(_bo);
     if (!m)
         m = nx_bo_map(_bo);
@@ -284,12 +443,20 @@ static bool nx_cb_needs_sync_completion(NXCommandBuffer *cb)
     return (MTLHazardTrackingMode)((_options >> MTLResourceHazardTrackingModeShift) & 0x3);
 }
 - (NSUInteger)allocatedSize { return _bo ? nx_bo_size(_bo) : 0; }
-- (NSUInteger)heapOffset { return 0; }
+- (id<MTLHeap>)heap { return _heap; }
+- (NSUInteger)heapOffset { return _heapOffset; }
+- (NSUInteger)protectionOptions { return _protectionOptions; }
+- (void)setProtectionOptions:(NSUInteger)options { _protectionOptions = options; }
+- (int)responsibleProcess { return _responsibleProcess; }
+- (void)setResponsibleProcess:(int)pid { _responsibleProcess = pid; }
 - (void)didModifyRange:(NSRange)range
 {
-    if (!_hostPtr || !_hostLen || !_bo || _hostUserptr || _hostImmutable ||
+    if (!_hostPtr || !_hostLen || !_bo || _hostUserptr ||
         range.location >= _hostLen || range.length == 0)
         return;
+    __atomic_store_n(&_hostExplicitSync, YES, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&_inFlightUses, __ATOMIC_ACQUIRE) > 0 && _device)
+        [_device nx_drainAllQueues];
     const NSUInteger maxLen = _hostLen - range.location;
     const NSUInteger len = range.length < maxLen ? range.length : maxLen;
     void *m = nx_bo_map_wb(_bo);
@@ -687,6 +854,8 @@ static bool nx_cb_needs_sync_completion(NXCommandBuffer *cb)
                 return -EINVAL;
             }
             NXTexture *tex = (NXTexture *)t;
+            if (tex->_buffer && tex->_buffer->_hostPtr)
+                [tex->_buffer nx_syncFromHost:"ctex"];
             nx_cmd_render_target &st = tex_targets[slot];
             st.addr = nx_bo_gpu_addr(tex->_bo);
             st.width = (uint32_t)tex->_width;
@@ -903,6 +1072,7 @@ static bool nx_cb_needs_sync_completion(NXCommandBuffer *cb)
 
 - (void)dealloc
 {
+    nx_cb_release_inflight(self);
     nx_ws_mark_ready(self);
 }
 
@@ -911,6 +1081,8 @@ static bool nx_cb_needs_sync_completion(NXCommandBuffer *cb)
 - (NSString *)label { return _label; }
 - (void)setLabel:(NSString *)label { _label = [label copy]; }
 - (BOOL)retainedReferences { return _retainedReferences; }
+- (NSUInteger)protectionOptions { return _protectionOptions; }
+- (void)setProtectionOptions:(NSUInteger)options { _protectionOptions = options; }
 - (MTLCommandBufferStatus)status
 {
     [_cond lock];
@@ -970,13 +1142,47 @@ static bool nx_cb_needs_sync_completion(NXCommandBuffer *cb)
     }
     MTLRenderPassColorAttachmentDescriptor *ca = renderPassDescriptor.colorAttachments[0];
     id<MTLTexture> tex = ca ? ca.texture : nil;
-    if (![tex isKindOfClass:[NXTexture class]]) {
+    BOOL noColorAttachment = NO;
+    NXTexture *color = nil;
+    if (!tex) {
+        /* Depth/stencil-only 或空 render pass（ANGLE WebGL 常见）：分配一个同尺寸/采样数的
+         * 内部 dummy BGRA8 颜色目标，并将 load/store 设为 DontCare，draw 时屏蔽颜色写掩码。 */
+        MTLRenderPassDepthAttachmentDescriptor *da0 = renderPassDescriptor.depthAttachment;
+        MTLRenderPassStencilAttachmentDescriptor *sa0 = renderPassDescriptor.stencilAttachment;
+        id<MTLTexture> refTex = (da0 && da0.texture) ? da0.texture : (sa0 ? sa0.texture : nil);
+        NSUInteger dw = 1, dh = 1, dsamp = 1;
+        if ([refTex isKindOfClass:[NXTexture class]]) {
+            NXTexture *rt0 = (NXTexture *)refTex;
+            dw = rt0->_width ? rt0->_width : 1;
+            dh = rt0->_height ? rt0->_height : 1;
+            dsamp = rt0.sampleCount ? rt0.sampleCount : 1;
+        }
+        MTLTextureDescriptor *dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:dw
+                                                                                     height:dh
+                                                                                  mipmapped:NO];
+        if (dsamp > 1) {
+            dd.textureType = MTLTextureType2DMultisample;
+            dd.sampleCount = dsamp;
+        }
+        dd.storageMode = MTLStorageModePrivate;
+        dd.usage = MTLTextureUsageRenderTarget;
+        color = [[NXTexture alloc] initWithDevice:_device descriptor:dd zeroFill:NO];
+        if (!color) {
+            NSString *msg = @"NativeXe: failed to allocate dummy color attachment for depth-only pass";
+            nx_log_msg("%s", msg.UTF8String);
+            _error = nx_make_error(msg);
+            return nil;
+        }
+        noColorAttachment = YES;
+    } else if (![tex isKindOfClass:[NXTexture class]]) {
         NSString *msg = @"NativeXe: render pass color attachment 0 is not an NXTexture";
         nx_log_msg("%s", msg.UTF8String);
         _error = nx_make_error(msg);
         return nil;
+    } else {
+        color = (NXTexture *)tex;
     }
-    NXTexture *color = (NXTexture *)tex;
     NXTexture *color1 = nil;
     NXTexture *depth = nil;
     NXTexture *stencil = nil;
@@ -992,6 +1198,23 @@ static bool nx_cb_needs_sync_completion(NXCommandBuffer *cb)
         color1 = (NXTexture *)ca1.texture;
         if (ca1.level >= color1.mipmapLevelCount)
             return fail_msg(@"NativeXe: color attachment 1 level out of range");
+    }
+    NXTexture *colorExtra[NX_MAX_COLOR_TARGETS] = {};
+    MTLRenderPassColorAttachmentDescriptor *caExtra[NX_MAX_COLOR_TARGETS] = {};
+    for (NSUInteger ci = 2; ci < NX_MAX_COLOR_TARGETS; ci++) {
+        MTLRenderPassColorAttachmentDescriptor *cai = renderPassDescriptor.colorAttachments[ci];
+        if (cai && cai.texture) {
+            if (![cai.texture isKindOfClass:[NXTexture class]] || cai.texture.device != _device)
+                return fail_msg([NSString stringWithFormat:
+                    @"NativeXe: render pass color attachment %lu is not an NXTexture of this device",
+                    (unsigned long)ci]);
+            NXTexture *ct = (NXTexture *)cai.texture;
+            if (cai.level >= ct.mipmapLevelCount)
+                return fail_msg([NSString stringWithFormat:
+                    @"NativeXe: color attachment %lu level out of range", (unsigned long)ci]);
+            colorExtra[ci] = ct;
+            caExtra[ci] = cai;
+        }
     }
     if (color->_device != _device)
         return fail_msg(@"NativeXe: color attachment belongs to another device");
@@ -1057,15 +1280,32 @@ static bool nx_cb_needs_sync_completion(NXCommandBuffer *cb)
     NXRenderCommandEncoder *e = [NXRenderCommandEncoder new];
     e->_device = _device;
     e->_colorTexture = color;
-    e->_colorLevel = ca.level;
-    e->_colorSlice = ca.slice;
-    e->_colorDepthPlane = ca.depthPlane;
+    e->_noColorAttachment = noColorAttachment;
+    e->_colorLevel = noColorAttachment ? 0 : ca.level;
+    e->_colorSlice = noColorAttachment ? 0 : ca.slice;
+    e->_colorDepthPlane = noColorAttachment ? 0 : ca.depthPlane;
+    if (!noColorAttachment &&
+        (ca.storeAction == MTLStoreActionMultisampleResolve ||
+         ca.storeAction == MTLStoreActionStoreAndMultisampleResolve) &&
+        [ca.resolveTexture isKindOfClass:[NXTexture class]] &&
+        ca.resolveTexture.device == _device) {
+        e->_resolveTexture = (NXTexture *)ca.resolveTexture;
+        e->_resolveLevel = ca.resolveLevel;
+        e->_resolveSlice = ca.resolveSlice;
+    }
     e->_colorTexture1 = color1;
     e->_colorLevel1 = color1 ? ca1.level : 0;
+    for (NSUInteger ci = 2; ci < NX_MAX_COLOR_TARGETS; ci++) {
+        e->_colorTextureExtra[ci] = colorExtra[ci];
+        e->_colorLevelExtra[ci] = colorExtra[ci] ? caExtra[ci].level : 0;
+        e->_loadActionExtra[ci] = colorExtra[ci] ? caExtra[ci].loadAction : MTLLoadActionDontCare;
+        e->_storeActionExtra[ci] = colorExtra[ci] ? caExtra[ci].storeAction : MTLStoreActionDontCare;
+        e->_clearColorExtra[ci] = colorExtra[ci] ? caExtra[ci].clearColor : MTLClearColorMake(0, 0, 0, 0);
+    }
     e->_depthTexture = depth;
     e->_stencilTexture = stencil;
-    e->_loadAction = ca.loadAction;
-    e->_storeAction = ca.storeAction;
+    e->_loadAction = noColorAttachment ? MTLLoadActionDontCare : ca.loadAction;
+    e->_storeAction = noColorAttachment ? MTLStoreActionDontCare : ca.storeAction;
     e->_loadAction1 = color1 ? ca1.loadAction : MTLLoadActionDontCare;
     e->_storeAction1 = color1 ? ca1.storeAction : MTLStoreActionDontCare;
     e->_depthLoadAction = da ? da.loadAction : MTLLoadActionDontCare;
@@ -1138,14 +1378,38 @@ static bool nx_cb_needs_sync_completion(NXCommandBuffer *cb)
     _wsKernelWaits = kernel_waits ? YES : NO;
     [_cond unlock];
     if (!dev || !dev->_execQueue) {
+        nx_cb_track_inflight(self);
         [self nx_run];   /* 没有设备执行队列时退回同步执行 */
         return;
     }
+    nx_cb_track_inflight(self);
     if (kernel_waits)
         nx_ws_mark_pending(self);
     dispatch_async(dev->_execQueue, ^{
         [self nx_run];
     });
+    // I-119 跨进程 IOSurface 同步：非 WindowServer 客户端向 IOSurface 写入后，
+    // CoreAnimation / RenderBox 常通过标准 commit（而非 commitAndWaitUntilSubmitted）提交并立即发 CATransaction；
+    // NativeXe 跨进程无内核 IOSurface fence，需在 commit 返回前等 GPU 完成并发布 NXVramTag。
+    if (!kernel_waits && !has_error && nx_cb_writes_iosurface_for_commit(self)) {
+        const bool onExec = dispatch_get_specific((__bridge void *)dev->_execQueue) == (__bridge void *)dev->_execQueue;
+        const bool onWait = dev->_waitQueue &&
+            dispatch_get_specific((__bridge void *)dev->_waitQueue) == (__bridge void *)dev->_waitQueue;
+        if (!onExec && !onWait) {
+            static int s_force_sync = -1;
+            if (s_force_sync < 0) {
+                const char *v = getenv("NX_SYNC_IOSURFACE_COMMIT");
+                s_force_sync = (v && *v && strcmp(v, "0") != 0) ? 1 : 0;
+            }
+            /* 带 MTLSharedEvent signal 的客户端（Dawn/Skia Graphite 等）已用显式 fence 同步：
+             * 等 Scheduled（EXECBUFFER2 已提交到 i915 且 NXVramTag 已发布）即可返回，
+             * 让 CPU 编码下一批与 GPU 执行并行，同时保持跨进程 flink dma_resv 顺序。 */
+            if (!s_force_sync && nx_cb_has_event_signal(self))
+                [self waitUntilScheduled];
+            else
+                [self waitUntilCompleted];
+        }
+    }
 }
 
 - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value
@@ -1211,19 +1475,31 @@ static bool nx_cb_needs_sync_completion(NXCommandBuffer *cb)
  * 纯渲染末尾批次异步移交串行完成队列 _waitQueue 执行 GEM_WAIT / wsmark ready / Completed。 */
 - (void)nx_run
 {
-    NSArray *scheduled = nil;
-    [_cond lock];
-    _status = MTLCommandBufferStatusScheduled;
-    scheduled = [_scheduledHandlers copy];
-    [_scheduledHandlers removeAllObjects];
-    [_cond broadcast];
-    [_cond unlock];
-    for (MTLCommandBufferHandler handler in scheduled)
-        handler(self);
+    auto notifyScheduled = ^{
+        NSArray *scheduled = nil;
+        [_cond lock];
+        if (_status < MTLCommandBufferStatusScheduled) {
+            _status = MTLCommandBufferStatusScheduled;
+            scheduled = [_scheduledHandlers copy];
+            [_scheduledHandlers removeAllObjects];
+            [_cond broadcast];
+        }
+        [_cond unlock];
+        for (MTLCommandBufferHandler handler in scheduled)
+            handler(self);
+    };
+    const bool earlyScheduled = nx_cb_has_event_wait(self);
+    if (earlyScheduled)
+        notifyScheduled();
 
     NSError *err = nil;
     nx_render_async_wait asyncWait = {};
-    int ret = [self nx_executeEncoders:&asyncWait error:&err];
+    NSArray<NXEventOp *> *trailingSignals = nil;
+    int ret = [self nx_executeEncoders:&asyncWait trailingSignals:&trailingSignals error:&err];
+    if (ret == 0)
+        nx_vram_tag_publish(self);
+    if (!earlyScheduled)
+        notifyScheduled();
 
     dispatch_block_t finish = ^{
         int finalRet = ret;
@@ -1237,10 +1513,14 @@ static bool nx_cb_needs_sync_completion(NXCommandBuffer *cb)
             }
         }
         if (finalRet == 0) {
+            for (NXEventOp *op in trailingSignals) {
+                if ([op->_event isKindOfClass:[NXSharedEvent class]])
+                    [(NXSharedEvent *)op->_event nx_setSignaledValue:op->_value];
+            }
             _gpuEndTime = (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
-            nx_vram_tag_publish(self);
         }
         nx_ws_mark_ready(self);
+        nx_cb_release_inflight(self);
 
         NSArray *completed = nil;
         [_cond lock];
@@ -1264,10 +1544,14 @@ static bool nx_cb_needs_sync_completion(NXCommandBuffer *cb)
         finish();
 }
 
-- (int)nx_executeEncoders:(nx_render_async_wait *)outAsyncWait error:(NSError **)outErr
+- (int)nx_executeEncoders:(nx_render_async_wait *)outAsyncWait
+          trailingSignals:(NSArray<NXEventOp *> **)outTrailingSignals
+                    error:(NSError **)outErr
 {
     if (outAsyncWait)
         *outAsyncWait = {};
+    if (outTrailingSignals)
+        *outTrailingSignals = nil;
     /* encoder 创建阶段失败（例如 texture 不是 NXTexture）已经记下错误：
      * 不能让 command buffer 静默走到 Completed。 */
     if (_error) {
@@ -1287,7 +1571,9 @@ static bool nx_cb_needs_sync_completion(NXCommandBuffer *cb)
         haveRenderBatch = false;
         return fr;
     };
-    for (id enc in _encoders) {
+    const NSUInteger encCount = _encoders.count;
+    for (NSUInteger idx = 0; idx < encCount; idx++) {
+        id enc = _encoders[idx];
         int ret;
         if ([enc isKindOfClass:[NXRenderCommandEncoder class]]) {
             if (!haveRenderBatch) {
@@ -1308,6 +1594,40 @@ static bool nx_cb_needs_sync_completion(NXCommandBuffer *cb)
                 return ret;
             }
             continue;
+        }
+        /* 空 Blit encoder（如仅含 synchronizeResource: 的 no-op）无需同步 flush/drain GPU。 */
+        if ([enc isKindOfClass:[NXBlitCommandEncoder class]]) {
+            NXBlitCommandEncoder *be = (NXBlitCommandEncoder *)enc;
+            if (!be->_error && be->_ended && be->_operations.count == 0)
+                continue;
+        }
+        /* 已满足的 encodeWaitForEvent: 无需同步 flush/drain GPU。 */
+        if ([enc isKindOfClass:[NXEventOp class]]) {
+            NXEventOp *op = (NXEventOp *)enc;
+            if (!op->_signal && [op->_event isKindOfClass:[NXSharedEvent class]] &&
+                ((NXSharedEvent *)op->_event).signaledValue >= op->_value)
+                continue;
+        }
+        /* 尾随全部是 encodeSignalEvent: 时，不阻塞 _execQueue 做同步 GEM_WAIT，
+         * 将 render batch 异步提交并把 signal 移交 _waitQueue 在 GPU 完成后触发。 */
+        if (haveRenderBatch && outAsyncWait && outTrailingSignals &&
+            _device && _device->_waitQueue &&
+            [enc isKindOfClass:[NXEventOp class]] && ((NXEventOp *)enc)->_signal) {
+            bool allTrailingSignals = true;
+            for (NSUInteger j = idx + 1; j < encCount; j++) {
+                id nxt = _encoders[j];
+                if (![nxt isKindOfClass:[NXEventOp class]] || !((NXEventOp *)nxt)->_signal) {
+                    allTrailingSignals = false;
+                    break;
+                }
+            }
+            if (allTrailingSignals) {
+                NSMutableArray<NXEventOp *> *sigs = [NSMutableArray arrayWithCapacity:(encCount - idx)];
+                for (NSUInteger j = idx; j < encCount; j++)
+                    [sigs addObject:(NXEventOp *)_encoders[j]];
+                *outTrailingSignals = sigs;
+                break;
+            }
         }
         ret = flushRenderBatchSync();
         if (ret != 0) {

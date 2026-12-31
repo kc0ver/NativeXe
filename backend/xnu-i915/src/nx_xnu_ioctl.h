@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: BSD-2-Clause
 // NativeXe — XNU i915-on-XNU 用户态 ioctl 薄层。
-// 与上游 libdrm-xegfx.patch 的 drmXeGfxOpen / drmXeGfxRawIoctl 同语义：
-//   - O_RDWR 被沙盒拒绝（WindowServer）时退回 O_RDONLY clone 节点；
-//   - 只读 clone fd（rdev 带 0x800000 instance 位）的 ioctl 转给 NMXAccel 的
-//     'XGDR' user client（method 0，in = { minor, request, arg }，out = errno）；
-//   - 其它 fd 直接 ioctl(2)。
+// 与上游 libdrm-xegfx.patch 的 drmXeGfxOpen / drmXeGfxRawIoctl 同语义，并扩展沙盒回退：
+//   - O_RDWR 被沙盒拒绝（WindowServer 等）时退回 O_RDONLY clone 节点；
+//   - 连 O_RDONLY 也被沙盒拒绝（Safari / WebContent / 扩展等）时，对 renderD* 走
+//     NMXAccel 'XGDR' user client selector 2（open）分配远端实例并返回合成 fd，
+//     由 nx_xnu_close() 经 selector 3 关闭（进程崩溃时内核 clientClose 自动回收）；
+//   - 只读 clone fd（rdev 带 0x800000 instance 位）与合成远端 fd 的 ioctl 转给
+//     'XGDR' method 0（in = { minor, request, arg }，out = errno）；
+//   - 其它 fd 直接 ioctl(2)（若遇 EPERM/EACCES 自动切 'XGDR'）。
 #pragma once
 
 #include <stdint.h>
@@ -33,6 +36,7 @@ struct nx_drm_munmap {
 #define NX_DRM_IOCTL_GEM_OPEN  _IOWR('N', 0x45, struct drm_gem_open)
 
 int nx_xnu_open(const char *path, int flags);
+int nx_xnu_close(int fd);
 int nx_xnu_ioctl(int fd, unsigned long request, void *arg);
 
 /* 尝试走 'XGDR' 通道；不是 clone 节点返回 -1（调用方走本地 ioctl）。 */

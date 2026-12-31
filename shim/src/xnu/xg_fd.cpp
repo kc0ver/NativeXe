@@ -280,6 +280,51 @@ xg_fd_d_ioctl(dev_t dev, u_long cmd, caddr_t data, int fflag, struct proc *p)
 	return (error);
 }
 
+/* open/close an unprivileged renderD* instance without touching /dev/dri, for sandboxed clients via 'XGDR' */
+extern "C" int
+xg_fd_remote_open(unsigned int render_num, int *minorp)
+{
+	char name[32];
+	int slot, inst, error;
+
+	if (minorp == NULL)
+		return (EINVAL);
+	*minorp = -1;
+	if (render_num == 0)
+		render_num = 128;
+	if (render_num < 128 || render_num > 191)
+		return (EINVAL);
+	snprintf(name, sizeof(name), "dri/renderD%u", render_num);
+	xg_td_in in(proc_selfpid());
+	if (in.error)
+		return (in.error);
+	slot = xg_fd_slot_by_name(name);
+	if (slot < 0)
+		return (ENOENT);
+	inst = xg_fd_inst_alloc(slot);
+	if (inst < 0)
+		return (ENFILE);
+	error = xg_fd_errno(xg_fd_dev_open(inst, FREAD | FWRITE));
+	if (error != 0) {
+		xg_fd_inst_free(inst);
+		return (error);
+	}
+	*minorp = XG_FD_INST_MINOR(inst, slot);
+	return (0);
+}
+
+extern "C" int
+xg_fd_remote_close(int minor, int owner_pid)
+{
+	int inst = xg_fd_inst_of(xg_fd_makedev(0, minor));
+	int pid = owner_pid > 0 ? owner_pid : proc_selfpid();
+
+	if (inst < 0)
+		return (EBADF);
+	xg_td_in in(XG_TD_MUST);
+	return (xg_fd_errno(xg_fd_dev_close_owned(inst, pid)));
+}
+
 /* what d_ioctl would get, with the copies ioctl(2) makes around it; only the opener may use an instance */
 extern "C" int
 xg_fd_remote_ioctl(int minor, unsigned long cmd, unsigned long long uarg)

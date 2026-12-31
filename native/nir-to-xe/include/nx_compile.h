@@ -32,6 +32,7 @@ typedef struct nx_devinfo {
 #define NX_MAX_RENDER_BUFFERS 31 /* Metal buffer slot space 0..30 (ANGLE/Metal uses 16..30) */
 #define NX_MAX_RENDER_TEXTURES 256 /* Metal 纹理槽空间（QuartzCore 用到 192+） */
 #define NX_MAX_RENDER_SAMPLERS 16  /* 硬件 sampler 表上限 */
+#define NX_MAX_COLOR_TARGETS 8u    /* Metal 2 最多 8 路 color render target（BTI 0..7） */
 #define NX_RENDER_CONSTANT_MAX_SIZE 65536u
 #define NX_RENDER_PS_CONSTANT_BTI 2u /* no longer used; FS BTI 布局由 constant_bti/texture_bti 决定 */
 
@@ -81,7 +82,7 @@ typedef struct nx_ps_meta {
     uint32_t uses_nonperspective_interp_modes;
     uint32_t barycentric_interp_modes;
     uint32_t max_threads_per_psd_minus1; /* devinfo.max_threads_per_psd - 1 */
-    uint32_t color_target_count;         /* 活跃 color render target 数量（0/1 = 单 RT0；2 = RT0+RT1） */
+    uint32_t color_target_count;         /* 活跃 color render target 数量（0/1 = 单 RT0；2..8 = 多 RT） */
     uint32_t dual_src_blend;             /* FS 写出 FRAG_RESULT_DUAL_SRC_BLEND（[[color(0), index(1)]]） */
     uint8_t varying_locations[NX_MAX_VARYING_SOURCES]; /* user varying + 1, indexed by FS input */
 } nx_ps_meta;

@@ -60,8 +60,10 @@ constexpr uint32_t kOffPSConstants = 0x1400;  /* 16 × 64B PS constant surface s
 constexpr uint32_t kOffBindTable = 0x1800;    /* PS 绑定表（池 base 对齐 4KB，偏移 32B 对齐） */
 constexpr uint32_t kOffVSBindTable = 0x1900;  /* VS 绑定表 */
 constexpr uint32_t kOffScratch = 0x1A00;      /* reserved (WM_HZ_OP 需要的 PostSync 目标) */
-constexpr uint32_t kOffSurface1 = 0x1A40;     /* RT1 RENDER_SURFACE_STATE（64B 对齐） */
+constexpr uint32_t kOffSurface1 = 0x1A40;     /* RT1..RT7 RENDER_SURFACE_STATE（各 64B 对齐，共 7×64B） */
 
+static_assert(kOffBlend + 4 + GFX125_BLEND_STATE_ENTRY_length * 4 * NX_MAX_COLOR_TARGETS <= kOffColorCalc,
+              "blend state entries overflow kOffColorCalc");
 static_assert(kOffTextures + 64 * 32 <= kOffSamplers, "texture surface table overflow");
 static_assert(kOffSamplers + kSamplerEntryBytes * NX_MAX_RENDER_SAMPLERS <= kOffBorderColors,
               "sampler table overflow");
@@ -72,8 +74,8 @@ static_assert(kOffBindTable == NX_CMD_OFF_BIND_TABLE, "bind table offset mismatc
 static_assert(kOffBindTable % 32 == 0 && kOffVSBindTable % 32 == 0, "binding table misaligned");
 static_assert(kOffPSConstants + 64 * 16 <= NX_CMD_STATE_MEM_SIZE,
               "state layout overflow");
-static_assert(kOffSurface1 + 64 <= NX_CMD_RENDER_SLICE_STRIDE,
-              "RT1 surface state overflows render slice stride");
+static_assert(kOffSurface1 + 64 * (NX_MAX_COLOR_TARGETS - 1) <= NX_CMD_RENDER_SLICE_STRIDE,
+              "RT1..RT7 surface states overflow render slice stride");
 static_assert(kOffScratch <= NX_CMD_RENDER_SLICE_STRIDE,
               "render slice stride smaller than used state layout");
 
@@ -127,7 +129,7 @@ bool nx_ds_format_valid(uint32_t format)
 }
 
 bool nx_init_ds_surfs(const NxRenderDev &dev, uint32_t format, uint32_t width, uint32_t height,
-                      NxDsSurfs *out)
+                      NxDsSurfs *out, uint32_t samples = 1u)
 {
     enum isl_format depth_fmt = ISL_FORMAT_UNSUPPORTED;
     bool has_depth = false, has_stencil = false;
@@ -149,6 +151,9 @@ bool nx_init_ds_surfs(const NxRenderDev &dev, uint32_t format, uint32_t width, u
     }
     if (!width || !height)
         return false;
+    const uint32_t s = (samples == 2u || samples == 4u) ? samples : 1u;
+    if (samples != 0u && samples != 1u && samples != 2u && samples != 4u)
+        return false;
     auto init_one = [&](struct isl_surf *surf, enum isl_format fmt,
                         isl_surf_usage_flags_t usage) {
         struct isl_surf_init_info init{};
@@ -159,9 +164,9 @@ bool nx_init_ds_surfs(const NxRenderDev &dev, uint32_t format, uint32_t width, u
         init.depth = 1;
         init.levels = 1;
         init.array_len = 1;
-        init.samples = 1;
+        init.samples = s;
         init.usage = usage;
-        init.tiling_flags = ISL_TILING_4_BIT;
+        init.tiling_flags = (s > 1u) ? ISL_TILING_64_BIT : ISL_TILING_4_BIT;
         return isl_surf_init_s(&dev.isl, surf, &init);
     };
     NxDsSurfs result{};
@@ -177,9 +182,9 @@ bool nx_init_ds_surfs(const NxRenderDev &dev, uint32_t format, uint32_t width, u
     return true;
 }
 
-extern "C" int nx_cmd_depth_surface_size(uint32_t pci_device, uint32_t format,
-                                         uint32_t width, uint32_t height,
-                                         size_t *depth_size, size_t *stencil_size)
+extern "C" int nx_cmd_depth_surface_size_msaa(uint32_t pci_device, uint32_t format,
+                                              uint32_t width, uint32_t height, uint32_t samples,
+                                              size_t *depth_size, size_t *stencil_size)
 {
     if (!pci_device || !format || !depth_size || !stencil_size)
         return -EINVAL;
@@ -187,11 +192,54 @@ extern "C" int nx_cmd_depth_surface_size(uint32_t pci_device, uint32_t format,
     if (!dev.ok)
         return -ENODEV;
     NxDsSurfs surfs{};
-    if (!nx_init_ds_surfs(dev, format, width, height, &surfs))
+    if (!nx_init_ds_surfs(dev, format, width, height, &surfs, samples))
         return -EINVAL;
     *depth_size = surfs.has_depth ? surfs.depth.size_B : 0;
     *stencil_size = surfs.has_stencil ? surfs.stencil.size_B : 0;
     return 0;
+}
+
+enum isl_format nx_render_isl_format(uint32_t format);
+
+extern "C" int nx_cmd_msaa_layout(uint32_t pci_device, uint32_t format,
+                                  uint32_t width, uint32_t height, uint32_t samples,
+                                  size_t *total_size, uint32_t *pitch)
+{
+    if (!pci_device || !width || !height || !total_size || !pitch)
+        return -EINVAL;
+    if (samples != 2u && samples != 4u)
+        return -EINVAL;
+    const NxRenderDev &dev = nx_render_dev(pci_device);
+    if (!dev.ok)
+        return -ENODEV;
+    enum isl_format fmt = nx_render_isl_format(format);
+    if (fmt == ISL_FORMAT_UNSUPPORTED)
+        return -ENOTSUP;
+    struct isl_surf_init_info init{};
+    init.dim = ISL_SURF_DIM_2D;
+    init.format = fmt;
+    init.width = width;
+    init.height = height;
+    init.depth = 1;
+    init.levels = 1;
+    init.array_len = 1;
+    init.samples = samples;
+    init.usage = ISL_SURF_USAGE_RENDER_TARGET_BIT | ISL_SURF_USAGE_TEXTURE_BIT;
+    init.tiling_flags = ISL_TILING_64_BIT;
+    struct isl_surf surf{};
+    if (!isl_surf_init_s(&dev.isl, &surf, &init))
+        return -ENOTSUP;
+    *total_size = (size_t)surf.size_B;
+    *pitch = surf.row_pitch_B;
+    return 0;
+}
+
+extern "C" int nx_cmd_depth_surface_size(uint32_t pci_device, uint32_t format,
+                                         uint32_t width, uint32_t height,
+                                         size_t *depth_size, size_t *stencil_size)
+{
+    return nx_cmd_depth_surface_size_msaa(pci_device, format, width, height, 1u,
+                                          depth_size, stencil_size);
 }
 
 template <typename T, typename Pack>
@@ -419,7 +467,12 @@ bool nx_fill_surface_state(const NxRenderDev &dev, uint8_t *state,
     if (is_rt && levels > 1 && (rt->dim_1d || array_len > 1))
         return false;
 
+    const uint32_t samples = (rt->samples == 2u || rt->samples == 4u) ? rt->samples : 1u;
+    if (rt->samples != 0u && rt->samples != 1u && rt->samples != 2u && rt->samples != 4u)
+        return false;
     if (rt->tiled && (is_1d || rt->volume_depth || levels > 1 || array_len > 1))
+        return false;
+    if (samples > 1u && (!rt->tiled || is_1d || rt->volume_depth || levels > 1 || array_len > 1))
         return false;
     struct isl_surf_init_info init{};
     init.dim = rt->volume_depth ? ISL_SURF_DIM_3D : (is_1d ? ISL_SURF_DIM_1D : ISL_SURF_DIM_2D);
@@ -429,12 +482,13 @@ bool nx_fill_surface_state(const NxRenderDev &dev, uint8_t *state,
     init.depth = rt->volume_depth ? rt->volume_depth : 1u;
     init.levels = levels;
     init.array_len = array_len;
-    init.samples = 1;
+    init.samples = samples;
     /* ISL 的 GFX9_1D 布局自行计算行距（128B 对齐），SurfacePitch 被忽略。 */
-    if (!is_1d)
+    if (!is_1d && rt->pitch)
         init.row_pitch_B = rt->pitch;
     init.usage = usage;
-    init.tiling_flags = rt->tiled ? ISL_TILING_4_BIT : ISL_TILING_LINEAR_BIT;
+    init.tiling_flags = (samples > 1u) ? ISL_TILING_64_BIT
+                      : (rt->tiled ? ISL_TILING_4_BIT : ISL_TILING_LINEAR_BIT);
 
     struct isl_surf surf{};
     if (!isl_surf_init_s(&dev.isl, &surf, &init))
@@ -780,22 +834,30 @@ NxPsKsp nx_ps_ksp(const nx_ps_meta &ps, int ksp)
 void nx_fill_sf_clip_viewport(uint8_t *dst, const nx_cmd_draw_3d *d)
 {
     struct GFX125_SF_CLIP_VIEWPORT vp{};
-    const float w = (float)d->width, h = (float)d->height;
-    const float x = (float)d->x, y = (float)d->y;
+    const float x = d->have_float_vp ? d->vp_x : (float)d->x;
+    const float y = d->have_float_vp ? d->vp_y : (float)d->y;
+    const float w = d->have_float_vp ? d->vp_w : (float)d->width;
+    const float h = d->have_float_vp ? d->vp_h : (float)d->height;
+    const float znear = d->have_float_vp ? d->vp_znear : 0.0f;
+    const float zfar = d->have_float_vp ? d->vp_zfar : 1.0f;
     vp.ViewportMatrixElementm00 = w / 2.0f;
     vp.ViewportMatrixElementm11 = d->flip_y ? -h / 2.0f : h / 2.0f;
-    vp.ViewportMatrixElementm22 = 1.0f;
+    vp.ViewportMatrixElementm22 = zfar - znear;
     vp.ViewportMatrixElementm30 = x + w / 2.0f;
     vp.ViewportMatrixElementm31 = y + h / 2.0f;
-    vp.ViewportMatrixElementm32 = 0.0f;
+    vp.ViewportMatrixElementm32 = znear;
     vp.XMinClipGuardband = -1.0f;
     vp.XMaxClipGuardband = 1.0f;
     vp.YMinClipGuardband = -1.0f;
     vp.YMaxClipGuardband = 1.0f;
-    vp.XMinViewPort = x;
-    vp.XMaxViewPort = x + w - 1.0f;
-    vp.YMinViewPort = y < y + h ? y : y + h;
-    vp.YMaxViewPort = (y > y + h ? y : y + h) - 1.0f;
+    const float x0 = std::max(0.0f, x);
+    const float x1 = std::min((float)d->rt.width, x + w);
+    const float y0 = std::max(0.0f, y);
+    const float y1 = std::min((float)d->rt.height, y + h);
+    vp.XMinViewPort = x0;
+    vp.XMaxViewPort = std::max(x0, x1 - 1.0f);
+    vp.YMinViewPort = y0;
+    vp.YMaxViewPort = std::max(y0, y1 - 1.0f);
     GFX125_SF_CLIP_VIEWPORT_pack(nullptr, dst, &vp);
 }
 
@@ -909,7 +971,7 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
 
     NxDsSurfs dsurfs{};
     if (ds.format) {
-        if (!nx_init_ds_surfs(dev, ds.format, ds.width, ds.height, &dsurfs))
+        if (!nx_init_ds_surfs(dev, ds.format, ds.width, ds.height, &dsurfs, ds.samples))
             return -ENOTSUP;
         if (dsurfs.has_depth != (ds.depth_addr != 0) ||
             dsurfs.has_stencil != (ds.stencil_addr != 0))
@@ -977,18 +1039,44 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
         ((uint64_t)ksp2.prog_offset & 63ull) != 0)
         return -EINVAL;
 
-    const uint32_t rt_count = d->pipe.ps.color_target_count >= 2 ? 2u : 1u;
-    const nx_cmd_blend &config1 = d->blend1;
-    if (d->has_rt1) {
-        if (config1.disable_mask > 0xf ||
-            (config1.enabled &&
-             ((unsigned)config1.rgb_op >= NX_BLEND_OP_COUNT || (unsigned)config1.alpha_op >= NX_BLEND_OP_COUNT ||
-              (unsigned)config1.src_rgb >= NX_BLEND_FACTOR_COUNT || (unsigned)config1.dst_rgb >= NX_BLEND_FACTOR_COUNT ||
-              (unsigned)config1.src_alpha >= NX_BLEND_FACTOR_COUNT || (unsigned)config1.dst_alpha >= NX_BLEND_FACTOR_COUNT)))
+    const uint32_t rt_count = d->pipe.ps.color_target_count
+        ? std::min<uint32_t>(d->pipe.ps.color_target_count, NX_MAX_COLOR_TARGETS)
+        : 1u;
+    auto rt_is_bound = [&](uint32_t idx) -> bool {
+        if (idx == 0)
+            return true;
+        if (idx == 1)
+            return d->has_rt1 != 0;
+        return idx < NX_MAX_COLOR_TARGETS && (d->extra_rt_mask & (1u << idx)) != 0;
+    };
+    auto rt_target = [&](uint32_t idx) -> const nx_cmd_render_target & {
+        if (idx == 0)
+            return d->rt;
+        if (idx == 1)
+            return d->rt1;
+        return d->extra_rts[idx];
+    };
+    auto rt_blend = [&](uint32_t idx) -> const nx_cmd_blend & {
+        if (idx == 0)
+            return d->blend;
+        if (idx == 1)
+            return d->blend1;
+        return d->extra_blends[idx];
+    };
+    for (uint32_t ri = 1; ri < NX_MAX_COLOR_TARGETS; ri++) {
+        if (!rt_is_bound(ri))
+            continue;
+        const nx_cmd_blend &cfg = rt_blend(ri);
+        const nx_cmd_render_target &rt_i = rt_target(ri);
+        if (cfg.disable_mask > 0xf ||
+            (cfg.enabled &&
+             ((unsigned)cfg.rgb_op >= NX_BLEND_OP_COUNT || (unsigned)cfg.alpha_op >= NX_BLEND_OP_COUNT ||
+              (unsigned)cfg.src_rgb >= NX_BLEND_FACTOR_COUNT || (unsigned)cfg.dst_rgb >= NX_BLEND_FACTOR_COUNT ||
+              (unsigned)cfg.src_alpha >= NX_BLEND_FACTOR_COUNT || (unsigned)cfg.dst_alpha >= NX_BLEND_FACTOR_COUNT)))
             return -EINVAL;
-        if (d->rt1.addr && (nx_render_isl_format(d->rt1.format) == ISL_FORMAT_UNSUPPORTED ||
-                            (d->rt1.addr & 4095ull) != 0 ||
-                            !d->rt1.width || !d->rt1.height || !d->rt1.pitch))
+        if (rt_i.addr && (nx_render_isl_format(rt_i.format) == ISL_FORMAT_UNSUPPORTED ||
+                          (rt_i.addr & 4095ull) != 0 ||
+                          !rt_i.width || !rt_i.height || !rt_i.pitch))
             return -ENOTSUP;
     }
     /* ---- 写状态内存：surface state / dynamic state / 绑定表（仅清实际使用的前 kOffScratch 字节） ---- */
@@ -1000,18 +1088,20 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
     unsigned ps_entries = rt_count; /* BTI 0..(rt_count-1) = color render targets */
     uint32_t *ps_table = reinterpret_cast<uint32_t *>(state + kOffBindTable);
     ps_table[0] = slice_off + kOffSurface;
-    if (rt_count == 2) {
-        memset(state + kOffSurface1, 0, 64);
-        if (d->has_rt1 && d->rt1.addr) {
-            if (!nx_fill_surface_state(dev, state + kOffSurface1, &d->rt1, mocs,
+    for (uint32_t ri = 1; ri < rt_count; ri++) {
+        const uint32_t surf_off = kOffSurface1 + 64u * (ri - 1u);
+        memset(state + surf_off, 0, 64);
+        const nx_cmd_render_target &rt_i = rt_target(ri);
+        if (rt_is_bound(ri) && rt_i.addr) {
+            if (!nx_fill_surface_state(dev, state + surf_off, &rt_i, mocs,
                                        ISL_SURF_USAGE_RENDER_TARGET_BIT))
                 return -ENOTSUP;
         } else {
             struct GFX125_RENDER_SURFACE_STATE null_ss{};
             null_ss.SurfaceType = (enum GFX125_STATE_SURFACE_TYPE)SURFTYPE_NULL;
-            GFX125_RENDER_SURFACE_STATE_pack(nullptr, state + kOffSurface1, &null_ss);
+            GFX125_RENDER_SURFACE_STATE_pack(nullptr, state + surf_off, &null_ss);
         }
-        ps_table[1] = slice_off + kOffSurface1;
+        ps_table[ri] = slice_off + surf_off;
     }
     int const_ret = nx_fill_constant_surfaces(dev, state, slice_off, d->vs_constants,
                                               kOffVSBindTable, kOffVSConstants, &vs_entries);
@@ -1051,8 +1141,8 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
 
     {
         struct GFX125_CC_VIEWPORT vp{};
-        vp.MinimumDepth = 0.0f;
-        vp.MaximumDepth = 1.0f;
+        vp.MinimumDepth = d->have_float_vp ? std::min(d->vp_znear, d->vp_zfar) : 0.0f;
+        vp.MaximumDepth = d->have_float_vp ? std::max(d->vp_znear, d->vp_zfar) : 1.0f;
         GFX125_CC_VIEWPORT_pack(nullptr, state + kOffCCViewport, &vp);
     }
     constexpr enum GFX125_3D_Color_Buffer_Blend_Factor factors[] = {
@@ -1104,47 +1194,57 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
             entry.DestinationAlphaBlendFactor = factors[config.dst_alpha];
         }
     }
-    struct GFX125_BLEND_STATE_ENTRY entry1{};
-    entry1.WriteDisableRed = 1;
-    entry1.WriteDisableGreen = 1;
-    entry1.WriteDisableBlue = 1;
-    entry1.WriteDisableAlpha = 1;
-    if (rt_count == 2 && d->has_rt1 && d->rt1.addr) {
-        entry1.WriteDisableRed = config1.disable_mask & 1;
-        entry1.WriteDisableGreen = config1.disable_mask & 2;
-        entry1.WriteDisableBlue = config1.disable_mask & 4;
-        entry1.WriteDisableAlpha = config1.disable_mask & 8;
-        entry1.PreBlendColorClampEnable = true;
-        entry1.PostBlendColorClampEnable = true;
-        entry1.ColorClampRange = COLORCLAMP_RTFORMAT;
-        entry1.SourceBlendFactor = BLENDFACTOR_ONE;
-        entry1.DestinationBlendFactor = BLENDFACTOR_ZERO;
-        entry1.SourceAlphaBlendFactor = BLENDFACTOR_ONE;
-        entry1.DestinationAlphaBlendFactor = BLENDFACTOR_ZERO;
-        if (config1.enabled) {
-            entry1.ColorBufferBlendEnable = true;
-            entry1.ColorBlendFunction = ops[config1.rgb_op];
-            entry1.AlphaBlendFunction = ops[config1.alpha_op];
-            if (config1.rgb_op >= NX_BLEND_MIN) {
-                entry1.DestinationBlendFactor = BLENDFACTOR_ONE;
-            } else {
-                entry1.SourceBlendFactor = factors[config1.src_rgb];
-                entry1.DestinationBlendFactor = factors[config1.dst_rgb];
-            }
-            if (config1.alpha_op >= NX_BLEND_MIN) {
-                entry1.DestinationAlphaBlendFactor = BLENDFACTOR_ONE;
-            } else {
-                entry1.SourceAlphaBlendFactor = factors[config1.src_alpha];
-                entry1.DestinationAlphaBlendFactor = factors[config1.dst_alpha];
+    struct GFX125_BLEND_STATE blend{};
+    bool any_blend_enabled = config.enabled;
+    struct GFX125_BLEND_STATE_ENTRY extra_entries[NX_MAX_COLOR_TARGETS]{};
+    for (uint32_t ri = 1; ri < rt_count; ri++) {
+        struct GFX125_BLEND_STATE_ENTRY &ent = extra_entries[ri];
+        ent.WriteDisableRed = 1;
+        ent.WriteDisableGreen = 1;
+        ent.WriteDisableBlue = 1;
+        ent.WriteDisableAlpha = 1;
+        const nx_cmd_render_target &rt_i = rt_target(ri);
+        const nx_cmd_blend &cfg = rt_blend(ri);
+        if (rt_is_bound(ri) && rt_i.addr) {
+            ent.WriteDisableRed = cfg.disable_mask & 1;
+            ent.WriteDisableGreen = cfg.disable_mask & 2;
+            ent.WriteDisableBlue = cfg.disable_mask & 4;
+            ent.WriteDisableAlpha = cfg.disable_mask & 8;
+            ent.PreBlendColorClampEnable = true;
+            ent.PostBlendColorClampEnable = true;
+            ent.ColorClampRange = COLORCLAMP_RTFORMAT;
+            ent.SourceBlendFactor = BLENDFACTOR_ONE;
+            ent.DestinationBlendFactor = BLENDFACTOR_ZERO;
+            ent.SourceAlphaBlendFactor = BLENDFACTOR_ONE;
+            ent.DestinationAlphaBlendFactor = BLENDFACTOR_ZERO;
+            if (cfg.enabled) {
+                any_blend_enabled = true;
+                ent.ColorBufferBlendEnable = true;
+                ent.ColorBlendFunction = ops[cfg.rgb_op];
+                ent.AlphaBlendFunction = ops[cfg.alpha_op];
+                if (cfg.rgb_op >= NX_BLEND_MIN) {
+                    ent.DestinationBlendFactor = BLENDFACTOR_ONE;
+                } else {
+                    ent.SourceBlendFactor = factors[cfg.src_rgb];
+                    ent.DestinationBlendFactor = factors[cfg.dst_rgb];
+                }
+                if (cfg.alpha_op >= NX_BLEND_MIN) {
+                    ent.DestinationAlphaBlendFactor = BLENDFACTOR_ONE;
+                } else {
+                    ent.SourceAlphaBlendFactor = factors[cfg.src_alpha];
+                    ent.DestinationAlphaBlendFactor = factors[cfg.dst_alpha];
+                }
             }
         }
     }
-    struct GFX125_BLEND_STATE blend{};
-    blend.IndependentAlphaBlendEnable = config.enabled || (rt_count == 2 && d->has_rt1 && config1.enabled);
+    blend.IndependentAlphaBlendEnable = any_blend_enabled;
     GFX125_BLEND_STATE_pack(nullptr, state + kOffBlend, &blend);
     GFX125_BLEND_STATE_ENTRY_pack(nullptr, state + kOffBlend + 4, &entry);
-    if (rt_count == 2)
-        GFX125_BLEND_STATE_ENTRY_pack(nullptr, state + kOffBlend + 4 + GFX125_BLEND_STATE_ENTRY_length * 4, &entry1);
+    for (uint32_t ri = 1; ri < rt_count; ri++) {
+        GFX125_BLEND_STATE_ENTRY_pack(nullptr,
+            state + kOffBlend + 4 + ri * GFX125_BLEND_STATE_ENTRY_length * 4,
+            &extra_entries[ri]);
+    }
     {
         struct GFX125_COLOR_CALC_STATE cc{};
         cc.BlendConstantColorRed = d->blend_color[0];
@@ -1321,15 +1421,18 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
     /* m4-fix68 真机二分确认（8086:7D51）：批内跳过 3DSTATE_MULTISAMPLE / SAMPLE_MASK
      * 会立刻触发随机闪烁的黑色/彩色矩形块（开即现、关即消），保留每笔发射（仅 4 DW）。 */
     {
+        const uint32_t rt_samples = (d->rt.samples == 2u || d->rt.samples == 4u)
+            ? d->rt.samples
+            : ((d->ds.samples == 2u || d->ds.samples == 4u) ? d->ds.samples : 1u);
         struct GFX125_3DSTATE_MULTISAMPLE ms = { GFX125_3DSTATE_MULTISAMPLE_header };
-        ms.NumberofMultisamples = 0; /* 1x */
+        ms.NumberofMultisamples = rt_samples == 4u ? 2u : (rt_samples == 2u ? 1u : 0u);
         ms.PixelLocation = CENTER;
         ret = nx_pack_emit(c, GFX125_3DSTATE_MULTISAMPLE_length, ms,
                            GFX125_3DSTATE_MULTISAMPLE_pack);
         if (ret) return ret;
 
         struct GFX125_3DSTATE_SAMPLE_MASK sm = { GFX125_3DSTATE_SAMPLE_MASK_header };
-        sm.SampleMask = 0x1;
+        sm.SampleMask = rt_samples == 4u ? 0xfu : (rt_samples == 2u ? 0x3u : 0x1u);
         ret = nx_pack_emit(c, GFX125_3DSTATE_SAMPLE_MASK_length, sm,
                            GFX125_3DSTATE_SAMPLE_MASK_pack);
         if (ret) return ret;
@@ -1522,9 +1625,18 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
                            GFX125_3DSTATE_BLEND_STATE_POINTERS_pack);
         if (ret) return ret;
         struct GFX125_3DSTATE_PS_BLEND pb = { GFX125_3DSTATE_PS_BLEND_header };
-        const bool rt1_writeable = rt_count == 2 && d->has_rt1 && d->rt1.addr && config1.disable_mask != 0xf;
-        pb.HasWriteableRT = config.disable_mask != 0xf || rt1_writeable;
-        pb.ColorBufferBlendEnable = entry.ColorBufferBlendEnable || (rt_count == 2 && entry1.ColorBufferBlendEnable);
+        bool extra_writeable = false;
+        bool extra_blend = false;
+        for (uint32_t ri = 1; ri < rt_count; ri++) {
+            const nx_cmd_render_target &rt_i = rt_target(ri);
+            const nx_cmd_blend &cfg = rt_blend(ri);
+            if (rt_is_bound(ri) && rt_i.addr && cfg.disable_mask != 0xf)
+                extra_writeable = true;
+            if (extra_entries[ri].ColorBufferBlendEnable)
+                extra_blend = true;
+        }
+        pb.HasWriteableRT = config.disable_mask != 0xf || extra_writeable;
+        pb.ColorBufferBlendEnable = entry.ColorBufferBlendEnable || extra_blend;
         pb.IndependentAlphaBlendEnable = blend.IndependentAlphaBlendEnable;
         pb.SourceBlendFactor = entry.SourceBlendFactor;
         pb.DestinationBlendFactor = entry.DestinationBlendFactor;

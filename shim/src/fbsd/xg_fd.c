@@ -926,6 +926,25 @@ xg_fd_inst_recycle(void)
 }
 
 int
+xg_fd_slot_by_name(const char *name)
+{
+	struct xg_fd_cdev *xc;
+	int slot = -1;
+
+	if (name == NULL || name[0] == '\0')
+		return (-1);
+	xg_fd_lock();
+	LIST_FOREACH(xc, &xg_fd_names, xc_all) {
+		if (!xc->xc_gone && strcmp(xc->xc_cdev.si_name, name) == 0) {
+			slot = xc->xc_slot;
+			break;
+		}
+	}
+	xg_fd_unlock();
+	return (slot);
+}
+
+int
 xg_fd_inst_alloc(int slot)
 {
 	struct xg_fd_cdev *xc;
@@ -1118,7 +1137,7 @@ xg_fd_inst_fput(int inst, struct file *fp, struct thread *td)
 }
 
 int
-xg_fd_dev_close(int inst)
+xg_fd_dev_close_owned(int inst, int pid)
 {
 	struct thread *td = curthread;
 	struct xg_fd_inst *xi;
@@ -1128,12 +1147,12 @@ xg_fd_dev_close(int inst)
 	int error;
 
 	if (inst < 0 || inst >= XG_FD_NINST)
-		return (0);
+		return (pid == XG_FD_ANYPID ? 0 : EBADF);
 	xi = &xg_fd_insts[inst];
 	xg_fd_lock();
-	if (xi->xi_state != XI_OPEN) {
+	if (xi->xi_state != XI_OPEN || (pid != XG_FD_ANYPID && xi->xi_pid != pid)) {
 		xg_fd_unlock();
-		return (0);
+		return (pid == XG_FD_ANYPID ? 0 : EBADF);
 	}
 	/* Block new ioctl/rw/poll calls and drain in-flight ones before tearing down mappings. */
 	xi->xi_state = XI_CLOSING;
@@ -1156,6 +1175,12 @@ xg_fd_dev_close(int inst)
 		xg_fd_tbl_close(dead, td);
 	xg_fd_cdev_rele(xc);
 	return (error);
+}
+
+int
+xg_fd_dev_close(int inst)
+{
+	return (xg_fd_dev_close_owned(inst, XG_FD_ANYPID));
 }
 
 /*

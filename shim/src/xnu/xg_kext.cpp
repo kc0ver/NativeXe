@@ -164,12 +164,20 @@ XeGfxResident::start(IOService *provider)
 	return true;
 }
 
-/* "xgDrmIoctl" (minor, cmd, user arg, int *errno): DRM for WindowServer, through XeGfxAccel's user client */
+/* "xgDrmIoctl" / "xgDrmOpen" / "xgDrmClose": DRM for sandboxed clients, through XeGfxAccel's 'XGDR' user client */
 IOReturn
 XeGfxResident::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4)
 {
 	if (name && name->isEqualTo("xgDrmIoctl") && p4) {
 		*(int *)p4 = xg_fd_remote_ioctl((int)(uintptr_t)p1, (unsigned long)p2, (unsigned long long)(uintptr_t)p3);
+		return kIOReturnSuccess;
+	}
+	if (name && name->isEqualTo("xgDrmOpen") && p2 && p4) {
+		*(int *)p4 = xg_fd_remote_open((unsigned int)(uintptr_t)p1, (int *)p2);
+		return kIOReturnSuccess;
+	}
+	if (name && name->isEqualTo("xgDrmClose") && p4) {
+		*(int *)p4 = xg_fd_remote_close((int)(uintptr_t)p1, (int)(uintptr_t)p2);
 		return kIOReturnSuccess;
 	}
 	/* "xgFlipInit" (surface bytes, slots wanted, u64 *ggtt out, unsigned *count out) / "xgFlipMap" (slot, phys page

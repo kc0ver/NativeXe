@@ -26,12 +26,14 @@ extern "C" {
 #define XG_FD_BASE		0x40000000
 
 /* FreeBSD side, called from the XNU cdevsw and the devfs clone function */
+int	xg_fd_slot_by_name(const char *name);
 int	xg_fd_inst_alloc(int slot);
 /* "free F lookup L opening O open P max M; lock held by T at FUNC for N ms" for debug.xegfx_fd */
 void	xg_fd_diag(char *buf, unsigned long len);
 void	xg_fd_inst_free(int inst);
 int	xg_fd_dev_open(int inst, int fflags);
 int	xg_fd_dev_close(int inst);
+int	xg_fd_dev_close_owned(int inst, int pid);
 /*
  * pid: the process that must have opened the instance. A caller that names it by number passes its own, since the
  * number can go to another process at any time; XNU's calls on an open node pass XG_FD_ANYPID, the vnode vouches there.
@@ -45,9 +47,11 @@ int	xg_fd_dev_poll(int inst, int which);
 int	xg_fd_inst_owner(int inst);
 
 /*
- * XNU side: an ioctl on an open instance named by its minor, for callers whose sandbox forbids ioctl(2) on device
- * nodes (WindowServer); the XeGfxAccel user client calls it. Returns an XNU errno.
+ * XNU side: open/close/ioctl on an instance through the XeGfxAccel 'XGDR' user client, for callers whose sandbox
+ * forbids open(2) or ioctl(2) on /dev/dri nodes. Returns an XNU errno.
  */
+int	xg_fd_remote_open(unsigned int render_num, int *minorp);
+int	xg_fd_remote_close(int minor, int owner_pid);
 int	xg_fd_remote_ioctl(int minor, unsigned long cmd, unsigned long long uarg);
 
 /* XNU side, called from xg_fd.c */

@@ -133,12 +133,19 @@ typedef struct nx_cmd_depth_stencil {
     uint32_t bounds_enable;
     float bounds_min;
     float bounds_max;
+    uint32_t samples;       /* 0/1 = single-sample; 2/4 = MSAA */
 } nx_cmd_depth_stencil;
 
 /* 查询深度/模板附件在目标设备上的 BO 需求（字节，0 表示不含该平面）。 */
 int nx_cmd_depth_surface_size(uint32_t pci_device, uint32_t format,
                               uint32_t width, uint32_t height,
                               size_t *depth_size, size_t *stencil_size);
+int nx_cmd_depth_surface_size_msaa(uint32_t pci_device, uint32_t format,
+                                   uint32_t width, uint32_t height, uint32_t samples,
+                                   size_t *depth_size, size_t *stencil_size);
+int nx_cmd_msaa_layout(uint32_t pci_device, uint32_t format,
+                       uint32_t width, uint32_t height, uint32_t samples,
+                       size_t *total_size, uint32_t *pitch);
 
 /* GPU 可见的状态内存（surface state、dynamic state、绑定表）由调用方提供：
  * 一块 16KB、页对齐、WC 映射的 BO；map 与 gpu_addr 指向同一块内存。 */
@@ -170,6 +177,7 @@ typedef struct nx_cmd_render_target {
     uint64_t buffer_size;   /* backing BO bytes when using a buffer view */
     uint32_t volume_depth;  /* nonzero for a 3D sampling surface */
     uint32_t tiled;         /* 1 = ISL Tile4 2D 单级布局；0 = linear */
+    uint32_t samples;       /* 0/1 = single-sample; 2/4 = MSAA (requires tiled=1) */
     uint8_t has_swizzle;    /* 1 = 按 swizzle[0..3] 配置采样通道映射（0=zero,1=one,2=r,3=g,4=b,5=a） */
     uint8_t swizzle[4];
 } nx_cmd_render_target;
@@ -392,6 +400,12 @@ typedef struct nx_cmd_draw_3d {
     uint32_t has_rt1;               /* 1 = rt1/blend1 有效（color attachment 1） */
     nx_cmd_render_target rt1;
     nx_cmd_blend blend1;
+    uint32_t extra_rt_mask;         /* bit i (i=2..7): extra_rts[i]/extra_blends[i] 有效 */
+    nx_cmd_render_target extra_rts[NX_MAX_COLOR_TARGETS];
+    nx_cmd_blend extra_blends[NX_MAX_COLOR_TARGETS];
+    uint32_t have_float_vp;         /* 1 = 使用下面的精确浮点 viewport（允许负偏移/超出 RT），x/y/width/height 为 RT 交集 */
+    float vp_x, vp_y, vp_w, vp_h;
+    float vp_znear, vp_zfar;
 } nx_cmd_draw_3d;
 
 /* 发一次完整 3D 绘制（M2 每次全量重发状态）：

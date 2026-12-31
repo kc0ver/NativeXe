@@ -71,20 +71,51 @@ id nx_fail(NSError **out, NSString *msg)
     return nil;
 }
 
-static bool nx_accel_armed(void)
+static bool nx_accel_armed(mach_port_t accelPort)
 {
     int v = 0;
     size_t n = sizeof(v);
-    if (sysctlbyname("debug.xegfx_stage", &v, &n, NULL, 0) == 0 && v >= 7)
-        return true;
+    int e1 = 0;
+    if (sysctlbyname("debug.xegfx_stage", &v, &n, NULL, 0) == 0) {
+        if (v >= 7)
+            return true;
+    } else {
+        e1 = errno;
+    }
     v = 0;
     n = sizeof(v);
-    if (sysctlbyname("debug.nvaccelfb", &v, &n, NULL, 0) == 0 && v != 0)
-        return true;
+    int e2 = 0;
+    if (sysctlbyname("debug.nvaccelfb", &v, &n, NULL, 0) == 0) {
+        if (v != 0)
+            return true;
+    } else {
+        e2 = errno;
+    }
+    /* Seatbelt GPU 沙盒会拦截 debug.* sysctl (EPERM/EACCES)；
+     * 回退检查 NMXAccel 的 IOGLBundleName 属性（仅在 onCountGrewLocked 与 armed 同步设置）。 */
+    if (e1 == EPERM || e1 == EACCES || e2 == EPERM || e2 == EACCES) {
+        io_service_t svc = (io_service_t)accelPort;
+        bool owned = false;
+        if (svc == IO_OBJECT_NULL) {
+            svc = IOServiceGetMatchingService(kIOMainPortDefault,
+                                              IOServiceMatching("NMXAccel"));
+            owned = (svc != IO_OBJECT_NULL);
+        }
+        if (svc != IO_OBJECT_NULL) {
+            CFTypeRef prop = IORegistryEntryCreateCFProperty(
+                svc, CFSTR("IOGLBundleName"), kCFAllocatorDefault, 0);
+            if (owned)
+                IOObjectRelease(svc);
+            if (prop) {
+                CFRelease(prop);
+                return true;
+            }
+        }
+    }
     return false;
 }
 
-static bool nx_process_allowed(const char *me)
+static bool nx_process_allowed(const char *me, mach_port_t accelPort)
 {
     /* 进程内加载测试插件时放行（NX_TEST_PLUGIN 由测试 harness 设置）。 */
     if (getenv("NX_TEST_PLUGIN"))
@@ -95,12 +126,14 @@ static bool nx_process_allowed(const char *me)
     if (!f)
         f = fopen("/Library/Extensions/nvmtl-allow.txt", "r");
     if (!f) {
-        nx_log_msg("allow-list unreadable: no device for %s", me);
+        int err = errno;
+        nx_log_msg("allow-list unreadable (errno=%d): no device for %s", err, me);
+        nx_oslog_msg("allow-list unreadable (errno=%d): no device for %s", err, me);
         return false;
     }
     char line[256];
     bool allowed = false;
-    const bool armed = nx_accel_armed();
+    const bool armed = nx_accel_armed(accelPort);
     while (fgets(line, sizeof(line), f)) {
         char *nl = strpbrk(line, "\r\n");
         if (nl)
@@ -132,6 +165,7 @@ static bool nx_process_allowed(const char *me)
         }
         if (armed_only && !armed) {
             nx_log_msg("'%s' is armed-only and accelerator is not armed: no device", me);
+            nx_oslog_msg("'%s' is armed-only and accelerator is not armed: no device", me);
             allowed = false;
             break;
         }
@@ -173,7 +207,7 @@ static bool nx_process_allowed(const char *me)
     self = [super initWithAcceleratorPort:port];
     if (!self)
         return nil;
-    if (!nx_process_allowed(getprogname()))
+    if (!nx_process_allowed(getprogname(), port))
         return nil;
     _accelPort = port;
     nx_devinfo_init_arc130t(&_devinfo);
@@ -203,6 +237,7 @@ static bool nx_process_allowed(const char *me)
         if (!_renderTimeline)
             nx_oslog_msg("timeline syncobj unavailable (%s), using GEM_WAIT", terr);
     }
+    _clearPipelineCacheLock = OS_UNFAIR_LOCK_INIT;
     _rtSurfCacheLock = OS_UNFAIR_LOCK_INIT;
     _shmSurfCacheLock = OS_UNFAIR_LOCK_INIT;
     // Metal validates descriptors against the inherited limit table.
@@ -486,8 +521,60 @@ static bool nx_process_allowed(const char *me)
     return ps;
 }
 
+- (NXRenderPipelineState *)nx_resolvePipelineWithSampleCount:(NSUInteger)sampleCount
+                                                 colorFormat:(MTLPixelFormat)colorFormat
+                                                       error:(NSError **)err
+{
+    if (sampleCount != 2 && sampleCount != 4)
+        return nx_fail(err, @"NativeXe: unsupported MSAA resolve sample count");
+    if (!nx_mtl_format_renderable(colorFormat))
+        return nx_fail(err, @"NativeXe: unsupported MSAA resolve color format");
+    if (!_resolvePipelines)
+        _resolvePipelines = [NSMutableDictionary new];
+    NSNumber *key = @(((uint64_t)sampleCount << 32) | (uint64_t)colorFormat);
+    NXRenderPipelineState *cached = _resolvePipelines[key];
+    if (cached)
+        return cached;
+    NSString *src = [NSString stringWithFormat:
+        @"#include <metal_stdlib>\n"
+         "using namespace metal;\n"
+         "struct NxResOut { float4 pos [[position]]; };\n"
+         "vertex NxResOut nx_res_vs(uint vid [[vertex_id]]) {\n"
+         "    float2 p = float2((vid == 1) ? 3.0 : -1.0, (vid == 2) ? 3.0 : -1.0);\n"
+         "    NxResOut o; o.pos = float4(p, 0.0, 1.0); return o;\n"
+         "}\n"
+         "fragment float4 nx_res_fs(NxResOut in [[stage_in]], texture2d_ms<float> t [[texture(0)]]) {\n"
+         "    uint2 coord = uint2(in.pos.xy);\n"
+         "    float4 acc = float4(0.0);\n"
+         "    for (uint s = 0; s < %luu; s++)\n"
+         "        acc += t.read(coord, s);\n"
+         "    return acc * (1.0 / %lu.0);\n"
+         "}\n", (unsigned long)sampleCount, (unsigned long)sampleCount];
+    NSError *e = nil;
+    id<MTLLibrary> lib = [self newLibraryWithSource:src options:nil error:&e];
+    if (!lib)
+        return nx_fail(err, [NSString stringWithFormat:@"NativeXe: MSAA resolve shader compile failed: %@",
+                             e ? e.localizedDescription : @"?"]);
+    id<MTLFunction> vf = [lib newFunctionWithName:@"nx_res_vs"];
+    id<MTLFunction> ff = [lib newFunctionWithName:@"nx_res_fs"];
+    if (![vf isKindOfClass:[NXFunction class]] || ![ff isKindOfClass:[NXFunction class]])
+        return nx_fail(err, @"NativeXe: MSAA resolve library missing entry points");
+    MTLRenderPipelineDescriptor *desc = [MTLRenderPipelineDescriptor new];
+    desc.vertexFunction = vf;
+    desc.fragmentFunction = ff;
+    desc.colorAttachments[0].pixelFormat = colorFormat;
+    id<MTLRenderPipelineState> state = [self newRenderPipelineStateWithDescriptor:desc error:err];
+    if (!state)
+        return nil;
+    NXRenderPipelineState *ps = (NXRenderPipelineState *)state;
+    ps->_label = [NSString stringWithFormat:@"NativeXe MSAA x%lu resolve", (unsigned long)sampleCount];
+    _resolvePipelines[key] = ps;
+    return ps;
+}
+
 - (NSString *)name { return @"Intel Arc 130T (NativeXe)"; }
 - (NSString *)vendorName { return @"Intel"; }
+- (NSUInteger)gpuCoreCount { return _devinfo.xe_cores ? (NSUInteger)_devinfo.xe_cores : 8; }
 - (uint64_t)registryID
 {
     uint64_t rid = [super registryID];
@@ -506,8 +593,8 @@ static bool nx_process_allowed(const char *me)
 - (BOOL)isDepth24Stencil8PixelFormatSupported { return YES; }
 - (BOOL)isRemovable { return NO; }
 
-- (BOOL)supportsTextureSampleCount:(NSUInteger)sampleCount { return sampleCount == 1; }
-- (BOOL)supportsSampleCount:(NSUInteger)sampleCount { return sampleCount == 1; }
+- (BOOL)supportsTextureSampleCount:(NSUInteger)sampleCount { return sampleCount == 1 || sampleCount == 2 || sampleCount == 4; }
+- (BOOL)supportsSampleCount:(NSUInteger)sampleCount { return sampleCount == 1 || sampleCount == 2 || sampleCount == 4; }
 
 - (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily
 {
@@ -589,6 +676,7 @@ static NxVmRangeKind nx_classify_vm_range(void *pointer, size_t pageSize)
         return NX_VM_RANGE_FALLBACK;
     bool anyWritable = false;
     bool allWritableAnon = true;
+    bool allReadOnlyPrivateFile = true;
     while (cur < end) {
         mach_vm_address_t raddr = cur;
         mach_vm_size_t rsize = 0;
@@ -608,13 +696,21 @@ static NxVmRangeKind nx_classify_vm_range(void *pointer, size_t pageSize)
             info.share_mode == SM_COW || info.share_mode == SM_EMPTY) {
             allWritableAnon = false;
         }
+        /* 仅私有/COW 只读文件映射（静态壁纸/.car 资源）才可标为不可变；
+         * 跨进程共享内存（如 CABackingStore/CARenderImage）在 WindowServer 侧通常为
+         * VM_PROT_READ + SM_SHARED/SM_TRUESHARED/SM_SHARED_ALIAS 或匿名对象（external_pager==0），
+         * 客户端进程仍在持续写入，必须保持 _hostImmutable=NO 以按帧同步最新像素。 */
+        if (writable || info.external_pager == 0 ||
+            (info.share_mode != SM_PRIVATE && info.share_mode != SM_COW)) {
+            allReadOnlyPrivateFile = false;
+        }
         const mach_vm_address_t next = raddr + rsize;
         if (next <= cur)
             return NX_VM_RANGE_FALLBACK;
         cur = next;
     }
     if (!anyWritable)
-        return NX_VM_RANGE_READONLY;
+        return allReadOnlyPrivateFile ? NX_VM_RANGE_READONLY : NX_VM_RANGE_FALLBACK;
     return allWritableAnon ? NX_VM_RANGE_WRITABLE_ANON : NX_VM_RANGE_FALLBACK;
 }
 
@@ -763,6 +859,59 @@ static NxVmRangeKind nx_classify_vm_range(void *pointer, size_t pageSize)
     return [self nx_newLibraryWithData:bytes sourcePath:filepath error:err];
 }
 
+- (id<MTLLibrary>)nx_newLibraryFromAppleLibrary:(id)apple context:(const char *)ctx error:(NSError **)err
+{
+    SEL sel = sel_registerName("libraryDataContents");
+    NSData *mtlb = nil;
+    if ([apple respondsToSelector:sel]) {
+        id raw = ((id (*)(id, SEL))objc_msgSend)(apple, sel);
+        if ([raw isKindOfClass:[NSData class]] && ((NSData *)raw).length >= 4)
+            mtlb = (NSData *)raw;
+    }
+    if (mtlb) {
+        NSError *parseErr = nil;
+        id<MTLLibrary> lib = [self nx_newLibraryWithData:mtlb sourcePath:nil error:&parseErr];
+        if (lib)
+            return lib;
+        const uint8_t *b = (const uint8_t *)mtlb.bytes;
+        char hex[96] = {};
+        int pos = 0;
+        for (NSUInteger i = 0; i < mtlb.length && i < 24 && pos < (int)sizeof(hex) - 4; i++)
+            pos += snprintf(hex + pos, sizeof(hex) - pos, "%02x ", b ? b[i] : 0u);
+        nx_oslog_msg("%s: libraryDataContents (%s, %lu B, [%s]) parse failed: %s; trying serializeToURL",
+                     ctx, object_getClassName(mtlb), (unsigned long)mtlb.length, hex,
+                     parseErr ? (parseErr.localizedDescription.UTF8String ?: "?") : "?");
+        /* Fallback: ask Apple's MTLLibrary to serialize a canonical MTLB container. */
+        SEL serSel = sel_registerName("serializeToURL:error:");
+        if ([apple respondsToSelector:serSel]) {
+            NSString *tmpName = [NSString stringWithFormat:@"nx_lib_%d_%@.metallib",
+                                 getpid(), [[NSUUID UUID] UUIDString]];
+            NSURL *tmpURL = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:tmpName]];
+            NSError *serErr = nil;
+            BOOL ok = ((BOOL (*)(id, SEL, NSURL *, NSError **))objc_msgSend)(apple, serSel, tmpURL, &serErr);
+            NSData *serData = ok ? [NSData dataWithContentsOfURL:tmpURL] : nil;
+            [[NSFileManager defaultManager] removeItemAtURL:tmpURL error:nil];
+            if (serData && serData.length >= 4) {
+                NSError *serParseErr = nil;
+                id<MTLLibrary> serLib = [self nx_newLibraryWithData:serData sourcePath:nil error:&serParseErr];
+                if (serLib)
+                    return serLib;
+                if (err)
+                    *err = serParseErr ?: parseErr;
+                return nil;
+            }
+            nx_oslog_msg("%s: serializeToURL fallback failed (ok=%d err=%s)",
+                         ctx, ok ? 1 : 0, serErr ? (serErr.localizedDescription.UTF8String ?: "?") : "nil");
+        }
+        if (err)
+            *err = parseErr;
+        return nil;
+    }
+    if (![apple respondsToSelector:sel])
+        return nx_fail(err, [NSString stringWithFormat:@"NativeXe: %s has no libraryDataContents", ctx]);
+    return nx_fail(err, [NSString stringWithFormat:@"NativeXe: %s is not a metallib", ctx]);
+}
+
 - (id<MTLLibrary>)newLibraryWithSource:(NSString *)source options:(MTLCompileOptions *)options
                                  error:(NSError **)err
 {
@@ -784,13 +933,7 @@ static NxVmRangeKind nx_classify_vm_range(void *pointer, size_t pageSize)
         return nx_fail(err, super_err ? super_err.localizedDescription
                                       : @"NativeXe: system Metal source compiler failed");
     }
-    SEL sel = sel_registerName("libraryDataContents");
-    if (![apple respondsToSelector:sel])
-        return nx_fail(err, @"NativeXe: compiler result has no libraryDataContents");
-    NSData *mtlb = ((id (*)(id, SEL))objc_msgSend)(apple, sel);
-    if (![mtlb isKindOfClass:[NSData class]] || mtlb.length < 4)
-        return nx_fail(err, @"NativeXe: compiler result is not a metallib");
-    return [self nx_newLibraryWithData:mtlb error:err];
+    return [self nx_newLibraryFromAppleLibrary:apple context:"compiler result" error:err];
 }
 
 - (void)newLibraryWithSource:(NSString *)source options:(MTLCompileOptions *)options
@@ -941,21 +1084,19 @@ static NxVmRangeKind nx_classify_vm_range(void *pointer, size_t pageSize)
         return nx_fail(err, super_err ? super_err.localizedDescription
                                       : @"NativeXe: Apple stitched library compiler failed");
     }
-    SEL sel = sel_registerName("libraryDataContents");
-    if (![apple respondsToSelector:sel])
-        return nx_fail(err, @"NativeXe: stitched result has no libraryDataContents");
-    NSData *mtlb = ((id (*)(id, SEL))objc_msgSend)(apple, sel);
-    if (![mtlb isKindOfClass:[NSData class]] || mtlb.length < 4)
-        return nx_fail(err, @"NativeXe: stitched result is not a metallib");
+    id<MTLLibrary> stitchedLib = [self nx_newLibraryFromAppleLibrary:apple context:"stitched result" error:err];
+    if (!stitchedLib)
+        return nil;
     static uint32_t s_stitch_logs = 0;
     if (__atomic_fetch_add(&s_stitch_logs, 1, __ATOMIC_RELAXED) < 16) {
         NSArray *graphs = [descriptor respondsToSelector:@selector(functionGraphs)]
             ? [descriptor functionGraphs] : nil;
+        NXLibrary *nl = (NXLibrary *)stitchedLib;
         nx_oslog_msg("stitch ok: %lu graph(s), %lu fn(s) -> %lu B metallib",
                      (unsigned long)graphs.count, (unsigned long)fns.count,
-                     (unsigned long)mtlb.length);
+                     (unsigned long)nl->_data.length);
     }
-    return [self nx_newLibraryWithData:mtlb sourcePath:nil error:err];
+    return stitchedLib;
 }
 
 - (void)newLibraryWithStitchedDescriptor:(MTLStitchedLibraryDescriptor *)descriptor
@@ -1242,6 +1383,22 @@ static NxVmRangeKind nx_classify_vm_range(void *pointer, size_t pageSize)
     MTLSizeAndAlign r = { sz ? sz : 4096, 4096 };
     return r;
 }
+
+- (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)descriptor
+{
+    if (!descriptor || descriptor.size == 0)
+        return nil;
+    NXHeap *h = [NXHeap new];
+    if (!h)
+        return nil;
+    h->_device = self;
+    h->_size = (descriptor.size + 4095) & ~(NSUInteger)4095;
+    h->_storageMode = descriptor.storageMode;
+    h->_cpuCacheMode = descriptor.cpuCacheMode;
+    h->_hazardTrackingMode = descriptor.hazardTrackingMode;
+    h->_type = descriptor.type;
+    return h;
+}
 - (id<MTLFence>)newFence
 {
     NXFence *fence = [NXFence new];
@@ -1408,15 +1565,22 @@ static bool nx_blend_attachment(MTLRenderPipelineColorAttachmentDescriptor *ca, 
     }
     MTLRenderPipelineColorAttachmentDescriptor *ca = descriptor.colorAttachments[0];
     MTLPixelFormat fmt = ca ? ca.pixelFormat : MTLPixelFormatInvalid;
-    if (!nx_mtl_format_renderable(fmt))
+    const MTLPixelFormat depthFmt = descriptor.depthAttachmentPixelFormat;
+    const MTLPixelFormat stencilFmt = descriptor.stencilAttachmentPixelFormat;
+    const bool noColorTarget = (fmt == MTLPixelFormatInvalid);
+    if (noColorTarget) {
+        if (depthFmt == MTLPixelFormatInvalid && stencilFmt == MTLPixelFormatInvalid)
+            return nx_fail(err, @"NativeXe: render pipeline has no color, depth, or stencil format");
+        fmt = MTLPixelFormatBGRA8Unorm;
+    } else if (!nx_mtl_format_renderable(fmt)) {
         return nx_fail(err, [NSString stringWithFormat:@"NativeXe: unsupported pipeline color format %lu",
                              (unsigned long)fmt]);
-    if (descriptor.rasterSampleCount != 1 ||
+    }
+    const NSUInteger rasterSamples = descriptor.rasterSampleCount ? descriptor.rasterSampleCount : 1;
+    if ((rasterSamples != 1 && rasterSamples != 2 && rasterSamples != 4) ||
         descriptor.alphaToCoverageEnabled || descriptor.alphaToOneEnabled ||
         !descriptor.rasterizationEnabled)
         return nx_fail(err, @"NativeXe: unsupported render pipeline configuration");
-    const MTLPixelFormat depthFmt = descriptor.depthAttachmentPixelFormat;
-    const MTLPixelFormat stencilFmt = descriptor.stencilAttachmentPixelFormat;
     const bool depthOk = depthFmt == MTLPixelFormatInvalid ||
                          depthFmt == MTLPixelFormatDepth32Float ||
                          depthFmt == MTLPixelFormatDepth16Unorm ||
@@ -1440,15 +1604,19 @@ static bool nx_blend_attachment(MTLRenderPipelineColorAttachmentDescriptor *ca, 
     if (hasActiveCA1 && !nx_mtl_format_renderable(ca1.pixelFormat))
         return nx_fail(err, [NSString stringWithFormat:@"NativeXe: unsupported pipeline color[1] format %lu",
                              (unsigned long)ca1.pixelFormat]);
-    for (NSUInteger i = 2; i < 8; i++) {
+    for (NSUInteger i = 2; i < NX_MAX_COLOR_TARGETS; i++) {
         MTLRenderPipelineColorAttachmentDescriptor *extra = descriptor.colorAttachments[i];
-        if (extra && extra.pixelFormat != MTLPixelFormatInvalid &&
-            extra.writeMask != MTLColorWriteMaskNone)
-            return nx_fail(err, @"NativeXe: only color attachments 0..1 are supported");
+        const bool active = extra && extra.pixelFormat != MTLPixelFormatInvalid &&
+                            extra.writeMask != MTLColorWriteMaskNone;
+        if (active && !nx_mtl_format_renderable(extra.pixelFormat))
+            return nx_fail(err, [NSString stringWithFormat:@"NativeXe: unsupported pipeline color[%lu] format %lu",
+                                 (unsigned long)i, (unsigned long)extra.pixelFormat]);
     }
 
     NXRenderPipelineState *ps = [NXRenderPipelineState new];
-    if (!nx_blend_attachment(ca, &ps->_blend)) {
+    if (noColorTarget) {
+        ps->_blend.disable_mask = 0xf;
+    } else if (!nx_blend_attachment(ca, &ps->_blend)) {
         static uint32_t s_blog = 0;
         if (__atomic_fetch_add(&s_blog, 1, __ATOMIC_RELAXED) < 16)
             nx_oslog_msg("bad-blend[0]: fmt=%lu mask=0x%lx en=%d op=%lu/%lu rgb=%lu,%lu a=%lu,%lu",
@@ -1474,7 +1642,23 @@ static bool nx_blend_attachment(MTLRenderPipelineColorAttachmentDescriptor *ca, 
         ps->_blend1.disable_mask = 0xf;
         ps->_pixelFormat1 = MTLPixelFormatInvalid;
     }
+    for (NSUInteger i = 2; i < NX_MAX_COLOR_TARGETS; i++) {
+        MTLRenderPipelineColorAttachmentDescriptor *extra = descriptor.colorAttachments[i];
+        const bool active = extra && extra.pixelFormat != MTLPixelFormatInvalid &&
+                            extra.writeMask != MTLColorWriteMaskNone;
+        if (active) {
+            if (!nx_blend_attachment(extra, &ps->_blendExtra[i]))
+                return nx_fail(err, [NSString stringWithFormat:
+                    @"NativeXe: unsupported color[%lu] write mask or blend configuration",
+                    (unsigned long)i]);
+            ps->_pixelFormatExtra[i] = extra.pixelFormat;
+        } else {
+            ps->_blendExtra[i].disable_mask = 0xf;
+            ps->_pixelFormatExtra[i] = MTLPixelFormatInvalid;
+        }
+    }
     ps->_device = self;
+    ps->_rasterSampleCount = rasterSamples;
     ps->_vertexFunction = (NXFunction *)vf;
     ps->_fragmentFunction = (NXFunction *)ff;
     {
@@ -1645,8 +1829,6 @@ static bool nx_blend_attachment(MTLRenderPipelineColorAttachmentDescriptor *ca, 
     if ((writeDepth && depthFormat == MTLPixelFormatInvalid) ||
         (writeStencil && stencilFormat == MTLPixelFormatInvalid))
         return nx_fail(err, @"NativeXe: clear writes an absent depth/stencil attachment");
-    if (!_clearPipelineCache)
-        _clearPipelineCache = [NSMutableDictionary new];
 
     const float c[4] = { (float)color.red, (float)color.green,
                          (float)color.blue, (float)color.alpha };
@@ -1676,23 +1858,31 @@ static bool nx_blend_attachment(MTLRenderPipelineColorAttachmentDescriptor *ca, 
         NXDevice *dev;
         ClearFastKey key;
         __unsafe_unretained NXRenderPipelineState *ps;
-    } fast[8] = {};
-    for (unsigned i = 0; i < 8; i++) {
-        if (fast[i].dev == self && fast[i].ps && fast[i].key == fkey)
-            return fast[i].ps;
+    } fast[16] = {};
+    static unsigned nextSlot = 0;
+    os_unfair_lock_lock(&_clearPipelineCacheLock);
+    for (unsigned i = 0; i < 16; i++) {
+        if (fast[i].dev == self && fast[i].ps && fast[i].key == fkey) {
+            NXRenderPipelineState *hit = fast[i].ps;
+            os_unfair_lock_unlock(&_clearPipelineCacheLock);
+            return hit;
+        }
     }
+    os_unfair_lock_unlock(&_clearPipelineCacheLock);
     NSString *key = [NSString stringWithFormat:@"%lu:%d:%08x%08x%08x%08x:%lu:%d:%08x:%lu:%d:%u",
                      (unsigned long)colorFormat, writeColor ? 1 : 0,
                      bits[0], bits[1], bits[2], bits[3],
                      (unsigned long)depthFormat, writeDepth ? 1 : 0, dbits,
                      (unsigned long)stencilFormat, writeStencil ? 1 : 0,
                      (unsigned)stencilValue];
-    NXRenderPipelineState *cached = _clearPipelineCache[key];
+    os_unfair_lock_lock(&_clearPipelineCacheLock);
+    NXRenderPipelineState *cached = _clearPipelineCache ? _clearPipelineCache[key] : nil;
     if (cached) {
-        static unsigned nextSlot = 0;
-        fast[nextSlot++ & 7u] = { self, fkey, cached };
+        fast[nextSlot++ & 15u] = { self, fkey, cached };
+        os_unfair_lock_unlock(&_clearPipelineCacheLock);
         return cached;
     }
+    os_unfair_lock_unlock(&_clearPipelineCacheLock);
 
     NSMutableString *src = [NSMutableString stringWithFormat:
         @"#include <metal_stdlib>\n"
@@ -1746,11 +1936,17 @@ static bool nx_blend_attachment(MTLRenderPipelineColorAttachmentDescriptor *ca, 
         return nil;
     NXRenderPipelineState *ps = (NXRenderPipelineState *)state;
     ps->_label = @"NativeXe clear";
-    _clearPipelineCache[key] = ps;
-    {
-        static unsigned nextSlot = 0;
-        fast[nextSlot++ & 7u] = { self, fkey, ps };
+    os_unfair_lock_lock(&_clearPipelineCacheLock);
+    if (!_clearPipelineCache)
+        _clearPipelineCache = [NSMutableDictionary new];
+    NXRenderPipelineState *existing = _clearPipelineCache[key];
+    if (existing) {
+        ps = existing;
+    } else {
+        _clearPipelineCache[key] = ps;
     }
+    fast[nextSlot++ & 7u] = { self, fkey, ps };
+    os_unfair_lock_unlock(&_clearPipelineCacheLock);
     return ps;
 }
 
@@ -2401,5 +2597,86 @@ static int nx_function_set_constants(NXFunction *fn, MTLFunctionConstantValues *
 - (NSUInteger)staticThreadgroupMemoryLength { return _compiled ? _bin.slm_size : 0; }
 - (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)dim { (void)dim; return 0; }
 - (BOOL)isGuarded { return NO; }
+
+@end
+
+@implementation NXHeap
+
++ (BOOL)resolveInstanceMethod:(SEL)sel
+{
+    if (nx_install_protocol_stub(self, @protocol(MTLHeap), sel))
+        return YES;
+    if (nx_install_catchall_stub(self, sel))
+        return YES;
+    return [super resolveInstanceMethod:sel];
+}
+
+- (id<MTLDevice>)device { return _device; }
+- (NSString *)label { return _label; }
+- (void)setLabel:(NSString *)label { _label = [label copy]; }
+- (MTLStorageMode)storageMode { return _storageMode; }
+- (MTLCPUCacheMode)cpuCacheMode { return _cpuCacheMode; }
+- (MTLHazardTrackingMode)hazardTrackingMode { return _hazardTrackingMode; }
+- (MTLResourceOptions)resourceOptions
+{
+    return ((NSUInteger)_storageMode << MTLResourceStorageModeShift) |
+           ((NSUInteger)_cpuCacheMode << MTLResourceCPUCacheModeShift) |
+           ((NSUInteger)_hazardTrackingMode << MTLResourceHazardTrackingModeShift);
+}
+- (MTLHeapType)type { return _type; }
+- (NSUInteger)size { return _size; }
+- (NSUInteger)usedSize { return _usedSize; }
+- (NSUInteger)currentAllocatedSize { return _size; }
+- (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)alignment
+{
+    NSUInteger a = alignment ? alignment : 1;
+    NSUInteger rem = _usedSize < _size ? (_size - _usedSize) : 0;
+    return rem & ~(a - 1);
+}
+- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state
+{
+    (void)state;
+    return MTLPurgeableStateNonVolatile;
+}
+- (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options
+{
+    return [self newBufferWithLength:length options:options offset:0];
+}
+- (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length
+                             options:(MTLResourceOptions)options
+                              offset:(NSUInteger)offset
+{
+    if (!_device || length == 0)
+        return nil;
+    id<MTLBuffer> buf = [_device newBufferWithLength:length options:options];
+    if (!buf)
+        return nil;
+    NXBuffer *nb = (NXBuffer *)buf;
+    nb->_heap = self;
+    nb->_heapOffset = offset;
+    NSUInteger al = (length + 4095) & ~(NSUInteger)4095;
+    if (_usedSize + al <= _size)
+        _usedSize += al;
+    return buf;
+}
+- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc
+{
+    return [self newTextureWithDescriptor:desc offset:0];
+}
+- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc offset:(NSUInteger)offset
+{
+    if (!_device || !desc)
+        return nil;
+    id<MTLTexture> tex = [_device newTextureWithDescriptor:desc];
+    if (!tex)
+        return nil;
+    NXTexture *nt = (NXTexture *)tex;
+    nt->_heap = self;
+    nt->_heapOffset = offset;
+    MTLSizeAndAlign sa = [_device heapTextureSizeAndAlignWithDescriptor:desc];
+    if (_usedSize + sa.size <= _size)
+        _usedSize += sa.size;
+    return tex;
+}
 
 @end

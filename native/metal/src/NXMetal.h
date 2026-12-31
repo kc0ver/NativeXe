@@ -67,7 +67,7 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt);
 
 // Metal 设备。一个进程一个实例；持有 backend（xnu-i915）的 nx_device。
 #define NX_RENDER_STATE_SLICES 512
-#define NX_RENDER_SCRATCH_SLOTS 3
+#define NX_RENDER_SCRATCH_SLOTS 6
 #define NX_SHM_FREE_MAX 128
 @interface NXDevice : MTLIOAccelDevice <MTLDevice, MTLDeviceSPI> {
 @public
@@ -75,6 +75,7 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt);
     mach_port_t _accelPort;
     nx_devinfo _devinfo;
     uint32_t _urbSizeKb;
+    os_unfair_lock _clearPipelineCacheLock;
     NSMutableDictionary *_clearPipelineCache;
     dispatch_queue_t _execQueue;   /* 设备级串行提交队列：构建命令并执行 EXECBUFFER2 */
     dispatch_queue_t _waitQueue;   /* 设备级串行完成队列：执行 GEM_WAIT、释放槽位并触发完成回调 */
@@ -96,6 +97,7 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt);
     nx_cmd_buf *_computeCmdBuf;                  /* 复用的 compute 命令流缓冲 */
     NSMutableArray<NXTexture *> *_snapshotCache; /* 复用的 render-target 自采样快照（最多 32 张） */
     NXRenderPipelineState *_copyPipeline;        /* GPU targetSnapshot 拷贝管线（txf，按需编译） */
+    NSMutableDictionary<NSNumber *, NXRenderPipelineState *> *_resolvePipelines; /* MSAA resolve 管线缓存 */
     os_unfair_lock _rtSurfCacheLock;             /* 通用 RenderTarget/Writable IOSurface 缓存（最多 32 项 / 192 MiB） */
     NSMutableArray *_rtSurfCache;
     size_t _rtSurfCacheBytes;
@@ -153,6 +155,9 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt);
 - (void)nx_drainWaitQueue;
 - (void)nx_drainAllQueues;
 - (NXRenderPipelineState *)nx_copyPipelineWithError:(NSError **)err;
+- (NXRenderPipelineState *)nx_resolvePipelineWithSampleCount:(NSUInteger)sampleCount
+                                                 colorFormat:(MTLPixelFormat)colorFormat
+                                                       error:(NSError **)err;
 - (NXRenderPipelineState *)nx_clearPipelineWithColorFormat:(MTLPixelFormat)colorFormat
                                                 writeColor:(BOOL)writeColor
                                                      color:(MTLClearColor)color
@@ -164,6 +169,8 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt);
                                             clearStencil:(uint8_t)stencilValue
                                                      error:(NSError **)err;
 @end
+
+@class NXHeap;
 
 // Metal buffer：一块 GEM BO + CPU 映射（newBufferWithBytesNoCopy 优先 GEM_USERPTR 零拷贝，回退 WB staging）。
 @interface NXBuffer : NSObject <MTLBuffer> {
@@ -177,7 +184,13 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt);
     NSUInteger _hostLen;
     BOOL _hostUserptr;
     BOOL _hostImmutable;
+    BOOL _hostExplicitSync;
     void (^_hostDealloc)(void *, NSUInteger);
+    uint64_t _inFlightUses;
+    NSUInteger _protectionOptions;
+    int _responsibleProcess;
+    NXHeap *_heap;
+    NSUInteger _heapOffset;
 }
 - (instancetype)initWithDevice:(NXDevice *)dev length:(NSUInteger)length
                        options:(MTLResourceOptions)options;
@@ -270,6 +283,7 @@ struct nx_vram_tag {
     NSUInteger _bufferOffset;
     NSUInteger _width, _height, _depth;
     NSUInteger _arrayLength;
+    NSUInteger _sampleCount;
     NSUInteger _bytesPerRow;
     NSUInteger _volumeSlicePitch;
     uint32_t _bpp;
@@ -285,6 +299,11 @@ struct nx_vram_tag {
     nx_cmd_texture_level _levels[NX_MAX_TEXTURE_MIP_LEVELS];
     BOOL _tiled;
     NSString *_label;
+    uint64_t _inFlightUses;
+    NSUInteger _protectionOptions;
+    int _responsibleProcess;
+    NXHeap *_heap;
+    NSUInteger _heapOffset;
 }
 - (instancetype)initWithDevice:(NXDevice *)dev
                     descriptor:(MTLTextureDescriptor *)desc;
@@ -372,10 +391,13 @@ void nx_tile4_copy_tiled_to_linear(uint8_t *dstLin, uint32_t dstPitch,
     nx_cmd_sampler _inlineSamplers[NX_MAX_RENDER_SAMPLERS];
     nx_cmd_blend _blend;
     nx_cmd_blend _blend1;
+    nx_cmd_blend _blendExtra[NX_MAX_COLOR_TARGETS];
     MTLPixelFormat _pixelFormat;
     MTLPixelFormat _pixelFormat1;
+    MTLPixelFormat _pixelFormatExtra[NX_MAX_COLOR_TARGETS];
     MTLPixelFormat _depthFormat;
     MTLPixelFormat _stencilFormat;
+    NSUInteger _rasterSampleCount;
     NSString *_label;
     uint64_t _fsSelfPixelTexMask; /* bit s=1: 槽 s 仅执行 txf(uint2(gl_FragCoord.xy), 0) 严格 1:1 自读 */
     uint64_t _fsTxfOnlyTexMask;   /* bit s=1: 槽 s 仅使用 txf（无 sampler） */
@@ -431,8 +453,13 @@ typedef struct nx_mtl_draw {
     NXRenderPipelineState *_pipeline;
     NXTexture *_colorTexture;
     NSUInteger _colorLevel, _colorSlice, _colorDepthPlane;
+    BOOL _noColorAttachment;
+    NXTexture *_resolveTexture;
+    NSUInteger _resolveLevel, _resolveSlice;
     NXTexture *_colorTexture1;
     NSUInteger _colorLevel1;
+    NXTexture *_colorTextureExtra[NX_MAX_COLOR_TARGETS];
+    NSUInteger _colorLevelExtra[NX_MAX_COLOR_TARGETS];
     NXTexture *_depthTexture;
     NXTexture *_stencilTexture;
     nx_mtl_buffer_binding _vertexBuffers[NX_MAX_RENDER_BUFFERS];
@@ -447,12 +474,15 @@ typedef struct nx_mtl_draw {
     MTLStoreAction _storeAction;
     MTLLoadAction _loadAction1;
     MTLStoreAction _storeAction1;
+    MTLLoadAction _loadActionExtra[NX_MAX_COLOR_TARGETS];
+    MTLStoreAction _storeActionExtra[NX_MAX_COLOR_TARGETS];
     MTLLoadAction _depthLoadAction;
     MTLStoreAction _depthStoreAction;
     MTLLoadAction _stencilLoadAction;
     MTLStoreAction _stencilStoreAction;
     MTLClearColor _clearColor;
     MTLClearColor _clearColor1;
+    MTLClearColor _clearColorExtra[NX_MAX_COLOR_TARGETS];
     double _clearDepth;
     uint32_t _clearStencil;
     uint8_t _stencilRefFront;
@@ -468,6 +498,8 @@ typedef struct nx_mtl_draw {
     nx_mtl_draw *_draws;
     unsigned _drawsCap;
     unsigned _numDraws;
+    NXBuffer *_inlineBytesBuf;
+    NSUInteger _inlineBytesOffset;
     NXTexture *_snapshotUsed;
     BOOL _pendingBarrier;
     BOOL _pendingTexBarrier;
@@ -581,6 +613,7 @@ int nx_render_async_wait_complete(const nx_render_async_wait *w, NSError **err);
     NSMutableArray *_operations;
     NSMutableSet<NSNumber *> *_writtenSurfaceIDs;
     NSMutableArray<NXTexture *> *_writtenTextures;
+    NSMutableArray *_trackedResources;
     NSError *_error;
     BOOL _ended;
 }
@@ -602,11 +635,38 @@ int nx_render_async_wait_complete(const nx_render_async_wait *w, NSError **err);
 - (int)nx_ensureCompiledForLocalSize:(const uint32_t *)ls error:(NSError **)err;
 @end
 
+// 统一内存轻量堆（MTLHeap）：在核显统一内存上跟踪配额与所属资源，满足 WindowServer /
+// iconservicesagent / Spotlight 等对 newHeapWithDescriptor: 的调用。
+@interface NXHeap : NSObject <MTLHeap> {
+@public
+    NXDevice *_device;
+    NSString *_label;
+    NSUInteger _size;
+    NSUInteger _usedSize;
+    MTLStorageMode _storageMode;
+    MTLCPUCacheMode _cpuCacheMode;
+    MTLHazardTrackingMode _hazardTrackingMode;
+    MTLHeapType _type;
+}
+@end
+
 // 命令队列（设备级串行队列；command buffer 异步提交）。
 @interface NXCommandQueue : NSObject <MTLCommandQueue> {
 @public
     NXDevice *_device;
     NSString *_label;
+    NSUInteger _gpuPriority;
+    uint16_t _gpuPriorityOffset;
+    NSUInteger _bgGpuPriority;
+    uint16_t _bgGpuPriorityOffset;
+    int _backgroundTrackingPID;
+    BOOL _profilingEnabled;
+    BOOL _executionEnabled;
+    BOOL _skipRender;
+    BOOL _commitSynchronously;
+    dispatch_queue_t _submissionQueue;
+    dispatch_queue_t _completionQueue;
+    dispatch_queue_t _commitQueue;
 }
 @end
 
@@ -631,6 +691,8 @@ int nx_render_async_wait_complete(const nx_render_async_wait *w, NSError **err);
     BOOL _retainedReferences;
     BOOL _wsKernelWaits;
     NSArray<NSNumber *> *_wsMarkedSurfaces;
+    NSMutableArray *_inFlightResources;
+    NSUInteger _protectionOptions;
 }
 @end
 

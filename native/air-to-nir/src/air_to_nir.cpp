@@ -2736,6 +2736,13 @@ private:
         return !e || !e[0] || e[0] != '0';
     }
 
+    bool is_half_type(uint32_t tid) const {
+        if (!cur_mod_ || tid >= cur_mod_->types.size()) return false;
+        const AirType &t = cur_mod_->types[tid];
+        if (t.kind == TypeKind::Vector) return is_half_type(t.elem_type);
+        return t.kind == TypeKind::Half;
+    }
+
     bool is_bf16_type(uint32_t tid) const {
         if (!cur_mod_ || tid >= cur_mod_->types.size()) return false;
         const AirType &t = cur_mod_->types[tid];
@@ -6303,10 +6310,25 @@ private:
                     out.ssa = nir_bitcast_vector(&b_, s, dbs);
                     return true;
                 }
-                // Handle promoted half bitcast (e.g. half <-> i16 when allow_fp16=false)
-                if (!opts_.allow_fp16 && s->num_components == dnc) {
-                    if (sbs == 32 && dbs == 16) { out.ssa = nir_f2f16(&b_, s); return true; }
-                    if (sbs == 16 && dbs == 32) { out.ssa = nir_f2f32(&b_, s); return true; }
+                // Handle promoted half bitcasts when allow_fp16=false (AIR half is 16-bit
+                // in memory/bit-reinterpretation, promoted to 32-bit float in NIR SSA).
+                // Covers scalar half <-> i16 as well as vector packs such as
+                // <4 x half> <-> <2 x i32>, <2 x half> <-> i32, and <4 x half> <-> i64.
+                if (!opts_.allow_fp16) {
+                    const bool src_is_half = is_half_type(src.type_id);
+                    const bool dst_is_half = is_half_type(dst_tid);
+                    if (src_is_half || dst_is_half) {
+                        nir_def *raw_s = (src_is_half && sbs == 32u) ? nir_f2f16(&b_, s) : s;
+                        const uint32_t raw_sbs = raw_s->bit_size;
+                        const uint32_t raw_dbs = (dst_is_half && dbs == 32u) ? 16u : dbs;
+                        if (raw_s->num_components * raw_sbs == dnc * raw_dbs) {
+                            nir_def *casted = (raw_s->num_components == dnc && raw_sbs == raw_dbs)
+                                                  ? raw_s
+                                                  : nir_bitcast_vector(&b_, raw_s, raw_dbs);
+                            out.ssa = (dst_is_half && dbs == 32u) ? nir_f2f32(&b_, casted) : casted;
+                            return true;
+                        }
+                    }
                 }
                 return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "mismatched bitcast width");
             default:

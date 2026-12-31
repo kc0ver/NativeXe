@@ -9,6 +9,7 @@
 #include <IOSurface/IOSurface.h>
 #include <algorithm>
 #include <errno.h>
+#include <math.h>
 #include <string.h>
 
 namespace {
@@ -136,9 +137,23 @@ typedef void (^NXBlitOperation)(void);
     }
 }
 
+- (void)nx_trackResource:(id)res
+{
+    if (!res)
+        return;
+    if (!_trackedResources)
+        _trackedResources = [NSMutableArray new];
+    if (![_trackedResources containsObject:res])
+        [_trackedResources addObject:res];
+}
+
 - (void)nx_recordCopyFrom:(const NXBlitSpan &)source to:(const NXBlitSpan &)destination
                 rowBytes:(NSUInteger)rowBytes rows:(NSUInteger)rows
 {
+    [self nx_trackResource:source.texture];
+    [self nx_trackResource:source.buffer];
+    [self nx_trackResource:destination.texture];
+    [self nx_trackResource:destination.buffer];
     if (destination.texture)
         [self nx_recordWrittenTexture:destination.texture];
     const NXBlitSpan sourceSpan = source;
@@ -151,6 +166,8 @@ typedef void (^NXBlitOperation)(void);
         if (sourceSpan.texture && destinationSpan.texture &&
             sourceSpan.texture->_bo && destinationSpan.texture->_bo &&
             sourceSpan.texture->_bo != destinationSpan.texture->_bo &&
+            !sourceSpan.texture->_bufferOffset &&
+            !destinationSpan.texture->_bufferOffset &&
             sourceSpan.texture.mipmapLevelCount == 1 &&
             destinationSpan.texture.mipmapLevelCount == 1 &&
             sourceSpan.texture->_arrayLength <= 1 &&
@@ -164,6 +181,8 @@ typedef void (^NXBlitOperation)(void);
                 IOSurfaceGetID(sourceSpan.texture->_surface) == IOSurfaceGetID(destinationSpan.texture->_surface);
             if (!sameSurf && (rowBytes % bpp) == 0 && (sourceSpan.originXByte % bpp) == 0 &&
                 (destinationSpan.originXByte % bpp) == 0) {
+                if (sourceSpan.texture->_buffer && sourceSpan.texture->_buffer->_hostPtr)
+                    [sourceSpan.texture->_buffer nx_syncFromHost:"blt"];
                 nx_cmd_blt_copy_params bp{};
                 bp.src.addr = nx_bo_gpu_addr(sourceSpan.texture->_bo);
                 bp.src.width = (uint32_t)sourceSpan.texture->_width;
@@ -293,16 +312,73 @@ typedef void (^NXBlitOperation)(void);
 {
     if (!size.width || !size.height)
         return;
+    if ([source isKindOfClass:[NXTexture class]] && [destination isKindOfClass:[NXTexture class]] &&
+        source.device == _device && destination.device == _device) {
+        NXTexture *srcTex = (NXTexture *)source;
+        NXTexture *dstTex = (NXTexture *)destination;
+        const bool isDepthOrMsaa =
+            (nx_mtl_format_bpp(source.pixelFormat) == 0) ||
+            srcTex->_sampleCount > 1 || dstTex->_sampleCount > 1;
+        if (isDepthOrMsaa &&
+            srcTex->_pixelFormat == dstTex->_pixelFormat &&
+            srcTex->_sampleCount == dstTex->_sampleCount &&
+            srcTex->_width == dstTex->_width && srcTex->_height == dstTex->_height &&
+            sourceSlice == 0 && destinationSlice == 0 &&
+            sourceLevel == 0 && destinationLevel == 0 &&
+            sourceOrigin.x == 0 && sourceOrigin.y == 0 && sourceOrigin.z == 0 &&
+            destinationOrigin.x == 0 && destinationOrigin.y == 0 && destinationOrigin.z == 0 &&
+            size.width == srcTex->_width && size.height == srcTex->_height && size.depth == 1) {
+            [self nx_trackResource:srcTex];
+            [self nx_trackResource:dstTex];
+            [self nx_recordWrittenTexture:dstTex];
+            [self nx_recordOperation:^{
+                if (srcTex->_bo && dstTex->_bo) {
+                    void *s = srcTex->_cpu ? srcTex->_cpu : nx_bo_map(srcTex->_bo);
+                    void *d = dstTex->_cpu ? dstTex->_cpu : nx_bo_map(dstTex->_bo);
+                    const size_t n = std::min(nx_bo_size(srcTex->_bo), nx_bo_size(dstTex->_bo));
+                    if (s && d && n)
+                        memcpy(d, s, n);
+                }
+                if (srcTex->_stencil_bo && dstTex->_stencil_bo) {
+                    void *s = nx_bo_map(srcTex->_stencil_bo);
+                    void *d = nx_bo_map(dstTex->_stencil_bo);
+                    const size_t n = std::min(nx_bo_size(srcTex->_stencil_bo), nx_bo_size(dstTex->_stencil_bo));
+                    if (s && d && n)
+                        memcpy(d, s, n);
+                }
+            }];
+            return;
+        }
+    }
     NXBlitSpan src{}, dst{};
-    const NSUInteger bpp = nx_mtl_format_bpp(source.pixelFormat);
-    if (!bpp ||
-        !nx_blit_texture(_device, source, sourceSlice, sourceLevel, sourceOrigin, size, &src) ||
-        !nx_blit_texture(_device, destination, destinationSlice, destinationLevel, destinationOrigin, size, &dst) ||
-        source.pixelFormat != destination.pixelFormat) {
-        _error = nx_make_error(@"NativeXe: invalid blit texture copy region or format");
+    const NSUInteger srcBpp = nx_mtl_format_bpp(source.pixelFormat);
+    const NSUInteger dstBpp = nx_mtl_format_bpp(destination.pixelFormat);
+    const bool srcOk = srcBpp && nx_blit_texture(_device, source, sourceSlice, sourceLevel, sourceOrigin, size, &src);
+    const bool dstOk = dstBpp && nx_blit_texture(_device, destination, destinationSlice, destinationLevel, destinationOrigin, size, &dst);
+    if (!srcOk || !dstOk || srcBpp != dstBpp) {
+        NXTexture *st = [source isKindOfClass:[NXTexture class]] ? (NXTexture *)source : nil;
+        NXTexture *dt = [destination isKindOfClass:[NXTexture class]] ? (NXTexture *)destination : nil;
+        nx_oslog_msg("blit tex copy rejected: src=(fmt=%lu %lux%lu smp=%lu lv=%lu sl=%lu tiled=%d cpu=%d ok=%d) "
+                     "dst=(fmt=%lu %lux%lu smp=%lu lv=%lu sl=%lu tiled=%d cpu=%d ok=%d) "
+                     "so=(%lu,%lu,%lu) do=(%lu,%lu,%lu) sz=(%lu,%lu,%lu)",
+                     (unsigned long)source.pixelFormat, (unsigned long)source.width, (unsigned long)source.height,
+                     (unsigned long)(st ? st->_sampleCount : 0), (unsigned long)sourceLevel, (unsigned long)sourceSlice,
+                     st ? (int)st->_tiled : -1, st ? (st->_cpu != nullptr) : -1, (int)srcOk,
+                     (unsigned long)destination.pixelFormat, (unsigned long)destination.width, (unsigned long)destination.height,
+                     (unsigned long)(dt ? dt->_sampleCount : 0), (unsigned long)destinationLevel, (unsigned long)destinationSlice,
+                     dt ? (int)dt->_tiled : -1, dt ? (dt->_cpu != nullptr) : -1, (int)dstOk,
+                     (unsigned long)sourceOrigin.x, (unsigned long)sourceOrigin.y, (unsigned long)sourceOrigin.z,
+                     (unsigned long)destinationOrigin.x, (unsigned long)destinationOrigin.y, (unsigned long)destinationOrigin.z,
+                     (unsigned long)size.width, (unsigned long)size.height, (unsigned long)size.depth);
+        _error = nx_make_error([NSString stringWithFormat:
+            @"NativeXe: invalid blit texture copy region or format (sfmt=%lu dfmt=%lu s=%lux%lu d=%lux%lu sz=%lux%lu sok=%d dok=%d)",
+            (unsigned long)source.pixelFormat, (unsigned long)destination.pixelFormat,
+            (unsigned long)source.width, (unsigned long)source.height,
+            (unsigned long)destination.width, (unsigned long)destination.height,
+            (unsigned long)size.width, (unsigned long)size.height, (int)srcOk, (int)dstOk]);
         return;
     }
-    [self nx_recordCopyFrom:src to:dst rowBytes:size.width * bpp rows:size.height];
+    [self nx_recordCopyFrom:src to:dst rowBytes:size.width * srcBpp rows:size.height];
 }
 
 - (void)copyFromTexture:(id<MTLTexture>)source sourceSlice:(NSUInteger)sourceSlice
@@ -310,7 +386,10 @@ typedef void (^NXBlitOperation)(void);
        destinationSlice:(NSUInteger)destinationSlice destinationLevel:(NSUInteger)destinationLevel
              sliceCount:(NSUInteger)sliceCount levelCount:(NSUInteger)levelCount
 {
-    if (!sliceCount || !levelCount || source.pixelFormat != destination.pixelFormat) {
+    const NSUInteger srcBpp = nx_mtl_format_bpp(source.pixelFormat);
+    const NSUInteger dstBpp = nx_mtl_format_bpp(destination.pixelFormat);
+    const bool fmtOk = (source.pixelFormat == destination.pixelFormat) || (srcBpp && srcBpp == dstBpp);
+    if (!sliceCount || !levelCount || !fmtOk) {
         _error = nx_make_error(@"NativeXe: invalid blit whole-texture copy count or format");
         return;
     }
@@ -405,6 +484,131 @@ destinationBytesPerImage:(NSUInteger)imagePitch
  destinationBytesPerImage:imagePitch options:MTLBlitOptionNone];
 }
 
+static inline float nx_srgb_to_linear_u8(uint8_t v)
+{
+    const float c = (float)v * (1.0f / 255.0f);
+    return c <= 0.04045f ? c * (1.0f / 12.92f) : powf((c + 0.055f) * (1.0f / 1.055f), 2.4f);
+}
+
+static inline uint8_t nx_linear_to_srgb_u8(float c)
+{
+    if (!(c > 0.0f))
+        return 0;
+    if (c >= 1.0f)
+        return 255;
+    const float s = c <= 0.0031308f ? c * 12.92f : 1.055f * powf(c, 1.0f / 2.4f) - 0.055f;
+    const int iv = (int)(s * 255.0f + 0.5f);
+    return (uint8_t)(iv < 0 ? 0 : (iv > 255 ? 255 : iv));
+}
+
+static bool nx_mipmap_format_supported(MTLPixelFormat fmt)
+{
+    switch (fmt) {
+    case MTLPixelFormatR8Unorm:
+    case MTLPixelFormatA8Unorm:
+    case MTLPixelFormatRG8Unorm:
+    case MTLPixelFormatRGBA8Unorm:
+    case MTLPixelFormatBGRA8Unorm:
+    case MTLPixelFormatRGBA8Unorm_sRGB:
+    case MTLPixelFormatBGRA8Unorm_sRGB:
+    case MTLPixelFormatR16Unorm:
+    case MTLPixelFormatRG16Unorm:
+    case MTLPixelFormatRGBA16Unorm:
+    case MTLPixelFormatR16Float:
+    case MTLPixelFormatRG16Float:
+    case MTLPixelFormatRGBA16Float:
+    case MTLPixelFormatR32Float:
+    case MTLPixelFormatRG32Float:
+    case MTLPixelFormatRGBA32Float:
+    case MTLPixelFormatRGB10A2Unorm:
+    case MTLPixelFormatBGR10A2Unorm:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static void nx_mipmap_box_filter_pixel(MTLPixelFormat fmt,
+                                       const uint8_t *a, const uint8_t *b,
+                                       const uint8_t *c, const uint8_t *d,
+                                       uint8_t *out)
+{
+    switch (fmt) {
+    case MTLPixelFormatR8Unorm:
+    case MTLPixelFormatA8Unorm:
+        out[0] = (uint8_t)((a[0] + b[0] + c[0] + d[0] + 2) >> 2);
+        return;
+    case MTLPixelFormatRG8Unorm:
+        for (unsigned ch = 0; ch < 2; ch++)
+            out[ch] = (uint8_t)((a[ch] + b[ch] + c[ch] + d[ch] + 2) >> 2);
+        return;
+    case MTLPixelFormatRGBA8Unorm:
+    case MTLPixelFormatBGRA8Unorm:
+        for (unsigned ch = 0; ch < 4; ch++)
+            out[ch] = (uint8_t)((a[ch] + b[ch] + c[ch] + d[ch] + 2) >> 2);
+        return;
+    case MTLPixelFormatRGBA8Unorm_sRGB:
+    case MTLPixelFormatBGRA8Unorm_sRGB:
+        for (unsigned ch = 0; ch < 3; ch++) {
+            const float avg = 0.25f * (nx_srgb_to_linear_u8(a[ch]) + nx_srgb_to_linear_u8(b[ch]) +
+                                       nx_srgb_to_linear_u8(c[ch]) + nx_srgb_to_linear_u8(d[ch]));
+            out[ch] = nx_linear_to_srgb_u8(avg);
+        }
+        out[3] = (uint8_t)((a[3] + b[3] + c[3] + d[3] + 2) >> 2);
+        return;
+    case MTLPixelFormatR16Unorm:
+    case MTLPixelFormatRG16Unorm:
+    case MTLPixelFormatRGBA16Unorm: {
+        const unsigned chs = fmt == MTLPixelFormatR16Unorm ? 1u
+                           : (fmt == MTLPixelFormatRG16Unorm ? 2u : 4u);
+        const uint16_t *pa = (const uint16_t *)a, *pb = (const uint16_t *)b;
+        const uint16_t *pc = (const uint16_t *)c, *pd = (const uint16_t *)d;
+        uint16_t *po = (uint16_t *)out;
+        for (unsigned ch = 0; ch < chs; ch++)
+            po[ch] = (uint16_t)(((uint32_t)pa[ch] + pb[ch] + pc[ch] + pd[ch] + 2u) >> 2);
+        return;
+    }
+    case MTLPixelFormatR16Float:
+    case MTLPixelFormatRG16Float:
+    case MTLPixelFormatRGBA16Float: {
+        const unsigned chs = fmt == MTLPixelFormatR16Float ? 1u
+                           : (fmt == MTLPixelFormatRG16Float ? 2u : 4u);
+        const __fp16 *pa = (const __fp16 *)a, *pb = (const __fp16 *)b;
+        const __fp16 *pc = (const __fp16 *)c, *pd = (const __fp16 *)d;
+        __fp16 *po = (__fp16 *)out;
+        for (unsigned ch = 0; ch < chs; ch++)
+            po[ch] = (__fp16)(0.25f * ((float)pa[ch] + (float)pb[ch] + (float)pc[ch] + (float)pd[ch]));
+        return;
+    }
+    case MTLPixelFormatR32Float:
+    case MTLPixelFormatRG32Float:
+    case MTLPixelFormatRGBA32Float: {
+        const unsigned chs = fmt == MTLPixelFormatR32Float ? 1u
+                           : (fmt == MTLPixelFormatRG32Float ? 2u : 4u);
+        const float *pa = (const float *)a, *pb = (const float *)b;
+        const float *pc = (const float *)c, *pd = (const float *)d;
+        float *po = (float *)out;
+        for (unsigned ch = 0; ch < chs; ch++)
+            po[ch] = 0.25f * (pa[ch] + pb[ch] + pc[ch] + pd[ch]);
+        return;
+    }
+    case MTLPixelFormatRGB10A2Unorm:
+    case MTLPixelFormatBGR10A2Unorm: {
+        uint32_t va, vb, vc, vd;
+        memcpy(&va, a, 4); memcpy(&vb, b, 4); memcpy(&vc, c, 4); memcpy(&vd, d, 4);
+        const uint32_t c0 = (((va & 0x3ffu) + (vb & 0x3ffu) + (vc & 0x3ffu) + (vd & 0x3ffu) + 2u) >> 2) & 0x3ffu;
+        const uint32_t c1 = ((((va >> 10) & 0x3ffu) + ((vb >> 10) & 0x3ffu) + ((vc >> 10) & 0x3ffu) + ((vd >> 10) & 0x3ffu) + 2u) >> 2) & 0x3ffu;
+        const uint32_t c2 = ((((va >> 20) & 0x3ffu) + ((vb >> 20) & 0x3ffu) + ((vc >> 20) & 0x3ffu) + ((vd >> 20) & 0x3ffu) + 2u) >> 2) & 0x3ffu;
+        const uint32_t c3 = ((((va >> 30) & 0x3u) + ((vb >> 30) & 0x3u) + ((vc >> 30) & 0x3u) + ((vd >> 30) & 0x3u) + 2u) >> 2) & 0x3u;
+        const uint32_t vo = c0 | (c1 << 10) | (c2 << 20) | (c3 << 30);
+        memcpy(out, &vo, 4);
+        return;
+    }
+    default:
+        return;
+    }
+}
+
 - (void)generateMipmapsForTexture:(id<MTLTexture>)texture
 {
     if (![texture isKindOfClass:[NXTexture class]] || texture.device != _device) {
@@ -412,31 +616,40 @@ destinationBytesPerImage:(NSUInteger)imagePitch
         return;
     }
     NXTexture *t = (NXTexture *)texture;
-    if (t->_mipmapLevels <= 1 || !t->_cpu ||
-        (t->_pixelFormat != MTLPixelFormatBGRA8Unorm && t->_pixelFormat != MTLPixelFormatRGBA8Unorm)) {
-        _error = nx_make_error(@"NativeXe: generateMipmaps requires a mipmapped 8-bit unorm color texture");
+    if (t->_mipmapLevels <= 1 || !t->_cpu || !nx_mipmap_format_supported(t->_pixelFormat)) {
+        nx_oslog_msg("generateMipmaps unsupported: fmt=%lu levels=%lu cpu=%d",
+                     (unsigned long)t->_pixelFormat, (unsigned long)t->_mipmapLevels,
+                     t->_cpu != NULL);
+        _error = nx_make_error(@"NativeXe: generateMipmaps requires a mipmapped filterable color texture");
         return;
     }
     [self nx_recordWrittenTexture:t];
+    [self nx_trackResource:t];
     [self nx_recordOperation:^{
-        for (NSUInteger level = 1; level < t->_mipmapLevels; level++) {
-            const nx_cmd_texture_level &src = t->_levels[level - 1];
-            const nx_cmd_texture_level &dst = t->_levels[level];
-            const uint8_t *sp = (const uint8_t *)t->_cpu + src.offset;
-            uint8_t *dp = (uint8_t *)t->_cpu + dst.offset;
-            for (uint32_t y = 0; y < dst.height; y++) {
-                const uint32_t y0 = y * 2 < src.height ? y * 2 : src.height - 1;
-                const uint32_t y1 = y * 2 + 1 < src.height ? y * 2 + 1 : src.height - 1;
-                for (uint32_t x = 0; x < dst.width; x++) {
-                    const uint32_t x0 = x * 2 < src.width ? x * 2 : src.width - 1;
-                    const uint32_t x1 = x * 2 + 1 < src.width ? x * 2 + 1 : src.width - 1;
-                    const uint8_t *a = sp + (NSUInteger)y0 * src.pitch + x0 * 4;
-                    const uint8_t *b = sp + (NSUInteger)y0 * src.pitch + x1 * 4;
-                    const uint8_t *c = sp + (NSUInteger)y1 * src.pitch + x0 * 4;
-                    const uint8_t *d = sp + (NSUInteger)y1 * src.pitch + x1 * 4;
-                    uint8_t *out = dp + (NSUInteger)y * dst.pitch + x * 4;
-                    for (unsigned ch = 0; ch < 4; ch++)
-                        out[ch] = (uint8_t)((a[ch] + b[ch] + c[ch] + d[ch] + 2) >> 2);
+        const MTLPixelFormat fmt = t->_pixelFormat;
+        const uint32_t bpp = t->_bpp ? t->_bpp : 4u;
+        const NSUInteger slices = t->_arrayLength ? t->_arrayLength : 1u;
+        for (NSUInteger slice = 0; slice < slices; slice++) {
+            for (NSUInteger level = 1; level < t->_mipmapLevels; level++) {
+                const nx_cmd_texture_level &src = t->_levels[level - 1];
+                const nx_cmd_texture_level &dst = t->_levels[level];
+                const NSUInteger srcSliceOff = slice * (NSUInteger)src.height * src.pitch;
+                const NSUInteger dstSliceOff = slice * (NSUInteger)dst.height * dst.pitch;
+                const uint8_t *sp = (const uint8_t *)t->_cpu + src.offset + srcSliceOff;
+                uint8_t *dp = (uint8_t *)t->_cpu + dst.offset + dstSliceOff;
+                for (uint32_t y = 0; y < dst.height; y++) {
+                    const uint32_t y0 = y * 2 < src.height ? y * 2 : src.height - 1;
+                    const uint32_t y1 = y * 2 + 1 < src.height ? y * 2 + 1 : src.height - 1;
+                    for (uint32_t x = 0; x < dst.width; x++) {
+                        const uint32_t x0 = x * 2 < src.width ? x * 2 : src.width - 1;
+                        const uint32_t x1 = x * 2 + 1 < src.width ? x * 2 + 1 : src.width - 1;
+                        const uint8_t *a = sp + (NSUInteger)y0 * src.pitch + (NSUInteger)x0 * bpp;
+                        const uint8_t *b = sp + (NSUInteger)y0 * src.pitch + (NSUInteger)x1 * bpp;
+                        const uint8_t *c = sp + (NSUInteger)y1 * src.pitch + (NSUInteger)x0 * bpp;
+                        const uint8_t *d = sp + (NSUInteger)y1 * src.pitch + (NSUInteger)x1 * bpp;
+                        uint8_t *out = dp + (NSUInteger)y * dst.pitch + (NSUInteger)x * bpp;
+                        nx_mipmap_box_filter_pixel(fmt, a, b, c, d, out);
+                    }
                 }
             }
         }

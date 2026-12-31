@@ -13,6 +13,7 @@
 #include <string.h>
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <fcntl.h>
 #include <mutex>
@@ -24,6 +25,7 @@
 #include <unistd.h>
 #ifdef __APPLE__
 #include <CommonCrypto/CommonDigest.h>
+#include <CoreFoundation/CoreFoundation.h>
 #endif
 
 #include "compiler/nir/nir.h"
@@ -275,13 +277,16 @@ int nx_lower_render_resources(nir_shader *nir, nx_shader_bin *out, char *err, si
                     unsigned dimension = 0;
                     if (tex->sampler_dim == GLSL_SAMPLER_DIM_1D && tex->is_array)
                         dimension = 1;
-                    else if (tex->sampler_dim == GLSL_SAMPLER_DIM_2D && !tex->is_array)
+                    else if ((tex->sampler_dim == GLSL_SAMPLER_DIM_2D ||
+                              tex->sampler_dim == GLSL_SAMPLER_DIM_MS) && !tex->is_array)
                         dimension = 2;
                     else if (tex->sampler_dim == GLSL_SAMPLER_DIM_3D && !tex->is_array)
                         dimension = 3;
                     const bool op_ok = tex->op == nir_texop_tex || tex->op == nir_texop_txl ||
                                        tex->op == nir_texop_txd || tex->op == nir_texop_txb ||
-                                       tex->op == nir_texop_txf || tex->op == nir_texop_txs ||
+                                       tex->op == nir_texop_txf || tex->op == nir_texop_txf_ms ||
+                                       tex->op == nir_texop_txs ||
+                                       tex->op == nir_texop_texture_samples ||
                                        tex->op == nir_texop_query_levels;
                     if ((!is_frag && !is_compute) || !dimension || !op_ok ||
                         tex->is_shadow || tex->is_sparse ||
@@ -314,8 +319,9 @@ int nx_lower_render_resources(nir_shader *nir, nx_shader_bin *out, char *err, si
                     }
                     out->texture_dimension[tex->texture_index] = dimension;
                     tex_used[tex->texture_index] = true;
-                    /* txf / txs / query_levels 不使用 sampler。 */
-                    if (tex->op != nir_texop_txf && tex->op != nir_texop_txs &&
+                    /* txf / txf_ms / txs / texture_samples / query_levels 不使用 sampler。 */
+                    if (tex->op != nir_texop_txf && tex->op != nir_texop_txf_ms &&
+                        tex->op != nir_texop_txs && tex->op != nir_texop_texture_samples &&
                         tex->op != nir_texop_query_levels) {
                         if (tex->sampler_index >= NX_AIR_INLINE_SAMPLER_BASE)
                             inline_used |= 1u << (tex->sampler_index - NX_AIR_INLINE_SAMPLER_BASE);
@@ -337,10 +343,10 @@ int nx_lower_render_resources(nir_shader *nir, nx_shader_bin *out, char *err, si
     /* BTI 0..(color_target_count-1) 保留给 color render targets（compute 下 BTI 0 为未使用哨兵）。 */
     unsigned color_target_count = 1u;
     if (is_frag) {
-        if (max_rt_slot >= 2u) {
+        if (max_rt_slot >= NX_MAX_COLOR_TARGETS) {
             if (err && errlen)
-                snprintf(err, errlen, "nx_compile: >2 color render targets unsupported (got color(%u))",
-                         max_rt_slot);
+                snprintf(err, errlen, "nx_compile: >%u color render targets unsupported (got color(%u))",
+                         NX_MAX_COLOR_TARGETS, max_rt_slot);
             return -ENOTSUP;
         }
         color_target_count = max_rt_slot + 1u;
@@ -1051,6 +1057,22 @@ bool nx_cache_enabled()
     return s_enabled != 0;
 }
 
+bool nx_cache_try_dir(const char *cand, uid_t euid)
+{
+    if (!cand || !cand[0])
+        return false;
+    if (mkdir(cand, 0700) != 0 && errno != EEXIST)
+        return false;
+    struct stat st{};
+    if (lstat(cand, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != euid)
+        return false;
+    if (access(cand, R_OK | W_OK | X_OK) != 0)
+        return false;
+    if ((st.st_mode & 0077) != 0)
+        (void)chmod(cand, 0700);
+    return true;
+}
+
 bool nx_cache_dir(char *out, size_t outlen)
 {
     static char s_dir[512];
@@ -1070,22 +1092,54 @@ bool nx_cache_dir(char *out, size_t outlen)
     char base[512] = {};
     const char *env_dir = getenv("NX_SHADER_CACHE_DIR");
     if (env_dir && env_dir[0]) {
-        snprintf(base, sizeof(base), "%s", env_dir);
-    } else if (confstr(_CS_DARWIN_USER_CACHE_DIR, base, sizeof(base)) > 0 && base[0]) {
-        const size_t len = strlen(base);
-        snprintf(base + len, sizeof(base) - len, "%sorg.nativexe.sc",
-                 (len && base[len - 1] == '/') ? "" : "/");
-    } else {
-        snprintf(base, sizeof(base), "/var/tmp/org.nativexe.sc-%u", (unsigned)euid);
+        if (nx_cache_try_dir(env_dir, euid)) {
+            snprintf(s_dir, sizeof(s_dir), "%s", env_dir);
+            s_ok = true;
+            return snprintf(out, outlen, "%s", s_dir) < (int)outlen;
+        }
+        return false;
     }
 
-    if (mkdir(base, 0700) != 0 && errno != EEXIST)
+    char user_cache[512] = {};
+    const bool has_user_cache = (confstr(_CS_DARWIN_USER_CACHE_DIR, user_cache, sizeof(user_cache)) > 0 &&
+                                 user_cache[0]);
+    if (has_user_cache) {
+        const size_t ulen = strlen(user_cache);
+        const char *sep = (ulen && user_cache[ulen - 1] == '/') ? "" : "/";
+        /* 1) 非沙盒进程（WindowServer 等）共用 $DARWIN_USER_CACHE_DIR/org.nativexe.sc。 */
+        snprintf(base, sizeof(base), "%s%sorg.nativexe.sc", user_cache, sep);
+        if (nx_cache_try_dir(base, euid)) {
+            snprintf(s_dir, sizeof(s_dir), "%s", base);
+            s_ok = true;
+            return snprintf(out, outlen, "%s", s_dir) < (int)outlen;
+        }
+        /* 2) Seatbelt 沙盒进程（Chromium/Edge GPU、Safari 等）仅放行
+         *    $DARWIN_USER_CACHE_DIR/<bundle_id>/com.apple.metal，按同样标准路径落盘。 */
+        char bid[256] = {};
+        CFBundleRef main_bundle = CFBundleGetMainBundle();
+        CFStringRef cf_bid = main_bundle ? CFBundleGetIdentifier(main_bundle) : nullptr;
+        if (cf_bid && CFStringGetCString(cf_bid, bid, sizeof(bid), kCFStringEncodingUTF8) && bid[0]) {
+            char metal_dir[512] = {};
+            snprintf(metal_dir, sizeof(metal_dir), "%s%s%s/com.apple.metal", user_cache, sep, bid);
+            (void)mkdir(metal_dir, 0700);
+            snprintf(base, sizeof(base), "%s/org.nativexe.sc", metal_dir);
+            if (nx_cache_try_dir(base, euid)) {
+                snprintf(s_dir, sizeof(s_dir), "%s", base);
+                s_ok = true;
+                return snprintf(out, outlen, "%s", s_dir) < (int)outlen;
+            }
+            snprintf(base, sizeof(base), "%s%s%s/org.nativexe.sc", user_cache, sep, bid);
+            if (nx_cache_try_dir(base, euid)) {
+                snprintf(s_dir, sizeof(s_dir), "%s", base);
+                s_ok = true;
+                return snprintf(out, outlen, "%s", s_dir) < (int)outlen;
+            }
+        }
+    }
+
+    snprintf(base, sizeof(base), "/var/tmp/org.nativexe.sc-%u", (unsigned)euid);
+    if (!nx_cache_try_dir(base, euid))
         return false;
-    struct stat st{};
-    if (lstat(base, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != euid)
-        return false;
-    if ((st.st_mode & 0077) != 0)
-        (void)chmod(base, 0700);
     snprintf(s_dir, sizeof(s_dir), "%s", base);
     s_ok = true;
     return snprintf(out, outlen, "%s", s_dir) < (int)outlen;
@@ -1247,7 +1301,8 @@ extern "C" int nx_compile(nx_air_stage stage, const nx_devinfo *dev, struct nir_
     if (use_cache && nx_cache_load(cache_path, cache_key, out))
         return 0;
 #endif
-    if (getenv("NX_COMPILE_INPROCESS")) {
+    static std::atomic<bool> s_fork_blocked{false};
+    if (getenv("NX_COMPILE_INPROCESS") || s_fork_blocked.load(std::memory_order_relaxed)) {
         const int r = nx_compile_inprocess(stage, dev, nir, out, err, errlen);
 #ifdef __APPLE__
         if (r == 0 && use_cache)
@@ -1269,9 +1324,12 @@ extern "C" int nx_compile(nx_air_stage stage, const nx_devinfo *dev, struct nir_
         } else {
             pid = fork();
             if (pid < 0) {
+                const int ferr = errno;
                 close(fds[0]);
                 close(fds[1]);
                 fork_failed = true;
+                if (ferr == EPERM || ferr == EACCES)
+                    s_fork_blocked.store(true, std::memory_order_relaxed);
             }
         }
     }

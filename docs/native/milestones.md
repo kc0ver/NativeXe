@@ -69,7 +69,7 @@
 - **目标**：停止按单应用症状救火，按规范一次扫清剩余渲染/编译瑕疵并防回归。
 - **核心任务**：
   1. 对照 Metal 2 规范与 Mesa ANV（GFX12.5/12.7）系统核对：`3DSTATE_*` 持久化寄存器、Blend/ColorMask/MRT、Sampler/LOD/Border、RenderPass Load/Store/Resolve、Memory/Texture Barrier & Cache Flush、AIR→NIR 语义边界。
-  2. 集中解决剩余已知桌面 UI 缺陷（Dock 右键菜单模糊、窗口三色按钮符号/缩放消失、Safari 下载按钮、访达左上角高光闪烁、`Spotlight` 空 compute encoder 契约）。
+  2. 集中解决剩余已知缺陷（详见 `docs/native/findings.md` §7）：Safari 回退软件渲染、终端与系统信息既有 bug、Edge GPU 渲染性能优化、Trae GPU 渲染无文字、反重力等窗口三色按钮消失/缺符号、偶发性 Dock 右键菜单背景无模糊（访达高光闪烁与 `Spotlight` 空 compute encoder 已修复）。
   3. 每修一类规格问题即沉淀一条 `m4_offline_checks` 或真机 GPU 回归用例。
 
 ---
