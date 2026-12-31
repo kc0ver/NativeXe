@@ -123,6 +123,7 @@
   - [ ] **终端（Terminal）与系统信息（System Information）**：原有渲染/显示 bug 仍存在；
   - [ ] **Microsoft Edge**：已支持 GPU 渲染，但**性能仍待优化**（打开 B站、Apple 官网流畅，但登录态 `gemini.google.com` 仍会卡顿/卡死，待排查密集 `EXECBUFFER2` 与单 render 环抢占）；
   - [ ] **Trae 客户端**：开启 GPU 渲染后打开界面**无文字**；
+  - [ ] **反重力（Antigravity）GPU 加速**：打开反重力 App 时，`Antigravity Helper` 未使用 GPU 加速（待排查原因）；
   - [ ] **反重力（Antigravity）等应用三色按钮**：窗口左上角三色按钮点击缩小后消失、部分窗口圆点内缺 `×`/`-`/`⤢` 符号；
   - [ ] **Dock 右键菜单**：偶发性背景透明无高斯模糊。
 - **无关外部问题备忘**：`WeType`（微信输入法）闪退为 TFLite `ruy::CpuInfo::Initialize()` 在 Arrow Lake 上的 `SIGSEGV`，与 NativeXe 无关。
