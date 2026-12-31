@@ -52,7 +52,8 @@ constexpr uint32_t kOffColorCalc = 0x0100; /* COLOR_CALC_STATE（64B 对齐） *
 constexpr uint32_t kOffScissor  = 0x0140;  /* SCISSOR_RECT（64B 对齐） */
 constexpr uint32_t kOffSFClip   = 0x0180;  /* SF_CLIP_VIEWPORT（64B 对齐） */
 constexpr uint32_t kOffTextures = 0x0200;  /* 最多 32 × 64B sampled RENDER_SURFACE_STATE */
-constexpr uint32_t kOffSamplers = 0x0a00;  /* SAMPLER_STATE 表基址（32B 对齐） */
+constexpr uint32_t kOffSamplers = 0x0a00;  /* PS SAMPLER_STATE 表基址（32B 对齐） */
+constexpr uint32_t kOffVSSamplers = 0x0b00; /* VS SAMPLER_STATE 表基址（32B 对齐） */
 constexpr uint32_t kSamplerEntryBytes = GFX125_SAMPLER_STATE_length * sizeof(uint32_t);
 constexpr uint32_t kOffBorderColors = 0x0c00; /* 16 × 64B border color state */
 constexpr uint32_t kOffVSConstants = 0x1000;  /* 16 × 64B VS constant surface state */
@@ -65,8 +66,10 @@ constexpr uint32_t kOffSurface1 = 0x1A40;     /* RT1..RT7 RENDER_SURFACE_STATE�
 static_assert(kOffBlend + 4 + GFX125_BLEND_STATE_ENTRY_length * 4 * NX_MAX_COLOR_TARGETS <= kOffColorCalc,
               "blend state entries overflow kOffColorCalc");
 static_assert(kOffTextures + 64 * 32 <= kOffSamplers, "texture surface table overflow");
-static_assert(kOffSamplers + kSamplerEntryBytes * NX_MAX_RENDER_SAMPLERS <= kOffBorderColors,
-              "sampler table overflow");
+static_assert(kOffSamplers + kSamplerEntryBytes * NX_MAX_RENDER_SAMPLERS <= kOffVSSamplers,
+              "PS sampler table overflow");
+static_assert(kOffVSSamplers + kSamplerEntryBytes * NX_MAX_RENDER_SAMPLERS <= kOffBorderColors,
+              "VS sampler table overflow");
 
 static_assert(kOffSamplers % 32 == 0, "sampler state table not 32B aligned");
 static_assert(kOffBorderColors % 64 == 0, "border color table not 64B aligned");
@@ -253,23 +256,32 @@ int nx_pack_emit(nx_cmd_buf *c, size_t length, const T &st, Pack pack)
 
 int nx_pipe_control(nx_cmd_buf *c, bool cs_stall, bool hdc, bool rt, bool depth,
                     bool untyped, bool state_inv, bool const_inv, bool tex_inv,
-                    bool inst_inv, bool vf_inv = false, bool dc_flush = true)
+                    bool inst_inv, bool vf_inv = false, bool dc_flush = true,
+                    uint64_t post_sync_addr = 0)
 {
     const bool any_flush = hdc || rt || depth || untyped;
     const bool any_inv = state_inv || const_inv || tex_inv || inst_inv || vf_inv;
     if (any_flush && any_inv) {
         /* Intel PRM / Mesa ANV: flush 是流水化的，invalidate 立刻在 Top-of-Pipe 生效；
          * 两者放在同一条 PIPE_CONTROL 里会提前失效 texture/state cache。先发 CS stall +
-         * 写缓存 flush，再单独发 invalidate。不改动 PostSync/DepthStall。 */
+         * 写缓存 flush，再单独发 invalidate。 */
         struct GFX125_PIPE_CONTROL fl = { GFX125_PIPE_CONTROL_header };
         fl.CommandStreamerStallEnable = true;
         fl.HDCPipelineFlushEnable = hdc;
         fl.RenderTargetCacheFlushEnable = rt;
         fl.DepthCacheFlushEnable = depth;
+        fl.DepthStallEnable = depth;
         fl.UntypedDataPortCacheFlushEnable = untyped;
         fl.DCFlushEnable = dc_flush;
         fl.TileCacheFlushEnable = (rt || depth);
-        fl.PostSyncOperation = NoWrite;
+        if (post_sync_addr) {
+            fl.PostSyncOperation = WriteImmediateData;
+            fl.DestinationAddressType = DAT_PPGTT;
+            fl.Address = post_sync_addr;
+            fl.ImmediateData = 0;
+        } else {
+            fl.PostSyncOperation = NoWrite;
+        }
         int ret = nx_pack_emit(c, GFX125_PIPE_CONTROL_length, fl, GFX125_PIPE_CONTROL_pack);
         if (ret) return ret;
 
@@ -288,14 +300,26 @@ int nx_pipe_control(nx_cmd_buf *c, bool cs_stall, bool hdc, bool rt, bool depth,
     pc.HDCPipelineFlushEnable = hdc;
     pc.RenderTargetCacheFlushEnable = rt;
     pc.DepthCacheFlushEnable = depth;
+    pc.DepthStallEnable = depth;
     pc.UntypedDataPortCacheFlushEnable = untyped;
+    if (any_flush) {
+        pc.DCFlushEnable = dc_flush;
+        pc.TileCacheFlushEnable = (rt || depth);
+    }
     pc.StateCacheInvalidationEnable = state_inv;
     pc.ConstantCacheInvalidationEnable = const_inv;
     pc.TextureCacheInvalidationEnable = tex_inv;
     pc.InstructionCacheInvalidateEnable = inst_inv;
     pc.VFCacheInvalidationEnable = vf_inv;
     pc.L3ReadOnlyCacheInvalidationEnable = vf_inv;
-    pc.PostSyncOperation = NoWrite;
+    if (post_sync_addr) {
+        pc.PostSyncOperation = WriteImmediateData;
+        pc.DestinationAddressType = DAT_PPGTT;
+        pc.Address = post_sync_addr;
+        pc.ImmediateData = 0;
+    } else {
+        pc.PostSyncOperation = NoWrite;
+    }
     return nx_pack_emit(c, GFX125_PIPE_CONTROL_length, pc, GFX125_PIPE_CONTROL_pack);
 }
 
@@ -328,6 +352,16 @@ enum isl_format nx_render_isl_format(uint32_t format)
     case NX_CMD_FMT_A8_UNORM: return ISL_FORMAT_A8_UNORM;
     case NX_CMD_FMT_RGBA16_UNORM: return ISL_FORMAT_R16G16B16A16_UNORM;
     case NX_CMD_FMT_RGB10A2: return ISL_FORMAT_R10G10B10A2_UNORM;
+    case NX_CMD_FMT_R32_SINT: return ISL_FORMAT_R32_SINT;
+    case NX_CMD_FMT_R16_SINT: return ISL_FORMAT_R16_SINT;
+    case NX_CMD_FMT_RG8_SINT: return ISL_FORMAT_R8G8_SINT;
+    case NX_CMD_FMT_RG16_SINT: return ISL_FORMAT_R16G16_SINT;
+    case NX_CMD_FMT_RG32_UINT: return ISL_FORMAT_R32G32_UINT;
+    case NX_CMD_FMT_RG32_SINT: return ISL_FORMAT_R32G32_SINT;
+    case NX_CMD_FMT_RGBA8_SINT: return ISL_FORMAT_R8G8B8A8_SINT;
+    case NX_CMD_FMT_RGBA16_SINT: return ISL_FORMAT_R16G16B16A16_SINT;
+    case NX_CMD_FMT_RGBA32_UINT: return ISL_FORMAT_R32G32B32A32_UINT;
+    case NX_CMD_FMT_RGBA32_SINT: return ISL_FORMAT_R32G32B32A32_SINT;
     default: return ISL_FORMAT_UNSUPPORTED;
     }
 }
@@ -404,6 +438,101 @@ extern "C" int nx_cmd_volume_layout(uint32_t pci_device, uint32_t format,
     return 0;
 }
 
+extern "C" int nx_cmd_cube_layout(uint32_t pci_device, uint32_t format,
+                                  uint32_t width, uint32_t levels,
+                                  size_t *total_size, nx_cmd_texture_level *levels_out,
+                                  uint32_t max_levels, size_t *slice_pitch)
+{
+    if (!pci_device || !width || !levels || !total_size || !levels_out || !slice_pitch ||
+        levels > max_levels)
+        return -EINVAL;
+    const NxRenderDev &dev = nx_render_dev(pci_device);
+    if (!dev.ok)
+        return -ENODEV;
+    enum isl_format fmt = nx_render_isl_format(format);
+    if (fmt == ISL_FORMAT_UNSUPPORTED)
+        return -ENOTSUP;
+    struct isl_surf_init_info init{};
+    init.dim = ISL_SURF_DIM_2D;
+    init.format = fmt;
+    init.width = width;
+    init.height = width;
+    init.depth = 1;
+    init.levels = levels;
+    init.array_len = 6;
+    init.samples = 1;
+    init.usage = ISL_SURF_USAGE_TEXTURE_BIT | ISL_SURF_USAGE_CUBE_BIT;
+    init.tiling_flags = ISL_TILING_LINEAR_BIT;
+    struct isl_surf surf{};
+    if (!isl_surf_init_s(&dev.isl, &surf, &init))
+        return -ENOTSUP;
+    const struct isl_format_layout *fmtl = isl_format_get_layout(fmt);
+    const uint32_t bpp = fmtl->bpb / 8;
+    if (!bpp)
+        return -ENOTSUP;
+    for (uint32_t level = 0; level < levels; level++) {
+        uint32_t x = 0, y = 0, z = 0, a = 0;
+        isl_surf_get_image_offset_sa(&surf, level, 0, 0, &x, &y, &z, &a);
+        nx_cmd_texture_level &lv = levels_out[level];
+        lv.offset = (uint64_t)y * surf.row_pitch_B + (uint64_t)x * bpp;
+        lv.width = u_minify(width, level);
+        lv.height = u_minify(width, level);
+        lv.pitch = surf.row_pitch_B;
+    }
+    *total_size = (size_t)surf.size_B;
+    *slice_pitch = (size_t)isl_surf_get_array_pitch_sa_rows(&surf) * surf.row_pitch_B;
+    return 0;
+}
+
+extern "C" int nx_cmd_2d_array_layout(uint32_t pci_device, uint32_t format,
+                                      uint32_t width, uint32_t height,
+                                      uint32_t levels, uint32_t array_len,
+                                      size_t *total_size, nx_cmd_texture_level *levels_out,
+                                      uint32_t max_levels, size_t *slice_pitch)
+{
+    if (!pci_device || !width || !height || !levels || !array_len ||
+        !total_size || !levels_out || !slice_pitch || levels > max_levels)
+        return -EINVAL;
+    const NxRenderDev &dev = nx_render_dev(pci_device);
+    if (!dev.ok)
+        return -ENODEV;
+    enum isl_format fmt = nx_render_isl_format(format);
+    if (fmt == ISL_FORMAT_UNSUPPORTED)
+        return -ENOTSUP;
+    struct isl_surf_init_info init{};
+    init.dim = ISL_SURF_DIM_2D;
+    init.format = fmt;
+    init.width = width;
+    init.height = height;
+    init.depth = 1;
+    init.levels = levels;
+    init.array_len = array_len;
+    init.samples = 1;
+    init.usage = ISL_SURF_USAGE_TEXTURE_BIT;
+    if (array_len >= 6 && width == height)
+        init.usage |= ISL_SURF_USAGE_CUBE_BIT;
+    init.tiling_flags = ISL_TILING_LINEAR_BIT;
+    struct isl_surf surf{};
+    if (!isl_surf_init_s(&dev.isl, &surf, &init))
+        return -ENOTSUP;
+    const struct isl_format_layout *fmtl = isl_format_get_layout(fmt);
+    const uint32_t bpp = fmtl->bpb / 8;
+    if (!bpp)
+        return -ENOTSUP;
+    for (uint32_t level = 0; level < levels; level++) {
+        uint32_t x = 0, y = 0, z = 0, a = 0;
+        isl_surf_get_image_offset_sa(&surf, level, 0, 0, &x, &y, &z, &a);
+        nx_cmd_texture_level &lv = levels_out[level];
+        lv.offset = (uint64_t)y * surf.row_pitch_B + (uint64_t)x * bpp;
+        lv.width = u_minify(width, level);
+        lv.height = u_minify(height, level);
+        lv.pitch = surf.row_pitch_B;
+    }
+    *total_size = (size_t)surf.size_B;
+    *slice_pitch = (size_t)isl_surf_get_array_pitch_sa_rows(&surf) * surf.row_pitch_B;
+    return 0;
+}
+
 extern "C" int nx_cmd_tile4_layout(uint32_t pci_device, uint32_t format,
                                    uint32_t width, uint32_t height,
                                    size_t *total_size, uint32_t *pitch)
@@ -446,12 +575,39 @@ bool nx_fill_surface_state(const NxRenderDev &dev, uint8_t *state,
     if (fmt == ISL_FORMAT_UNSUPPORTED)
         return false;
     const bool is_rt = (usage & ISL_SURF_USAGE_RENDER_TARGET_BIT) != 0;
+    if (rt->is_buffer) {
+        if (is_rt)
+            return false;
+        const uint32_t stride_B = isl_format_get_layout(fmt)->bpb / 8u;
+        if (!stride_B)
+            return false;
+        uint64_t address = 0;
+        if (__builtin_add_overflow(rt->addr, rt->offset, &address))
+            return false;
+        const uint64_t size_B = rt->pitch ? (uint64_t)rt->pitch : ((uint64_t)rt->width * stride_B);
+        if (!size_B)
+            return false;
+        struct isl_buffer_fill_state_info binfo{};
+        binfo.address = address;
+        binfo.size_B = size_B;
+        binfo.mocs = mocs;
+        binfo.format = fmt;
+        binfo.stride_B = stride_B;
+        binfo.usage = ISL_SURF_USAGE_TEXTURE_BIT;
+        binfo.swizzle = ISL_SWIZZLE_IDENTITY;
+        dev.isl.buffer_fill_state_s(&dev.isl, state, &binfo);
+        return true;
+    }
     if (is_rt) {
         /* 整数格式一般不做 RT；RG16_UINT 是 WindowServer 登录特效（brim 管线）的目标格式。 */
         switch (rt->format) {
         case NX_CMD_FMT_R8_UINT: case NX_CMD_FMT_R8_SINT: case NX_CMD_FMT_RG8_UINT:
         case NX_CMD_FMT_R16_UINT: case NX_CMD_FMT_RGBA16_UINT:
         case NX_CMD_FMT_RGBA8_UINT: case NX_CMD_FMT_R32_UINT:
+        case NX_CMD_FMT_R32_SINT: case NX_CMD_FMT_R16_SINT: case NX_CMD_FMT_RG8_SINT:
+        case NX_CMD_FMT_RG16_SINT: case NX_CMD_FMT_RG32_UINT: case NX_CMD_FMT_RG32_SINT:
+        case NX_CMD_FMT_RGBA8_SINT: case NX_CMD_FMT_RGBA16_SINT:
+        case NX_CMD_FMT_RGBA32_UINT: case NX_CMD_FMT_RGBA32_SINT:
             return false;
         default:
             break;
@@ -462,7 +618,7 @@ bool nx_fill_surface_state(const NxRenderDev &dev, uint8_t *state,
     const bool is_1d = rt->dim_1d != 0;
     if (is_1d && rt->height != 1)
         return false;
-    const uint32_t array_len = rt->array_len ? rt->array_len : 1u;
+    const uint32_t array_len = rt->is_cube ? 6u : (rt->array_len ? rt->array_len : 1u);
     const uint32_t levels = rt->levels ? rt->levels : 1u;
     if (is_rt && levels > 1 && (rt->dim_1d || array_len > 1))
         return false;
@@ -486,7 +642,7 @@ bool nx_fill_surface_state(const NxRenderDev &dev, uint8_t *state,
     /* ISL 的 GFX9_1D 布局自行计算行距（128B 对齐），SurfacePitch 被忽略。 */
     if (!is_1d && rt->pitch)
         init.row_pitch_B = rt->pitch;
-    init.usage = usage;
+    init.usage = usage | (rt->is_cube ? ISL_SURF_USAGE_CUBE_BIT : 0);
     init.tiling_flags = (samples > 1u) ? ISL_TILING_64_BIT
                       : (rt->tiled ? ISL_TILING_4_BIT : ISL_TILING_LINEAR_BIT);
 
@@ -501,7 +657,7 @@ bool nx_fill_surface_state(const NxRenderDev &dev, uint8_t *state,
         return false;
 
     struct isl_view view{};
-    view.usage = usage;
+    view.usage = usage | (rt->is_cube ? ISL_SURF_USAGE_CUBE_BIT : 0);
     view.format = fmt;
     /* RT 只渲染 level 0（MIPCountLOD = base_level）；采样视图可访问全部 mip 级。 */
     view.base_level = 0;
@@ -584,7 +740,8 @@ int nx_fill_constant_surfaces(const NxRenderDev &dev, uint8_t *state, uint32_t s
 }
 
 int nx_fill_sampler_states(uint8_t *state, uint32_t slice_off,
-                           const nx_cmd_sampler *samplers, unsigned *sampler_slots)
+                           const nx_cmd_sampler *samplers, unsigned *sampler_slots,
+                           uint32_t sampler_table_off = kOffSamplers)
 {
     unsigned max_slot = 0;
     bool any = false;
@@ -596,6 +753,7 @@ int nx_fill_sampler_states(uint8_t *state, uint32_t slice_off,
             cfg.address_w >= NX_ADDR_COUNT || cfg.mip_filter > 2 ||
             cfg.border_color > NX_BORDER_OPAQUE_WHITE ||
             cfg.max_anisotropy < 1 || cfg.max_anisotropy > 16 ||
+            cfg.compare_func > 7 ||
             !(cfg.lod_min >= 0.0f) || !(cfg.lod_max >= cfg.lod_min) ||
             !(cfg.lod_bias >= -16.0f) || !(cfg.lod_bias <= 15.996f))
             return nx_render_einval(__LINE__, "sampler_cfg");
@@ -641,7 +799,19 @@ int nx_fill_sampler_states(uint8_t *state, uint32_t slice_off,
         s.MaxLOD = std::min(std::max(cfg.lod_max, 0.0f), 14.0f);
         s.LODClampMagnificationMode = MIPNONE;
         s.CubeSurfaceControlMode = OVERRIDE;
-        s.ShadowFunction = PREFILTEROP_ALWAYS;
+        /* 对齐 Mesa iris_state.c translate_shadow_func：硬件按 0 if (texel <op> ref) 判定，
+         * 与 Metal/GL/VK (1 if ref <op> texel) 需同时翻转与取反。 */
+        constexpr uint32_t kShadowOps[8] = {
+            PREFILTEROP_ALWAYS,   /* 0: Never */
+            PREFILTEROP_LEQUAL,   /* 1: Less */
+            PREFILTEROP_NOTEQUAL, /* 2: Equal */
+            PREFILTEROP_LESS,     /* 3: LessEqual */
+            PREFILTEROP_GEQUAL,   /* 4: Greater */
+            PREFILTEROP_EQUAL,    /* 5: NotEqual */
+            PREFILTEROP_GREATER,  /* 6: GreaterEqual */
+            PREFILTEROP_NEVER,    /* 7: Always */
+        };
+        s.ShadowFunction = kShadowOps[cfg.compare_func];
         s.ReductionTypeEnable = false;
         s.ReductionType = STD_FILTER;
         s.NonnormalizedCoordinateEnable = cfg.normalized ? 0u : 1u;
@@ -667,7 +837,7 @@ int nx_fill_sampler_states(uint8_t *state, uint32_t slice_off,
             memset(state + border_off + sizeof(border_rgba), 0, 64 - sizeof(border_rgba));
             s.BorderColorPointer = slice_off + border_off;
         }
-        GFX125_SAMPLER_STATE_pack(nullptr, state + kOffSamplers + kSamplerEntryBytes * slot, &s);
+        GFX125_SAMPLER_STATE_pack(nullptr, state + sampler_table_off + kSamplerEntryBytes * slot, &s);
         if (!any || slot > max_slot)
             max_slot = slot;
         any = true;
@@ -694,7 +864,7 @@ int nx_emit_vertex_elements(nx_cmd_buf *c, const nx_cmd_draw_3d *draw, uint32_t 
         GFX125_3DSTATE_VERTEX_BUFFERS_pack(nullptr, vb_dw, &vb);
         for (unsigned bi = 0; bi < vb_count; bi++) {
             const nx_cmd_vertex_buffer &buffer = buffers[bi];
-            if (!buffer.addr || !buffer.stride || buffer.stride > 4095)
+            if (!buffer.addr || buffer.stride > 4095)
                 return nx_render_einval(__LINE__, "vb_desc");
             struct GFX125_VERTEX_BUFFER_STATE st{};
             st.BufferPitch = buffer.stride;
@@ -720,13 +890,60 @@ int nx_emit_vertex_elements(nx_cmd_buf *c, const nx_cmd_draw_3d *draw, uint32_t 
     ve.DWordLength = 2 * elements - 1;
     GFX125_3DSTATE_VERTEX_ELEMENTS_pack(nullptr, ve_dw, &ve);
     constexpr struct { enum isl_format format; unsigned size, components; bool is_int; } formats[] = {
-        { ISL_FORMAT_R32_FLOAT, 4, 1, false },
-        { ISL_FORMAT_R32G32_FLOAT, 8, 2, false },
-        { ISL_FORMAT_R32G32B32_FLOAT, 12, 3, false },
-        { ISL_FORMAT_R32G32B32A32_FLOAT, 16, 4, false },
-        { ISL_FORMAT_R8G8B8A8_UNORM, 4, 4, false },
-        { ISL_FORMAT_R16G16_UINT, 4, 2, true },
+        { ISL_FORMAT_R32_FLOAT,            4, 1, false }, /* NX_VERTEX_FLOAT1 */
+        { ISL_FORMAT_R32G32_FLOAT,         8, 2, false }, /* NX_VERTEX_FLOAT2 */
+        { ISL_FORMAT_R32G32B32_FLOAT,     12, 3, false }, /* NX_VERTEX_FLOAT3 */
+        { ISL_FORMAT_R32G32B32A32_FLOAT,  16, 4, false }, /* NX_VERTEX_FLOAT4 */
+        { ISL_FORMAT_R8G8B8A8_UNORM,       4, 4, false }, /* NX_VERTEX_UCHAR4_NORMALIZED */
+        { ISL_FORMAT_R16G16_UINT,          4, 2, true  }, /* NX_VERTEX_USHORT2 */
+        { ISL_FORMAT_R8_UINT,              1, 1, true  }, /* NX_VERTEX_UCHAR1 */
+        { ISL_FORMAT_R8G8_UINT,            2, 2, true  }, /* NX_VERTEX_UCHAR2 */
+        { ISL_FORMAT_R8G8B8_UINT,          3, 3, true  }, /* NX_VERTEX_UCHAR3 */
+        { ISL_FORMAT_R8G8B8A8_UINT,        4, 4, true  }, /* NX_VERTEX_UCHAR4 */
+        { ISL_FORMAT_R8_SINT,              1, 1, true  }, /* NX_VERTEX_CHAR1 */
+        { ISL_FORMAT_R8G8_SINT,            2, 2, true  }, /* NX_VERTEX_CHAR2 */
+        { ISL_FORMAT_R8G8B8_SINT,          3, 3, true  }, /* NX_VERTEX_CHAR3 */
+        { ISL_FORMAT_R8G8B8A8_SINT,        4, 4, true  }, /* NX_VERTEX_CHAR4 */
+        { ISL_FORMAT_R8_UNORM,             1, 1, false }, /* NX_VERTEX_UCHAR1_NORMALIZED */
+        { ISL_FORMAT_R8G8_UNORM,           2, 2, false }, /* NX_VERTEX_UCHAR2_NORMALIZED */
+        { ISL_FORMAT_R8G8B8_UNORM,         3, 3, false }, /* NX_VERTEX_UCHAR3_NORMALIZED */
+        { ISL_FORMAT_R8_SNORM,             1, 1, false }, /* NX_VERTEX_CHAR1_NORMALIZED */
+        { ISL_FORMAT_R8G8_SNORM,           2, 2, false }, /* NX_VERTEX_CHAR2_NORMALIZED */
+        { ISL_FORMAT_R8G8B8_SNORM,         3, 3, false }, /* NX_VERTEX_CHAR3_NORMALIZED */
+        { ISL_FORMAT_R8G8B8A8_SNORM,       4, 4, false }, /* NX_VERTEX_CHAR4_NORMALIZED */
+        { ISL_FORMAT_B8G8R8A8_UNORM,       4, 4, false }, /* NX_VERTEX_UCHAR4_NORMALIZED_BGRA */
+        { ISL_FORMAT_R16_UINT,             2, 1, true  }, /* NX_VERTEX_USHORT1 */
+        { ISL_FORMAT_R16G16B16_UINT,       6, 3, true  }, /* NX_VERTEX_USHORT3 */
+        { ISL_FORMAT_R16G16B16A16_UINT,    8, 4, true  }, /* NX_VERTEX_USHORT4 */
+        { ISL_FORMAT_R16_SINT,             2, 1, true  }, /* NX_VERTEX_SHORT1 */
+        { ISL_FORMAT_R16G16_SINT,          4, 2, true  }, /* NX_VERTEX_SHORT2 */
+        { ISL_FORMAT_R16G16B16_SINT,       6, 3, true  }, /* NX_VERTEX_SHORT3 */
+        { ISL_FORMAT_R16G16B16A16_SINT,    8, 4, true  }, /* NX_VERTEX_SHORT4 */
+        { ISL_FORMAT_R16_UNORM,            2, 1, false }, /* NX_VERTEX_USHORT1_NORMALIZED */
+        { ISL_FORMAT_R16G16_UNORM,         4, 2, false }, /* NX_VERTEX_USHORT2_NORMALIZED */
+        { ISL_FORMAT_R16G16B16_UNORM,      6, 3, false }, /* NX_VERTEX_USHORT3_NORMALIZED */
+        { ISL_FORMAT_R16G16B16A16_UNORM,   8, 4, false }, /* NX_VERTEX_USHORT4_NORMALIZED */
+        { ISL_FORMAT_R16_SNORM,            2, 1, false }, /* NX_VERTEX_SHORT1_NORMALIZED */
+        { ISL_FORMAT_R16G16_SNORM,         4, 2, false }, /* NX_VERTEX_SHORT2_NORMALIZED */
+        { ISL_FORMAT_R16G16B16_SNORM,      6, 3, false }, /* NX_VERTEX_SHORT3_NORMALIZED */
+        { ISL_FORMAT_R16G16B16A16_SNORM,   8, 4, false }, /* NX_VERTEX_SHORT4_NORMALIZED */
+        { ISL_FORMAT_R16_FLOAT,            2, 1, false }, /* NX_VERTEX_HALF1 */
+        { ISL_FORMAT_R16G16_FLOAT,         4, 2, false }, /* NX_VERTEX_HALF2 */
+        { ISL_FORMAT_R16G16B16_FLOAT,      6, 3, false }, /* NX_VERTEX_HALF3 */
+        { ISL_FORMAT_R16G16B16A16_FLOAT,   8, 4, false }, /* NX_VERTEX_HALF4 */
+        { ISL_FORMAT_R32_SINT,             4, 1, true  }, /* NX_VERTEX_INT1 */
+        { ISL_FORMAT_R32G32_SINT,          8, 2, true  }, /* NX_VERTEX_INT2 */
+        { ISL_FORMAT_R32G32B32_SINT,      12, 3, true  }, /* NX_VERTEX_INT3 */
+        { ISL_FORMAT_R32G32B32A32_SINT,   16, 4, true  }, /* NX_VERTEX_INT4 */
+        { ISL_FORMAT_R32_UINT,             4, 1, true  }, /* NX_VERTEX_UINT1 */
+        { ISL_FORMAT_R32G32_UINT,          8, 2, true  }, /* NX_VERTEX_UINT2 */
+        { ISL_FORMAT_R32G32B32_UINT,      12, 3, true  }, /* NX_VERTEX_UINT3 */
+        { ISL_FORMAT_R32G32B32A32_UINT,   16, 4, true  }, /* NX_VERTEX_UINT4 */
+        { ISL_FORMAT_R10G10B10A2_SNORM,    4, 4, false }, /* NX_VERTEX_INT1010102_NORMALIZED */
+        { ISL_FORMAT_R10G10B10A2_UNORM,    4, 4, false }, /* NX_VERTEX_UINT1010102_NORMALIZED */
+        { ISL_FORMAT_R11G11B10_FLOAT,      4, 3, false }, /* NX_VERTEX_FLOAT_RG11B10 */
     };
+    static_assert(sizeof(formats) / sizeof(*formats) == NX_VERTEX_FORMAT_COUNT - NX_VERTEX_FLOAT1);
     for (unsigned i = 0; i < elements; i++) {
         struct GFX125_VERTEX_ELEMENT_STATE elem{};
         elem.Valid = true;
@@ -737,20 +954,23 @@ int nx_emit_vertex_elements(nx_cmd_buf *c, const nx_cmd_draw_3d *draw, uint32_t 
         elem.Component3Control = VFCOMP_STORE_0;
         if (i < count) {
             const nx_cmd_vertex_attribute &attr = draw->attributes[i];
-            if (attr.format < NX_VERTEX_FLOAT1 || attr.format > NX_VERTEX_USHORT2 ||
+            if (attr.format < NX_VERTEX_FLOAT1 || attr.format >= NX_VERTEX_FORMAT_COUNT ||
                 attr.vb_index >= vb_count)
                 return nx_render_einval(__LINE__, "ve_fmt_or_vb");
             const nx_cmd_vertex_buffer &buffer = buffers[attr.vb_index];
             const auto &format = formats[attr.format - NX_VERTEX_FLOAT1];
             const uint64_t end = (uint64_t)attr.offset + format.size;
-            /* Indexed VF uses the actual index plus base vertex and the programmed VB bound. */
-            const uint64_t last = buffer.step_rate > 0
-                ? (draw->instance_count
-                    ? ((uint64_t)draw->base_instance + draw->instance_count - 1) / buffer.step_rate
-                    : 0)
-                : (draw->indices.index_size ? 0 :
-                    (draw->vertex_count ? (uint64_t)draw->first_vertex + draw->vertex_count - 1 : 0));
-            if (attr.offset > 2047 || end > buffer.stride ||
+            /* Indexed VF uses the actual index plus base vertex and the programmed VB bound.
+             * stride == 0 表示常量步进（MTLVertexStepFunctionConstant，BufferPitch=0 恒读元素 0）。 */
+            const uint64_t last = buffer.stride == 0 ? 0
+                : (buffer.step_rate > 0
+                    ? (draw->instance_count
+                        ? ((uint64_t)draw->base_instance + draw->instance_count - 1) / buffer.step_rate
+                        : 0)
+                    : (draw->indices.index_size ? 0 :
+                        (draw->vertex_count ? (uint64_t)draw->first_vertex + draw->vertex_count - 1 : 0)));
+            if (attr.offset > 2047 ||
+                (buffer.stride > 0 && end > buffer.stride) ||
                 last * buffer.stride + end > buffer.size)
                 return nx_render_einval(__LINE__, "ve_bounds");
             elem.VertexBufferIndex = attr.vb_index;
@@ -850,10 +1070,14 @@ void nx_fill_sf_clip_viewport(uint8_t *dst, const nx_cmd_draw_3d *d)
     vp.XMaxClipGuardband = 1.0f;
     vp.YMinClipGuardband = -1.0f;
     vp.YMaxClipGuardband = 1.0f;
-    const float x0 = std::max(0.0f, x);
-    const float x1 = std::min((float)d->rt.width, x + w);
-    const float y0 = std::max(0.0f, y);
-    const float y1 = std::min((float)d->rt.height, y + h);
+    const float xlo = std::min(x, x + w);
+    const float xhi = std::max(x, x + w);
+    const float ylo = std::min(y, y + h);
+    const float yhi = std::max(y, y + h);
+    const float x0 = std::max(0.0f, xlo);
+    const float x1 = std::min((float)d->rt.width, xhi);
+    const float y0 = std::max(0.0f, ylo);
+    const float y1 = std::min((float)d->rt.height, yhi);
     vp.XMinViewPort = x0;
     vp.XMaxViewPort = std::max(x0, x1 - 1.0f);
     vp.YMinViewPort = y0;
@@ -924,6 +1148,115 @@ static enum GFX125_3D_Stencil_Operation nx_hw_stencil_op(enum nx_cmd_stencil_op 
     return (unsigned)op < NX_STENCIL_OP_COUNT ? map[op] : STENCILOP_KEEP;
 }
 
+static int nx_emit_draw_prim_and_flush(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
+{
+    int ret = 0;
+    const nx_cmd_index_buffer &indices = d->indices;
+    /* ---- 3DPRIMITIVE_EXTENDED ----
+     * On GFX11+ (including Xe-LPG 12.70), ANV unconditionally emits 3DPRIMITIVE_EXTENDED
+     * with ExtendedParametersPresent=true. Emitting plain 3DPRIMITIVE leaves VF's persistent
+     * ExtendedParameter0/1 registers holding the previous indexed draw's base_vertex/base_instance,
+     * corrupting subsequent non-indexed [[vertex_id]] draws (e.g. nx_clear_vs / clearVS / blitVS). */
+    if (d->indirect_addr) {
+        auto emit_lrm = [&](uint32_t reg, uint64_t addr) -> int {
+            struct GFX125_MI_LOAD_REGISTER_MEM lrm = { GFX125_MI_LOAD_REGISTER_MEM_header };
+            lrm.RegisterAddress = reg;
+            lrm.MemoryAddress = addr;
+            return nx_pack_emit(c, GFX125_MI_LOAD_REGISTER_MEM_length, lrm,
+                                GFX125_MI_LOAD_REGISTER_MEM_pack);
+        };
+        auto emit_lri = [&](uint32_t reg, uint32_t val) -> int {
+            struct GFX125_MI_LOAD_REGISTER_IMM lri = { GFX125_MI_LOAD_REGISTER_IMM_header };
+            lri.RegisterOffset = reg;
+            lri.DataDWord = val;
+            return nx_pack_emit(c, GFX125_MI_LOAD_REGISTER_IMM_length, lri,
+                                GFX125_MI_LOAD_REGISTER_IMM_pack);
+        };
+        constexpr uint32_t kRegStartVertex   = 0x2430u;
+        constexpr uint32_t kRegVertexCount   = 0x2434u;
+        constexpr uint32_t kRegInstanceCount = 0x2438u;
+        constexpr uint32_t kRegStartInstance = 0x243Cu;
+        constexpr uint32_t kRegBaseVertex    = 0x2440u;
+        constexpr uint32_t kRegXP0           = 0x2690u;
+        constexpr uint32_t kRegXP1           = 0x2694u;
+        constexpr uint32_t kRegXP2           = 0x2698u;
+        const uint64_t base = d->indirect_addr;
+        if (indices.index_size) {
+            /* MTLDrawIndexedPrimitivesIndirectArguments:
+             * { indexCount(+0), instanceCount(+4), indexStart(+8), baseVertex(+12), baseInstance(+16) } */
+            if ((ret = emit_lrm(kRegVertexCount,   base + 0u))  != 0) return ret;
+            if ((ret = emit_lrm(kRegInstanceCount, base + 4u))  != 0) return ret;
+            if ((ret = emit_lrm(kRegStartVertex,   base + 8u))  != 0) return ret;
+            if ((ret = emit_lrm(kRegBaseVertex,    base + 12u)) != 0) return ret;
+            if ((ret = emit_lrm(kRegStartInstance, base + 16u)) != 0) return ret;
+            if ((ret = emit_lrm(kRegXP0,           base + 12u)) != 0) return ret;
+            if ((ret = emit_lrm(kRegXP1,           base + 16u)) != 0) return ret;
+            if ((ret = emit_lri(kRegXP2,           0u))         != 0) return ret;
+        } else {
+            /* MTLDrawPrimitivesIndirectArguments:
+             * { vertexCount(+0), instanceCount(+4), vertexStart(+8), baseInstance(+12) } */
+            if ((ret = emit_lrm(kRegVertexCount,   base + 0u))  != 0) return ret;
+            if ((ret = emit_lrm(kRegInstanceCount, base + 4u))  != 0) return ret;
+            if ((ret = emit_lrm(kRegStartVertex,   base + 8u))  != 0) return ret;
+            if ((ret = emit_lri(kRegBaseVertex,    0u))         != 0) return ret;
+            if ((ret = emit_lrm(kRegStartInstance, base + 12u)) != 0) return ret;
+            if ((ret = emit_lrm(kRegXP0,           base + 8u))  != 0) return ret;
+            if ((ret = emit_lrm(kRegXP1,           base + 12u)) != 0) return ret;
+            if ((ret = emit_lri(kRegXP2,           0u))         != 0) return ret;
+        }
+        struct GFX125_3DPRIMITIVE_EXTENDED prim = { GFX125_3DPRIMITIVE_EXTENDED_header };
+        prim.IndirectParameterEnable = true;
+        prim.ExtendedParametersPresent = true;
+        prim.PrimitiveTopologyType = d->topology
+            ? (enum GFX125_3D_Prim_Topo_Type)d->topology
+            : (enum GFX125_3D_Prim_Topo_Type)_3DPRIM_TRILIST;
+        prim.VertexAccessType = indices.index_size ? RANDOM : SEQUENTIAL;
+        ret = nx_pack_emit(c, GFX125_3DPRIMITIVE_EXTENDED_length, prim, GFX125_3DPRIMITIVE_EXTENDED_pack);
+        if (ret) return ret;
+    } else {
+        struct GFX125_3DPRIMITIVE_EXTENDED prim = { GFX125_3DPRIMITIVE_EXTENDED_header };
+        prim.ExtendedParametersPresent = true;
+        prim.PrimitiveTopologyType = d->topology
+            ? (enum GFX125_3D_Prim_Topo_Type)d->topology
+            : (enum GFX125_3D_Prim_Topo_Type)_3DPRIM_TRILIST;
+        prim.VertexAccessType = indices.index_size ? RANDOM : SEQUENTIAL;
+        prim.VertexCountPerInstance = d->vertex_count;
+        prim.StartVertexLocation = d->first_vertex;
+        prim.InstanceCount = d->instance_count ? d->instance_count : 1;
+        prim.StartInstanceLocation = d->base_instance;
+        prim.BaseVertexLocation = indices.index_size ? indices.base_vertex : 0;
+        prim.ExtendedParameter0 = indices.index_size ? (uint32_t)indices.base_vertex : d->first_vertex;
+        prim.ExtendedParameter1 = d->base_instance;
+        prim.ExtendedParameter2 = 0;
+        ret = nx_pack_emit(c, GFX125_3DPRIMITIVE_EXTENDED_length, prim, GFX125_3DPRIMITIVE_EXTENDED_pack);
+        if (ret) return ret;
+    }
+
+    /* 尾部刷新：批内非末尾 draw 且下一笔不采样本目标时跳过 stall；
+     * 下一笔需要采样目标时仅刷 RT/depth/HDC/untyped 并失效 texture cache；
+     * 完整 DC/Tile/LLC/L3Fabric flush 由批末尾 nx_cmd_render_end 统一发出。 */
+    if (d->batch_flags & NX_CMD_DRAW_NO_END_STALL) {
+        ret = 0;
+    } else if (d->batch_flags & NX_CMD_DRAW_COLOR_ONLY_FLUSH) {
+        ret = nx_cmd_render_color_flush(c);
+    } else if (d->batch_flags & NX_CMD_DRAW_NO_FABRIC_FLUSH) {
+        ret = nx_pipe_control(c, true, true, true, true, true, false, false, true, false);
+    } else {
+        struct GFX125_PIPE_CONTROL pc = { GFX125_PIPE_CONTROL_header };
+        pc.CommandStreamerStallEnable = true;
+        pc.HDCPipelineFlushEnable = true;
+        pc.RenderTargetCacheFlushEnable = true;
+        pc.DepthCacheFlushEnable = true;
+        pc.DepthStallEnable = true;
+        pc.UntypedDataPortCacheFlushEnable = true;
+        pc.DCFlushEnable = true;
+        pc.TileCacheFlushEnable = true;
+        pc.PostSyncOperation = NoWrite;
+        ret = nx_pack_emit(c, GFX125_PIPE_CONTROL_length, pc, GFX125_PIPE_CONTROL_pack);
+    }
+    return ret;
+}
+
 extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
 {
     g_nx_render_err[0] = '\0';
@@ -933,13 +1266,16 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
     if (!d->rt.addr || !d->rt.width || !d->rt.height || !d->rt.pitch ||
         !d->rt.width || !d->rt.height)
         return -EINVAL;
-    if (!d->width || !d->height || !d->vertex_count)
+    if (!d->width || !d->height || (!d->indirect_addr && !d->vertex_count))
+        return -EINVAL;
+    if (d->indirect_addr && (d->indirect_addr & 3ull) != 0)
         return -EINVAL;
     const nx_cmd_index_buffer &indices = d->indices;
     if (indices.index_size &&
         ((indices.index_size != 2 && indices.index_size != 4) ||
          !indices.addr || (indices.addr % indices.index_size) ||
-         (uint64_t)d->vertex_count * indices.index_size > indices.size))
+         (!d->indirect_addr && (uint64_t)d->vertex_count * indices.index_size > indices.size) ||
+         (d->indirect_addr && !indices.size)))
         return -EINVAL;
     const nx_cmd_blend &config = d->blend;
     if (config.disable_mask > 0xf ||
@@ -958,6 +1294,35 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
         return nx_render_einval(__LINE__, "rt_align");
     if (!d->pipe.vs.max_threads_minus1 || !d->pipe.ps.max_threads_per_psd_minus1)
         return nx_render_einval(__LINE__, "max_threads");
+    if (d->batch_flags & NX_CMD_DRAW_REUSE_STATE) {
+        /* 遵守 8086:7D51 批内每笔必发 3DSTATE_MULTISAMPLE + 3DSTATE_SAMPLE_MASK 不变量，
+         * 同时补发 3DSTATE_VF_TOPOLOGY（仅共 6 DW），防止拓扑切换或 MSAA 寄存器丢失引发花屏/GPU hang。 */
+        const uint32_t rt_samples = (d->rt.samples == 2u || d->rt.samples == 4u)
+            ? d->rt.samples
+            : ((d->ds.samples == 2u || d->ds.samples == 4u) ? d->ds.samples : 1u);
+        struct GFX125_3DSTATE_MULTISAMPLE ms = { GFX125_3DSTATE_MULTISAMPLE_header };
+        ms.NumberofMultisamples = rt_samples == 4u ? 2u : (rt_samples == 2u ? 1u : 0u);
+        ms.PixelLocation = CENTER;
+        int ret = nx_pack_emit(c, GFX125_3DSTATE_MULTISAMPLE_length, ms,
+                               GFX125_3DSTATE_MULTISAMPLE_pack);
+        if (ret) return ret;
+
+        struct GFX125_3DSTATE_SAMPLE_MASK sm = { GFX125_3DSTATE_SAMPLE_MASK_header };
+        sm.SampleMask = rt_samples == 4u ? 0xfu : (rt_samples == 2u ? 0x3u : 0x1u);
+        ret = nx_pack_emit(c, GFX125_3DSTATE_SAMPLE_MASK_length, sm,
+                           GFX125_3DSTATE_SAMPLE_MASK_pack);
+        if (ret) return ret;
+
+        struct GFX125_3DSTATE_VF_TOPOLOGY topo = { GFX125_3DSTATE_VF_TOPOLOGY_header };
+        topo.PrimitiveTopologyType = d->topology
+            ? (enum GFX125_3D_Prim_Topo_Type)d->topology
+            : (enum GFX125_3D_Prim_Topo_Type)_3DPRIM_TRILIST;
+        ret = nx_pack_emit(c, GFX125_3DSTATE_VF_TOPOLOGY_length, topo,
+                           GFX125_3DSTATE_VF_TOPOLOGY_pack);
+        if (ret) return ret;
+
+        return nx_emit_draw_prim_and_flush(c, d);
+    }
     const nx_cmd_depth_stencil &ds = d->ds;
     if (ds.format) {
         if (!nx_ds_format_valid(ds.format) || ds.width != d->rt.width ||
@@ -1097,9 +1462,16 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
                                        ISL_SURF_USAGE_RENDER_TARGET_BIT))
                 return -ENOTSUP;
         } else {
-            struct GFX125_RENDER_SURFACE_STATE null_ss{};
-            null_ss.SurfaceType = (enum GFX125_STATE_SURFACE_TYPE)SURFTYPE_NULL;
-            GFX125_RENDER_SURFACE_STATE_pack(nullptr, state + surf_off, &null_ss);
+            /* 使用 Mesa ISL null_fill_state_s 填充合法的 SURFTYPE_NULL（R32_UINT + TILE4 +
+             * 有效非零 MOCS + RT 尺寸）；手工清零打包会导致 MOCS=0 / LINEAR / R32G32B32A32_FLOAT，
+             * 在多 RT 着色器（如 AppleMetalOpenGLRenderer 的 8-RT texturedFragment2DFloat）
+             * 向未绑定槽发 EOT RT write 时引发 Xe-LPG 12.70 渲染管线永久挂死。 */
+            struct isl_null_fill_state_info null_info{};
+            null_info.size.width = d->rt.width;
+            null_info.size.height = d->rt.height;
+            null_info.size.depth = 1;
+            null_info.levels = 0;
+            dev.isl.null_fill_state_s(&dev.isl, state + surf_off, &null_info);
         }
         ps_table[ri] = slice_off + surf_off;
     }
@@ -1132,10 +1504,32 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
         if (ps_entries < (unsigned)bti + 1)
             ps_entries = (unsigned)bti + 1;
     }
+    uint32_t *vs_table = reinterpret_cast<uint32_t *>(state + kOffVSBindTable);
+    for (unsigned slot = 0; slot < NX_MAX_RENDER_TEXTURES; slot++) {
+        const nx_cmd_render_target &tex = d->vs_sampled_textures[slot];
+        const uint8_t bti = d->vs_texture_bti[slot];
+        if (!tex.addr) {
+            if (bti)
+                return -EINVAL;
+            continue;
+        }
+        if (!bti || bti >= 31 || vs_table[bti] != 0 || tex_surfaces >= 32)
+            return -ENOTSUP;
+        const uint32_t surface = kOffTextures + 64 * tex_surfaces++;
+        if (!nx_fill_surface_state(dev, state + surface, &tex, mocs, ISL_SURF_USAGE_TEXTURE_BIT))
+            return -ENOTSUP;
+        vs_table[bti] = slice_off + surface;
+        if (vs_entries < (unsigned)bti + 1)
+            vs_entries = (unsigned)bti + 1;
+    }
     if (ps_entries > 31 || vs_entries > 31)
         return nx_render_einval(__LINE__, "bti_entries");
     unsigned sampler_slots = 0;
-    int sampler_ret = nx_fill_sampler_states(state, slice_off, d->samplers, &sampler_slots);
+    int sampler_ret = nx_fill_sampler_states(state, slice_off, d->samplers, &sampler_slots, kOffSamplers);
+    if (sampler_ret)
+        return sampler_ret;
+    unsigned vs_sampler_slots = 0;
+    sampler_ret = nx_fill_sampler_states(state, slice_off, d->vs_samplers, &vs_sampler_slots, kOffVSSamplers);
     if (sampler_ret)
         return sampler_ret;
 
@@ -1238,6 +1632,8 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
         }
     }
     blend.IndependentAlphaBlendEnable = any_blend_enabled;
+    blend.AlphaToCoverageEnable = d->alpha_to_coverage != 0;
+    blend.AlphaToOneEnable = d->alpha_to_one != 0;
     GFX125_BLEND_STATE_pack(nullptr, state + kOffBlend, &blend);
     GFX125_BLEND_STATE_ENTRY_pack(nullptr, state + kOffBlend + 4, &entry);
     for (uint32_t ri = 1; ri < rt_count; ri++) {
@@ -1300,8 +1696,10 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
     int ret = 0;
     /* ---- 切 3D pipeline ---- */
     if (!skip_ps) {
-        /* 当前 pipeline 来自上次提交（compute 结束时是 GPGPU）：先刷 HDC/untyped + CS stall。 */
-        ret = nx_pipe_control(c, true, true, true, true, true, false, false, false, false);
+        /* 当前 pipeline 来自上次提交（compute 结束时是 GPGPU）：
+         * Wa_1606932921 (ARL-H): GPGPU 模式下禁止带 RT/Depth Cache Flush（否则固定功能时钟不唤醒可能挂死），
+         * 此处仅刷 CS stall + HDC + untyped + DC，3D RT/Depth 冲洗放到 PIPELINE_SELECT(_3D) 之后。 */
+        ret = nx_pipe_control(c, true, true, false, false, true, false, false, false, false);
         if (ret) return ret;
         struct GFX125_PIPELINE_SELECT ps = { GFX125_PIPELINE_SELECT_header };
         ps.MaskBits = 0x93;
@@ -1314,8 +1712,11 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
     }
 
     if (!skip_sba) {
-        /* ---- STATE_BASE_ADDRESS（前带 RT/HDC flush + CS stall） ---- */
-        ret = nx_pipe_control(c, true, true, true, false, false, false, false, false, false);
+        /* ---- STATE_BASE_ADDRESS（对齐 Mesa iris flush_before_state_base_change：
+         * 批内深度清屏后重设 SBA 必须带完整 RT+Depth+DepthStall+Tile+HDC+Untyped+DC +
+         * End-of-Pipe PostSync，否则 Xe-LPG 会挂死；SBA 后同时失效 Instruction Cache） ---- */
+        ret = nx_pipe_control(c, true, true, true, true, true, false, false, false, false,
+                              false, true, pool_base + slice_off + kOffScratch);
         if (ret) return ret;
         {
             struct GFX125_STATE_BASE_ADDRESS sba = { GFX125_STATE_BASE_ADDRESS_header };
@@ -1363,8 +1764,8 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
                                GFX125_STATE_BASE_ADDRESS_pack);
             if (ret) return ret;
         }
-        /* SBA 之后失效 state/constant/texture/VF/L3RO cache（每批首 draw 统一失效一次）。 */
-        ret = nx_pipe_control(c, false, false, false, false, false, true, true, true, false, true);
+        /* SBA 之后失效 state/constant/texture/instruction/VF/L3RO cache。 */
+        ret = nx_pipe_control(c, false, false, false, false, false, true, true, true, true, true);
         if (ret) return ret;
 
         /* ---- 3DSTATE_BINDING_TABLE_POOL_ALLOC（SBA 之后单独设绑定表池） ---- */
@@ -1385,9 +1786,35 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
         if (ret) return ret;
     }
 
-    /* ---- L3 分配（同一 3D 批内配置不变，仅在批首/切换 pipeline 时发射） ---- */
+    /* ---- L3 分配与 ARL-H 批首固定 3D 模式状态（同一 3D 批内配置不变，仅批首发射） ---- */
     if (!skip_ps) {
         ret = nx_emit_l3_alloc(c, dev);
+        if (ret) return ret;
+
+        /* Wa_14024015672 (INTEL_PLATFORM_ARL_H, all steppings): 禁用 RCC RHWO 优化。 */
+        struct GFX125_3DSTATE_3D_MODE mode = { GFX125_3DSTATE_3D_MODE_header };
+        mode.DX10OGLBorderModeforYCRCB = true;
+        mode.DX10OGLBorderModeforYCRCBMask = true;
+        mode.RCCRHWOOptimizationDisable = true;
+        mode.RCCRHWOOptimizationDisableMask = true;
+        ret = nx_pack_emit(c, GFX125_3DSTATE_3D_MODE_length, mode,
+                           GFX125_3DSTATE_3D_MODE_pack);
+        if (ret) return ret;
+
+        /* 对齐 Mesa iris_state.c: GFX12.5/12.7 3DSTATE_VFG 初始化（RR_FREE + ListCutIndexEnable）。 */
+        struct GFX125_3DSTATE_VFG vfg = { GFX125_3DSTATE_VFG_header };
+        vfg.DistributionMode = RR_FREE;
+        vfg.DistributionGranularity = BatchLevelGranularity;
+        vfg.ListCutIndexEnable = true;
+        vfg.ListNBatchSizeScale = 0;
+        vfg.List3BatchSizeScale = 2;
+        vfg.List2BatchSizeScale = 1;
+        vfg.List1BatchSizeScale = 2;
+        vfg.StripBatchSizeScale = 3;
+        vfg.PatchBatchSizeScale = 1;
+        vfg.PatchBatchSizeMultiplier = 31;
+        ret = nx_pack_emit(c, GFX125_3DSTATE_VFG_length, vfg,
+                           GFX125_3DSTATE_VFG_pack);
         if (ret) return ret;
     }
 
@@ -1445,7 +1872,10 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
         vs.KernelStartPointer = vs_off;
         vs.SIMD8DispatchEnable = d->pipe.vs.simd8_dispatch != 0;
         vs.StatisticsEnable = false;
-        vs.SamplerCount = Nosamplersused;
+        vs.SamplerCount = vs_sampler_slots == 0 ? Nosamplersused
+                        : vs_sampler_slots <= 4 ? Between1and4samplersused
+                        : vs_sampler_slots <= 8 ? Between5and8samplersused
+                        : vs_sampler_slots <= 12 ? Between9and12samplersused : Between13and16samplersused;
         vs.BindingTableEntryCount = vs_entries;
         vs.FloatingPointMode = IEEE754;
         vs.MaximumNumberofThreads = d->pipe.vs.max_threads_minus1;
@@ -1505,12 +1935,15 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
         ret = nx_pack_emit(c, GFX125_3DSTATE_SF_length, sf, GFX125_3DSTATE_SF_pack);
         if (ret) return ret;
     }
-    if (!skip_ps) {
+    {
         struct GFX125_3DSTATE_RASTER r = { GFX125_3DSTATE_RASTER_header };
         r.ScissorRectangleEnable = true;
-        r.CullMode = CULLMODE_NONE;
-        r.FrontFaceFillMode = FILL_MODE_SOLID;
-        r.BackFaceFillMode = FILL_MODE_SOLID;
+        r.CullMode = d->rasterization_disabled ? CULLMODE_BOTH
+                   : d->cull_mode == 1 ? CULLMODE_FRONT
+                   : d->cull_mode == 2 ? CULLMODE_BACK : CULLMODE_NONE;
+        r.FrontWinding = d->front_ccw ? CounterClockwise : Clockwise;
+        r.FrontFaceFillMode = d->fill_lines ? FILL_MODE_WIREFRAME : FILL_MODE_SOLID;
+        r.BackFaceFillMode = d->fill_lines ? FILL_MODE_WIREFRAME : FILL_MODE_SOLID;
         r.ForceMultisampling = 0;
         r.ForcedSampleCount = FSC_NUMRASTSAMPLES_0;
         r.APIMode = 0;
@@ -1891,10 +2324,25 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
                                GFX125_3DSTATE_SAMPLER_STATE_POINTERS_PS_pack);
             if (ret) return ret;
         }
+        if (vs_sampler_slots) {
+            struct GFX125_3DSTATE_SAMPLER_STATE_POINTERS_VS vsp = {
+                GFX125_3DSTATE_SAMPLER_STATE_POINTERS_VS_header
+            };
+            vsp.PointertoVSSamplerState = slice_off + kOffVSSamplers;
+            ret = nx_pack_emit(c, GFX125_3DSTATE_SAMPLER_STATE_POINTERS_VS_length, vsp,
+                               GFX125_3DSTATE_SAMPLER_STATE_POINTERS_VS_pack);
+            if (ret) return ret;
+        }
     }
 
-    /* 深度/模板：有附件时启用对应 Tile4 surface；无附件时全部关闭（HiZ 暂不启用）。 */
-    {
+    /* 深度/模板：有附件时启用对应 Tile4 surface；无附件时全部关闭（HiZ 暂不启用）。
+     * 同批内附件指针/格式/尺寸未变时跳过重发（3DSTATE_DEPTH_BUFFER 属重型非流水包，重复发射会强制深度管线停顿）。 */
+    if (!(d->batch_flags & NX_CMD_DRAW_SKIP_DS_BUF)) {
+        if (skip_ps) {
+            /* 同批内切换 3DSTATE_DEPTH_BUFFER 前先排空前序在途深度写入，避免与隐式深度冲洗冲突。 */
+            ret = nx_pipe_control(c, true, false, false, true, false, false, false, false, false);
+            if (ret) return ret;
+        }
         uint32_t ds_dw[64] = {};
         struct isl_depth_stencil_hiz_emit_info dinfo{};
         dinfo.mocs = mocs;
@@ -1920,56 +2368,24 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
         dev.isl.emit_depth_stencil_hiz_s(&dev.isl, ds_dw, &dinfo);
         ret = nx_cmd_emit_array(c, ds_dw, dev.isl.ds.size / 4);
         if (ret) return ret;
+
+        /* Wa_14016712196 (INTEL_PLATFORM_ARL_H, all steppings / ID 14016794333):
+         * 3DSTATE_DEPTH_BUFFER / 3DSTATE_STENCIL_BUFFER 会触发隐式深度冲洗，
+         * 其后必须紧跟一条带 PostSync=WriteImmediateData 的 dummy PIPE_CONTROL，
+         * 否则连续切换深度缓冲（如深度清屏后切回 SURFTYPE_NULL）会在后续 PIPE_CONTROL 处挂死 RCS0。 */
+        {
+            struct GFX125_PIPE_CONTROL wa = { GFX125_PIPE_CONTROL_header };
+            wa.PostSyncOperation = WriteImmediateData;
+            wa.DestinationAddressType = DAT_PPGTT;
+            wa.Address = pool_base + slice_off + kOffScratch;
+            wa.ImmediateData = 0;
+            ret = nx_pack_emit(c, GFX125_PIPE_CONTROL_length, wa,
+                               GFX125_PIPE_CONTROL_pack);
+            if (ret) return ret;
+        }
     }
 
-    /* ---- 3DPRIMITIVE_EXTENDED ----
-     * On GFX11+ (including Xe-LPG 12.70), ANV unconditionally emits 3DPRIMITIVE_EXTENDED
-     * with ExtendedParametersPresent=true. Emitting plain 3DPRIMITIVE leaves VF's persistent
-     * ExtendedParameter0/1 registers holding the previous indexed draw's base_vertex/base_instance,
-     * corrupting subsequent non-indexed [[vertex_id]] draws (e.g. nx_clear_vs / clearVS / blitVS). */
-    {
-        struct GFX125_3DPRIMITIVE_EXTENDED prim = { GFX125_3DPRIMITIVE_EXTENDED_header };
-        prim.ExtendedParametersPresent = true;
-        prim.PrimitiveTopologyType = d->topology
-            ? (enum GFX125_3D_Prim_Topo_Type)d->topology
-            : (enum GFX125_3D_Prim_Topo_Type)_3DPRIM_TRILIST;
-        prim.VertexAccessType = indices.index_size ? RANDOM : SEQUENTIAL;
-        prim.VertexCountPerInstance = d->vertex_count;
-        prim.StartVertexLocation = d->first_vertex;
-        prim.InstanceCount = d->instance_count ? d->instance_count : 1;
-        prim.StartInstanceLocation = d->base_instance;
-        prim.BaseVertexLocation = indices.index_size ? indices.base_vertex : 0;
-        prim.ExtendedParameter0 = indices.index_size ? (uint32_t)indices.base_vertex : d->first_vertex;
-        prim.ExtendedParameter1 = d->base_instance;
-        prim.ExtendedParameter2 = 0;
-        ret = nx_pack_emit(c, GFX125_3DPRIMITIVE_EXTENDED_length, prim, GFX125_3DPRIMITIVE_EXTENDED_pack);
-        if (ret) return ret;
-    }
-
-    /* 尾部刷新：批内非末尾 draw 且下一笔不采样本目标时跳过 stall；
-     * 下一笔需要采样目标时仅刷 RT/depth/HDC/untyped 并失效 texture cache；
-     * 完整 DC/Tile/LLC/L3Fabric flush 由批末尾 nx_cmd_render_end 统一发出。 */
-    if (d->batch_flags & NX_CMD_DRAW_NO_END_STALL) {
-        ret = 0;
-    } else if (d->batch_flags & NX_CMD_DRAW_COLOR_ONLY_FLUSH) {
-        ret = nx_cmd_render_color_flush(c);
-    } else if (d->batch_flags & NX_CMD_DRAW_NO_FABRIC_FLUSH) {
-        ret = nx_pipe_control(c, true, true, true, true, true, false, false, true, false);
-    } else {
-        struct GFX125_PIPE_CONTROL pc = { GFX125_PIPE_CONTROL_header };
-        pc.CommandStreamerStallEnable = true;
-        pc.HDCPipelineFlushEnable = true;
-        pc.RenderTargetCacheFlushEnable = true;
-        pc.DepthCacheFlushEnable = true;
-        pc.UntypedDataPortCacheFlushEnable = true;
-        pc.DCFlushEnable = true;
-        pc.TileCacheFlushEnable = true;
-        pc.FlushLLC = true;
-        pc.L3FabricFlush = true;
-        pc.PostSyncOperation = NoWrite;
-        ret = nx_pack_emit(c, GFX125_PIPE_CONTROL_length, pc, GFX125_PIPE_CONTROL_pack);
-    }
-    return ret;
+    return nx_emit_draw_prim_and_flush(c, d);
 }
 
 extern "C" int nx_cmd_render_barrier(nx_cmd_buf *c)
@@ -1995,11 +2411,10 @@ extern "C" int nx_cmd_render_end(nx_cmd_buf *c)
     pc.HDCPipelineFlushEnable = true;
     pc.RenderTargetCacheFlushEnable = true;
     pc.DepthCacheFlushEnable = true;
+    pc.DepthStallEnable = true;
     pc.UntypedDataPortCacheFlushEnable = true;
     pc.DCFlushEnable = true;
     pc.TileCacheFlushEnable = true;
-    pc.FlushLLC = true;
-    pc.L3FabricFlush = true;
     pc.PostSyncOperation = NoWrite;
     return nx_pack_emit(c, GFX125_PIPE_CONTROL_length, pc, GFX125_PIPE_CONTROL_pack);
 }

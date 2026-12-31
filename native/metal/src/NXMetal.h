@@ -67,7 +67,8 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt);
 
 // Metal 设备。一个进程一个实例；持有 backend（xnu-i915）的 nx_device。
 #define NX_RENDER_STATE_SLICES 512
-#define NX_RENDER_SCRATCH_SLOTS 6
+#define NX_RENDER_SCRATCH_SLOTS 16
+#define NX_COMPUTE_SCRATCH_SLOTS 32
 #define NX_SHM_FREE_MAX 128
 @interface NXDevice : MTLIOAccelDevice <MTLDevice, MTLDeviceSPI> {
 @public
@@ -75,6 +76,7 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt);
     mach_port_t _accelPort;
     nx_devinfo _devinfo;
     uint32_t _urbSizeKb;
+    uint32_t _defaultMocs;
     os_unfair_lock _clearPipelineCacheLock;
     NSMutableDictionary *_clearPipelineCache;
     dispatch_queue_t _execQueue;   /* 设备级串行提交队列：构建命令并执行 EXECBUFFER2 */
@@ -87,13 +89,15 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt);
     uint32_t _renderNextSlot;
     nx_timeline *_renderTimeline;                /* P2.4: 异步 render batch timeline syncobj（不支持时为 NULL） */
     uint64_t _renderTimelineSeq;
-    nx_bo *_computeStateBO;                      /* 复用的 compute 64 KiB 状态池（_execQueue 串行） */
-    void *_computeStateMap;
-    nx_bo *_computeTableBO;                      /* 复用的 compute 32 项 buffer VA 指针表 */
-    void *_computeTableMap;
-    nx_bo *_computeBytesBO;                      /* 复用的 compute 8×4 KiB setBytes 槽 */
-    void *_computeBytesMap;
-    nx_bo *_computeBatchBO;                      /* 复用的 compute batch BO */
+    nx_bo *_computeStateBO[NX_COMPUTE_SCRATCH_SLOTS];  /* 8 槽复用的 compute 64 KiB 状态池 */
+    void *_computeStateMap[NX_COMPUTE_SCRATCH_SLOTS];
+    nx_bo *_computeTableBO[NX_COMPUTE_SCRATCH_SLOTS];  /* 8 槽复用的 compute 32 项 buffer VA 指针表 */
+    void *_computeTableMap[NX_COMPUTE_SCRATCH_SLOTS];
+    nx_bo *_computeBytesBO[NX_COMPUTE_SCRATCH_SLOTS];  /* 8 槽复用的 compute 8×4 KiB setBytes 槽 */
+    void *_computeBytesMap[NX_COMPUTE_SCRATCH_SLOTS];
+    nx_bo *_computeBatchBO[NX_COMPUTE_SCRATCH_SLOTS];  /* 8 槽复用的 compute batch BO */
+    dispatch_semaphore_t _computeSlotFree[NX_COMPUTE_SCRATCH_SLOTS];
+    uint32_t _computeNextSlot;
     nx_cmd_buf *_computeCmdBuf;                  /* 复用的 compute 命令流缓冲 */
     NSMutableArray<NXTexture *> *_snapshotCache; /* 复用的 render-target 自采样快照（最多 32 张） */
     NXRenderPipelineState *_copyPipeline;        /* GPU targetSnapshot 拷贝管线（txf，按需编译） */
@@ -147,11 +151,12 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt);
                                     height:(NSUInteger)height
                                     levels:(NSUInteger)levels;
 - (BOOL)nx_ensureRenderScratchSlot:(uint32_t)slot batchBytes:(size_t)batchBytes error:(NSError **)err;
-- (BOOL)nx_ensureComputeScratchNeedState:(BOOL)needState
-                               needTable:(BOOL)needTable
-                               needBytes:(BOOL)needBytes
-                              batchBytes:(size_t)batchBytes
-                                   error:(NSError **)err;
+- (BOOL)nx_ensureComputeScratchSlot:(uint32_t)slot
+                          needState:(BOOL)needState
+                          needTable:(BOOL)needTable
+                          needBytes:(BOOL)needBytes
+                         batchBytes:(size_t)batchBytes
+                              error:(NSError **)err;
 - (void)nx_drainWaitQueue;
 - (void)nx_drainAllQueues;
 - (NXRenderPipelineState *)nx_copyPipelineWithError:(NSError **)err;
@@ -172,6 +177,20 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt);
 
 @class NXHeap;
 
+enum nx_argbuf_entry_kind : uint8_t {
+    NX_ARGBUF_BUFFER = 1,
+    NX_ARGBUF_TEXTURE = 2,
+    NX_ARGBUF_SAMPLER = 3,
+};
+
+struct nx_argbuf_entry {
+    NSUInteger argOffset;
+    NSUInteger slotIndex;
+    nx_argbuf_entry_kind kind;
+    __strong id resource;
+    NSUInteger bufferOffset;
+};
+
 // Metal buffer：一块 GEM BO + CPU 映射（newBufferWithBytesNoCopy 优先 GEM_USERPTR 零拷贝，回退 WB staging）。
 @interface NXBuffer : NSObject <MTLBuffer> {
 @public
@@ -187,14 +206,25 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt);
     BOOL _hostExplicitSync;
     void (^_hostDealloc)(void *, NSUInteger);
     uint64_t _inFlightUses;
+    uint64_t _inFlightGpuWrites;
     NSUInteger _protectionOptions;
     int _responsibleProcess;
     NXHeap *_heap;
     NSUInteger _heapOffset;
+    os_unfair_lock _argBufLock;
+    void *_argBufEntries; /* std::vector<nx_argbuf_entry>* */
+    BOOL _hasArgBufEntries;
 }
 - (instancetype)initWithDevice:(NXDevice *)dev length:(NSUInteger)length
                        options:(MTLResourceOptions)options;
 - (void)nx_syncFromHost:(const char *)reason;
+- (void)nx_setArgBufEntryAtOffset:(NSUInteger)argOffset
+                             slot:(NSUInteger)slot
+                             kind:(nx_argbuf_entry_kind)kind
+                         resource:(id)resource
+                     bufferOffset:(NSUInteger)bufOffset;
+- (void)nx_snapshotArgBufEntriesAtOffset:(NSUInteger)argOffset
+                                    into:(void *)outVec; /* std::vector<nx_argbuf_entry>* */
 @end
 
 // .metallib 库：持有一个 nx_air_module（含字节副本）。
@@ -319,6 +349,7 @@ struct nx_vram_tag {
                     descriptor:(MTLTextureDescriptor *)desc
                      iosurface:(IOSurfaceRef)surface
                          plane:(NSUInteger)plane;
+- (void *)nx_ensureCpuMap;
 @end
 
 @interface NXSamplerState : NSObject <MTLSamplerState> {
@@ -332,6 +363,7 @@ struct nx_vram_tag {
     uint8_t _address[3];       /* MTLSamplerAddressMode */
     uint8_t _borderColor;      /* MTLSamplerBorderColor */
     uint8_t _maxAnisotropy;    /* 1..16 */
+    uint8_t _compareFunction;  /* MTLCompareFunction (0..7) */
     float _lodMin, _lodMax, _lodBias;
 }
 @end
@@ -398,6 +430,9 @@ void nx_tile4_copy_tiled_to_linear(uint8_t *dstLin, uint32_t dstPitch,
     MTLPixelFormat _depthFormat;
     MTLPixelFormat _stencilFormat;
     NSUInteger _rasterSampleCount;
+    BOOL _alphaToCoverage;
+    BOOL _alphaToOne;
+    BOOL _rasterizationDisabled;
     NSString *_label;
     uint64_t _fsSelfPixelTexMask; /* bit s=1: 槽 s 仅执行 txf(uint2(gl_FragCoord.xy), 0) 严格 1:1 自读 */
     uint64_t _fsTxfOnlyTexMask;   /* bit s=1: 槽 s 仅使用 txf（无 sampler） */
@@ -423,9 +458,13 @@ typedef struct nx_mtl_draw {
     NSInteger baseVertex;
     NSUInteger baseInstance;
     BOOL indexed;
+    NXBuffer *indirectBuffer;
+    NSUInteger indirectOffset;
     NXRenderPipelineState *pipeline;
     nx_mtl_buffer_binding vertexBuffers[NX_MAX_RENDER_BUFFERS];
     nx_mtl_buffer_binding fragmentBuffers[NX_MAX_RENDER_BUFFERS];
+    NXTexture *vertexTextures[NX_MAX_RENDER_TEXTURES];
+    NXSamplerState *vertexSamplers[NX_MAX_RENDER_SAMPLERS];
     NXTexture *fragmentTextures[NX_MAX_RENDER_TEXTURES];
     NXSamplerState *fragmentSamplers[NX_MAX_RENDER_SAMPLERS];
     bool haveSamplerLod[NX_MAX_RENDER_SAMPLERS];
@@ -443,6 +482,9 @@ typedef struct nx_mtl_draw {
     float depthMaxBound;
     BOOL barrierBefore;
     BOOL texBarrierBefore;
+    uint8_t cullMode;
+    uint8_t frontWinding;
+    uint8_t triangleFillMode;
     float blendColor[4];
 } nx_mtl_draw;
 
@@ -464,6 +506,8 @@ typedef struct nx_mtl_draw {
     NXTexture *_stencilTexture;
     nx_mtl_buffer_binding _vertexBuffers[NX_MAX_RENDER_BUFFERS];
     nx_mtl_buffer_binding _fragmentBuffers[NX_MAX_RENDER_BUFFERS];
+    NXTexture *_vertexTextures[NX_MAX_RENDER_TEXTURES];
+    NXSamplerState *_vertexSamplers[NX_MAX_RENDER_SAMPLERS];
     NXTexture *_fragmentTextures[NX_MAX_RENDER_TEXTURES];
     NXSamplerState *_fragmentSamplers[NX_MAX_RENDER_SAMPLERS];
     bool _haveSamplerLod[NX_MAX_RENDER_SAMPLERS];
@@ -494,6 +538,9 @@ typedef struct nx_mtl_draw {
     BOOL _haveViewport;
     MTLScissorRect _scissor;
     BOOL _haveScissor;
+    MTLCullMode _cullMode;
+    MTLWinding _frontWinding;
+    MTLTriangleFillMode _triangleFillMode;
     float _blendColor[4];
     nx_mtl_draw *_draws;
     unsigned _drawsCap;
@@ -540,6 +587,38 @@ struct nx_render_async_wait {
     uint64_t exec_us;
     uint64_t t0_ns;
     uint64_t submit_done_ns;
+    uint32_t dbg_batch_dw;
+    uint32_t dbg_max_vc;
+    uint32_t dbg_max_ic;
+    uint32_t dbg_rt_w;
+    uint32_t dbg_rt_h;
+    uint32_t dbg_rt_fmt;
+    uint32_t dbg_ds_fmt;
+    uint32_t dbg_flags;
+    uint32_t dbg_topo_mask;
+    char dbg_last_vs[32];
+    char dbg_last_fs[32];
+    struct nx_hang_draw_rec {
+        uint32_t vs_size;
+        uint32_t fs_size;
+        uint32_t vc;
+        uint32_t ic;
+        uint32_t tex_mask;
+        uint32_t vcb_mask;
+        uint32_t pcb_mask;
+        uint32_t batch_flags;
+        uint16_t rt_w;
+        uint16_t rt_h;
+        uint8_t rt_fmt;
+        uint8_t ds_fmt;
+        uint8_t ds_bits;
+        uint8_t idx_sz;
+        uint8_t vb_cnt;
+        uint8_t ps_disp;
+        uint8_t ps_var;
+        uint8_t vs_in;
+    } dbg_draws[256];
+    uint32_t dbg_draw_n;
     bool valid;
 };
 struct nx_render_batch {
@@ -577,6 +656,18 @@ struct nx_render_batch {
     uint32_t instr_pages;
     uint32_t last_vs_urb_size;
     uint32_t state_win;
+    uint32_t dbg_max_vc;
+    uint32_t dbg_max_ic;
+    uint32_t dbg_rt_w;
+    uint32_t dbg_rt_h;
+    uint32_t dbg_rt_fmt;
+    uint32_t dbg_ds_fmt;
+    uint32_t dbg_flags;
+    uint32_t dbg_topo_mask;
+    char dbg_last_vs[32];
+    char dbg_last_fs[32];
+    nx_render_async_wait::nx_hang_draw_rec dbg_draws[256];
+    uint32_t dbg_draw_n;
     bool urb_valid;
     bool sba_valid;
     /* P2.2c: 批内跨 encoder 多 RT LRU 复用 targetSnapshot 脏瓦片位图（8 槽，避免主屏与离屏毛玻璃交替冲毁 dirtyRow）。 */
@@ -614,13 +705,21 @@ int nx_render_async_wait_complete(const nx_render_async_wait *w, NSError **err);
     NSMutableSet<NSNumber *> *_writtenSurfaceIDs;
     NSMutableArray<NXTexture *> *_writtenTextures;
     NSMutableArray *_trackedResources;
+    NSMutableArray *_trackedWriteBuffers;
     NSError *_error;
     BOOL _ended;
+    BOOL _priorGpuWork;
+    BOOL _priorComputeOrBlt;
+    BOOL _drainedGpu;
 }
+- (void)nx_drainBeforeCpuAccess:(id)a other:(id)b;
 - (int)nx_executeWithError:(NSError **)err;
 @end
 
 // compute pipeline：AIR 在该 pipeline 第一次需要时编成 Xe-LPG 机器码并放进 code BO。
+// 同一 compute kernel 可能以多组 threadsPerThreadgroup (local_size) 派发（例如
+// AppleMetalOpenGLRenderer 的 glTexSubImage2D / blit kernel），所有已编译变体缓存在
+// _variants 中；_bin / _code_bo / _inlineSamplers / _local_size 为当前激活变体的非拥有视图。
 @interface NXComputePipelineState : NSObject <MTLComputePipelineState> {
 @public
     NXFunction *_function;
@@ -631,6 +730,8 @@ int nx_render_async_wait_complete(const nx_render_async_wait *w, NSError **err);
     uint32_t _local_size[3];
     nx_cmd_sampler _inlineSamplers[NX_MAX_RENDER_SAMPLERS];
     NSString *_label;
+    void *_variants;
+    os_unfair_lock _variantsLock;
 }
 - (int)nx_ensureCompiledForLocalSize:(const uint32_t *)ls error:(NSError **)err;
 @end
@@ -692,6 +793,7 @@ int nx_render_async_wait_complete(const nx_render_async_wait *w, NSError **err);
     BOOL _wsKernelWaits;
     NSArray<NSNumber *> *_wsMarkedSurfaces;
     NSMutableArray *_inFlightResources;
+    NSMutableArray *_inFlightWriteBuffers;
     NSUInteger _protectionOptions;
 }
 @end
@@ -719,6 +821,10 @@ int nx_render_async_wait_complete(const nx_render_async_wait *w, NSError **err);
 
 // compute encoder：收集 pipeline、buffer 绑定与 dispatch 参数，commit 时提交。
 // 一次 compute dispatch 的状态快照（同一 encoder 可编码多个 dispatch，如 MPS 两趟模糊）。
+// setBytes 绝大多数 <= 128B（GL-on-Metal 常量/uniform 块）；超过时再按需分配 NSData，
+// 避免每个 NXComputeDispatch 膨胀到 ~34 KiB 落入 medium_malloc + madvise 路径。
+#define NX_COMPUTE_INLINE_BYTES 128u
+
 @interface NXComputeDispatch : NSObject {
 @public
     NXComputePipelineState *_pipeline;
@@ -726,7 +832,8 @@ int nx_render_async_wait_complete(const nx_render_async_wait *w, NSError **err);
     NSUInteger _offsets[32];
     id<MTLTexture> _textures[NX_MAX_COMPUTE_TEXTURES];
     id<MTLSamplerState> _samplers[NX_MAX_RENDER_SAMPLERS];
-    uint8_t _bytesData[8][4096];
+    uint8_t _bytesInline[8][NX_COMPUTE_INLINE_BYTES];
+    NSData *_bytesOverflow[8];
     uint32_t _bytesLen[8];
     BOOL _hasBytes[32];
     uint32_t _local_size[3];
@@ -743,7 +850,8 @@ int nx_render_async_wait_complete(const nx_render_async_wait *w, NSError **err);
     NSUInteger _offsets[32];
     id<MTLTexture> _textures[NX_MAX_COMPUTE_TEXTURES];
     id<MTLSamplerState> _samplers[NX_MAX_RENDER_SAMPLERS];
-    uint8_t _bytesData[8][4096];
+    uint8_t _bytesInline[8][NX_COMPUTE_INLINE_BYTES];
+    NSData *_bytesOverflow[8];
     uint32_t _bytesLen[8];
     BOOL _hasBytes[32];
     uint32_t _local_size[3];

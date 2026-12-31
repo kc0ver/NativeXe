@@ -44,50 +44,63 @@ uint32_t div_round_up_u32(uint32_t a, uint32_t b)
     return (a + b - 1) / b;
 }
 
-int emit_pipe_control(nx_cmd_buf *c, bool pre_gpgpu)
-{
-    struct GFX125_PIPE_CONTROL pc;
-    memset(&pc, 0, sizeof(pc));
-    pc.DWordLength = GFX125_PIPE_CONTROL_length - 2;
-    pc._3DCommandSubOpcode = 0;
-    pc._3DCommandOpcode = 2;
-    pc.CommandSubType = 3;
-    pc.CommandType = 3;
+enum NxComputePcKind {
+    kPcGpgpuFlush,   /* 仅 GPGPU 安全位（Wa_1606932921: 禁止 RT/Depth/Tile/DepthStall） */
+    kPc3dFlush,      /* 确认已切 _3D 模式后刷新前序 3D RT/Depth/Tile/HDC/Untyped/DC */
+    kPcSbaInv,       /* SBA 之后失效 State/Constant/Texture/Instruction cache */
+    kPcStateInvOnly, /* Wa_16013063087: 3D -> GPGPU 切换前单独发 State Cache Invalidate */
+    kPcCsStallOnly,  /* BTPA 前纯 CS stall */
+};
 
-    /* GFX12 PIPELINE_SELECT 前必须带 stalling PIPE_CONTROL：HDC + RT + Depth +
-     * Untyped dataport flush；冷上下文还要清一次 untyped dataport cache。 */
-    pc.CommandStreamerStallEnable = true;
-    pc.HDCPipelineFlushEnable = true;
-    if (pre_gpgpu) {
+int emit_pipe_control(nx_cmd_buf *c, NxComputePcKind kind)
+{
+    struct GFX125_PIPE_CONTROL pc = { GFX125_PIPE_CONTROL_header };
+    switch (kind) {
+    case kPcGpgpuFlush:
+        pc.CommandStreamerStallEnable = true;
+        pc.HDCPipelineFlushEnable = true;
+        pc.UntypedDataPortCacheFlushEnable = true;
+        pc.DCFlushEnable = true;
+        break;
+    case kPc3dFlush:
+        pc.CommandStreamerStallEnable = true;
+        pc.HDCPipelineFlushEnable = true;
         pc.RenderTargetCacheFlushEnable = true;
         pc.DepthCacheFlushEnable = true;
+        pc.DepthStallEnable = true;
+        pc.TileCacheFlushEnable = true;
         pc.UntypedDataPortCacheFlushEnable = true;
-    } else {
-        /* compute 只做 flat global store：把 HDC/Untyped dataport 写缓存刷到 LLC，
-         * CPU 在 GEM_WAIT 后读回即可看到。 */
-        pc.UntypedDataPortCacheFlushEnable = true;
+        pc.DCFlushEnable = true;
+        break;
+    case kPcSbaInv:
+        pc.StateCacheInvalidationEnable = true;
+        pc.ConstantCacheInvalidationEnable = true;
+        pc.TextureCacheInvalidationEnable = true;
+        pc.InstructionCacheInvalidateEnable = true;
+        break;
+    case kPcStateInvOnly:
+        pc.StateCacheInvalidationEnable = true;
+        pc.TextureCacheInvalidationEnable = true;
+        break;
+    case kPcCsStallOnly:
+        pc.CommandStreamerStallEnable = true;
+        break;
     }
     pc.PostSyncOperation = NoWrite;
-    pc.Address = 0;
-    pc.ImmediateData = 0;
 
     uint32_t dwords[GFX125_PIPE_CONTROL_length] = {};
     GFX125_PIPE_CONTROL_pack(nullptr, dwords, &pc);
     return nx_cmd_emit_array(c, dwords, GFX125_PIPE_CONTROL_length);
 }
 
-int emit_pipeline_select_gpgpu(nx_cmd_buf *c)
+int emit_pipeline_select(nx_cmd_buf *c, uint32_t mode)
 {
-    struct GFX125_PIPELINE_SELECT ps;
-    memset(&ps, 0, sizeof(ps));
-    ps._3DCommandSubOpcode = 4;
-    ps._3DCommandOpcode = 1;
-    ps.CommandSubType = 1;
-    ps.CommandType = 3;
+    struct GFX125_PIPELINE_SELECT ps = { GFX125_PIPELINE_SELECT_header };
     /* Bspec: GFX12.5+ 的 mask 是 0x93；GFX12 同时置 MediaSamplerDOPClockGate。 */
     ps.MaskBits = 0x93;
     ps.MediaSamplerDOPClockGateEnable = true;
-    ps.PipelineSelection = GPGPU;
+    ps.SystolicModeEnable = false;
+    ps.PipelineSelection = mode;
 
     uint32_t dwords[GFX125_PIPELINE_SELECT_length] = {};
     GFX125_PIPELINE_SELECT_pack(nullptr, dwords, &ps);
@@ -154,19 +167,6 @@ int emit_state_base_address(nx_cmd_buf *c, const nx_cmd_compute *s)
     uint32_t dwords[GFX125_STATE_BASE_ADDRESS_length] = {};
     GFX125_STATE_BASE_ADDRESS_pack(nullptr, dwords, &sba);
     return nx_cmd_emit_array(c, dwords, GFX125_STATE_BASE_ADDRESS_length);
-}
-
-int emit_state_invalidate(nx_cmd_buf *c)
-{
-    struct GFX125_PIPE_CONTROL pc = { GFX125_PIPE_CONTROL_header };
-    pc.CommandStreamerStallEnable = true;
-    pc.StateCacheInvalidationEnable = true;
-    pc.ConstantCacheInvalidationEnable = true;
-    pc.TextureCacheInvalidationEnable = true;
-    pc.PostSyncOperation = NoWrite;
-    uint32_t dwords[GFX125_PIPE_CONTROL_length] = {};
-    GFX125_PIPE_CONTROL_pack(nullptr, dwords, &pc);
-    return nx_cmd_emit_array(c, dwords, GFX125_PIPE_CONTROL_length);
 }
 
 int emit_binding_table_pool_alloc(nx_cmd_buf *c, const nx_cmd_compute *s)
@@ -300,18 +300,42 @@ extern "C" int nx_cmd_emit_compute(nx_cmd_buf *c, const nx_cmd_compute *s)
             st.mocs = mocs;
     }
 
-    /* ANV 在切 GPGPU 前先在默认（3D）pipeline 下落 SBA；SBA 前带 stalling
-     * PIPE_CONTROL（HDC + RT flush）满足状态基址切换要求。 */
-    int ret = emit_pipe_control(c, true);
+    /* Wa_1606932921 (ARL-H) + Wa_1607854226 + Wa_16013063087:
+     * 1) 上一批可能留在 GPGPU 模式，先用 GPGPU 安全 flush（不含 RT/Depth/Tile）排空再切 _3D；
+     * 2) 已在 _3D 模式下安全刷新前序 3D RT/Depth 缓存后落 STATE_BASE_ADDRESS（含 IC 失效）；
+     * 3) 切回 GPGPU 前按 Wa_16013063087 失效 State Cache，避免在 GPGPU 模式下发射 3D flush 位。 */
+    int ret = emit_pipe_control(c, kPcGpgpuFlush);
+    if (!ret) ret = emit_pipeline_select(c, _3D);
+    if (!ret) ret = emit_pipe_control(c, kPc3dFlush);
     if (!ret) ret = emit_state_base_address(c, &st);
-    if (!ret && st.state_addr) ret = emit_state_invalidate(c);
-    if (!ret && st.state_addr) ret = emit_binding_table_pool_alloc(c, &st);
-    /* ANV 冷上下文顺序：pre-SBA flush -> SBA -> pre-PIPELINE_SELECT flush ->
-     * PIPELINE_SELECT；SBA 与 PIPELINE_SELECT 各自满足前面的 flush 约束。 */
-    if (!ret) ret = emit_pipe_control(c, true);
-    if (!ret) ret = emit_pipeline_select_gpgpu(c);
+    if (!ret) ret = emit_pipe_control(c, kPcSbaInv);
+    if (!ret && st.state_addr) {
+        ret = emit_pipe_control(c, kPcCsStallOnly);
+        if (!ret) ret = emit_binding_table_pool_alloc(c, &st);
+        if (!ret) ret = emit_pipe_control(c, kPcStateInvOnly);
+    }
+    if (!ret) ret = emit_pipe_control(c, kPc3dFlush);
+    if (!ret) ret = emit_pipe_control(c, kPcStateInvOnly);
+    if (!ret) ret = emit_pipeline_select(c, GPGPU);
     if (!ret) ret = emit_cfe_state(c, &st);
     if (!ret) ret = emit_compute_walker(c, &st);
-    if (!ret) ret = emit_pipe_control(c, false);
+    if (!ret) ret = emit_pipe_control(c, kPcGpgpuFlush);
+    return ret;
+}
+
+extern "C" int nx_cmd_emit_compute_next(nx_cmd_buf *c, const nx_cmd_compute *s)
+{
+    if (!c || !s)
+        return -EINVAL;
+    if (!s->code_addr || !s->code_size || !s->simd || !s->threads || !s->local_size[0])
+        return -EINVAL;
+    if (!s->max_threads || !s->num_groups[0] || !s->num_groups[1] || !s->num_groups[2])
+        return -EINVAL;
+    if (s->state_map || s->state_addr)
+        return nx_cmd_emit_compute(c, s);
+
+    int ret = emit_cfe_state(c, s);
+    if (!ret) ret = emit_compute_walker(c, s);
+    if (!ret) ret = emit_pipe_control(c, kPcGpgpuFlush);
     return ret;
 }

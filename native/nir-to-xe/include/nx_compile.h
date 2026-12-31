@@ -124,6 +124,12 @@ void nx_shader_bin_destroy(nx_shader_bin *b);
  * 指针在进程生命周期内有效；不支持/初始化失败返回 NULL。 */
 const struct nir_shader_compiler_options *nx_compile_nir_options(nx_air_stage stage);
 
+/* 裁剪片段着色器中未绑定到 pipeline colorAttachments 的 FRAG_RESULT_DATA* 输出
+ * （例如 AppleMetalOpenGLRenderer 的 texturedFragment2DFloat 固定写出 8 路 RT，
+ * 单 RT pipeline 仅绑定 bit 0 时剪掉 RT1..7，避免 7 次无用 SURFTYPE_NULL 写入）。
+ * active_rt_mask 为 0 时不裁剪；bit 0 恒保留。须在 nx_compile 之前调用。 */
+void nx_nir_prune_fs_outputs(struct nir_shader *nir, uint32_t active_rt_mask);
+
 /* NIR -> Xe-LPG ISA。成功返回 0。失败返回 -errno，并在 err 写原因。 */
 int nx_compile(nx_air_stage stage, const nx_devinfo *dev, struct nir_shader *nir,
                nx_shader_bin *out, char *err, size_t errlen);

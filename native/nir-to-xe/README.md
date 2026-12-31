@@ -28,7 +28,7 @@
 
 | 文件 | 内容 |
 |---|---|
-| `include/nx_compile.h` | `nx_devinfo`、`nx_shader_bin`（含 `nx_vs_meta` / `nx_ps_meta`）、`nx_compile()`、`nx_compile_nir_options()` |
+| `include/nx_compile.h` | `nx_devinfo`、`nx_shader_bin`（含 `nx_vs_meta` / `nx_ps_meta`）、`nx_compile()`、`nx_compile_nir_options()`、`nx_nir_prune_fs_outputs()`、`nx_nir_analyze_fs_tex()` |
 | `src/nx_compile.cpp` | Mesa `brw_compiler_create` / `brw_preprocess_nir` / `brw_nir_lower_cs_intrinsics` / `brw_compile` 适配；M2 起按 stage 走 `brw_compile_vs` / `brw_compile_fs`；`nx_lower_mem_to_inline()` 把直绑 buffer 的 SSBO/UBO 访问改写成 InlineData GPU VA 全局 load/store（仅 compute）；`NX_DUMP` 落盘 NIR/机器码 |
 | `CMakeLists.txt` | 占位构建（实际由 `backend/linux-i915/Makefile` 或 `native/metal/build.sh` 编译） |
 

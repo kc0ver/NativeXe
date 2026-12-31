@@ -30,6 +30,9 @@ struct nx_air_function {
     uint8_t type;
     bool fc_loaded = false;
     std::vector<nx_air_func_constant_info> fc;
+    bool args_loaded = false;
+    std::vector<nx_air_arg_info> args;
+    std::vector<nx_air_struct_member_info> arg_members;
 };
 
 struct nx_air_module {
@@ -86,6 +89,50 @@ extern "C" nx_air_module *nx_air_parse(const void *data, size_t size, char *err,
     return m;
 }
 
+extern "C" nx_air_module *nx_air_parse_bitcode(const void *data, size_t size,
+                                               const char *func_name, nx_air_stage stage,
+                                               char *err, size_t errlen)
+{
+    if (!data || size < 4) {
+        nx_set_err(err, errlen, "nx_air_parse_bitcode: empty bitcode");
+        return NULL;
+    }
+
+    nx_air_module *m = new (std::nothrow) nx_air_module();
+    if (!m) {
+        nx_set_err(err, errlen, "nx_air_parse_bitcode: out of memory");
+        return NULL;
+    }
+    m->data.assign(static_cast<const uint8_t *>(data),
+                   static_cast<const uint8_t *>(data) + size);
+
+    const uint8_t *bc_ptr = nullptr;
+    size_t bc_size = 0;
+    std::string perr;
+    if (!nm::air::unwrap_bitcode(m->data.data(), m->data.size(), bc_ptr, bc_size, perr)) {
+        if (err && errlen)
+            snprintf(err, errlen, "nx_air_parse_bitcode: %s", perr.c_str());
+        delete m;
+        return NULL;
+    }
+
+    nm::air::MtlbFunctionEntry fe{};
+    fe.name = (func_name && *func_name) ? func_name : "__main";
+    fe.type = (stage == NX_AIR_STAGE_VERTEX) ? 0u
+            : (stage == NX_AIR_STAGE_FRAGMENT) ? 1u
+                                               : 2u;
+    fe.has_bitcode = true;
+    fe.wrapper_ptr = m->data.data();
+    fe.wrapper_size = m->data.size();
+    fe.bitcode_ptr = bc_ptr;
+    fe.bitcode_size = bc_size;
+    nm::air::sha256_bytes(bc_ptr, bc_size, fe.sha256);
+
+    m->arc.functions.push_back(fe);
+    m->funcs.push_back(nx_air_function{fe.name, fe.type});
+    return m;
+}
+
 extern "C" void nx_air_module_destroy(nx_air_module *m)
 {
     delete m;
@@ -138,6 +185,101 @@ extern "C" size_t nx_air_function_constant_list(nx_air_module *m, size_t i,
             out[k] = f.fc[k];
     }
     return f.fc.size();
+}
+
+extern "C" size_t nx_air_function_arguments(nx_air_module *m, size_t i,
+                                            nx_air_arg_info *out, size_t max,
+                                            nx_air_struct_member_info *members_out, size_t members_max,
+                                            size_t *members_total)
+{
+    if (members_total)
+        *members_total = 0;
+    if (!m || i >= m->arc.functions.size())
+        return 0;
+    nx_air_function &f = m->funcs[i];
+    if (!f.args_loaded) {
+        f.args_loaded = true;
+        const nm::air::MtlbFunctionEntry &fe = m->arc.functions[i];
+        if (fe.has_bitcode && fe.bitcode_ptr && fe.bitcode_size) {
+            nm::air::AirModule mod;
+            std::string perr;
+            if (nm::air::parse_air_bitcode(fe.bitcode_ptr, fe.bitcode_size, mod, perr) &&
+                nm::air::parse_air_metadata(mod, perr)) {
+                const nm::air::AirEntryPointMeta *entry = nullptr;
+                for (const auto &ep : mod.entries) {
+                    if (ep.func_name == fe.name) {
+                        entry = &ep;
+                        break;
+                    }
+                }
+                if (!entry && mod.entries.size() == 1)
+                    entry = &mod.entries[0];
+                if (entry) {
+                    for (const auto &arg : entry->inputs) {
+                        if (!arg.has_location_index)
+                            continue;
+                        uint32_t kind = 0;
+                        if (arg.kind == nm::air::AirArgKind::Buffer) {
+                            kind = (arg.address_space == 3u)
+                                ? (uint32_t)NX_AIR_ARG_THREADGROUP_MEM
+                                : (uint32_t)NX_AIR_ARG_BUFFER;
+                        } else if (arg.kind == nm::air::AirArgKind::ArgumentBuffer) {
+                            kind = (uint32_t)NX_AIR_ARG_BUFFER;
+                        } else if (arg.kind == nm::air::AirArgKind::Texture) {
+                            kind = (uint32_t)NX_AIR_ARG_TEXTURE;
+                        } else if (arg.kind == nm::air::AirArgKind::Sampler) {
+                            kind = (uint32_t)NX_AIR_ARG_SAMPLER;
+                        } else {
+                            continue;
+                        }
+
+                        nx_air_arg_info info{};
+                        info.kind = kind;
+                        info.index = arg.location_index;
+                        if (arg.access == 2u)
+                            info.access = 2u;      /* MTLArgumentAccessWriteOnly */
+                        else if (arg.access == 3u)
+                            info.access = 1u;      /* MTLArgumentAccessReadWrite */
+                        else
+                            info.access = 0u;      /* MTLArgumentAccessReadOnly */
+                        info.active = arg.unused ? 0u : 1u;
+                        info.array_length = arg.array_length ? arg.array_length : 1u;
+                        info.buffer_size = arg.buffer_size ? arg.buffer_size : arg.type_size;
+                        info.buffer_align = arg.type_align ? arg.type_align : 1u;
+                        info.tex_dim = arg.tex_dim;
+                        info.tex_array = arg.tex_array ? 1u : 0u;
+                        info.tex_depth = arg.tex_depth ? 1u : 0u;
+                        info.member_start = (uint32_t)f.arg_members.size();
+                        info.member_count = (uint32_t)arg.argbuf_fields.size();
+                        for (const auto &fld : arg.argbuf_fields) {
+                            nx_air_struct_member_info mi{};
+                            mi.offset = fld.byte_offset;
+                            mi.size = fld.byte_size;
+                            snprintf(mi.name, sizeof(mi.name), "%s", fld.field_name.c_str());
+                            snprintf(mi.type_name, sizeof(mi.type_name), "%s", fld.type_name.c_str());
+                            f.arg_members.push_back(mi);
+                        }
+                        snprintf(info.name, sizeof(info.name), "%s", arg.arg_name.c_str());
+                        snprintf(info.type_name, sizeof(info.type_name), "%s", arg.type_name.c_str());
+                        f.args.push_back(info);
+                    }
+                }
+            }
+        }
+    }
+    if (members_total)
+        *members_total = f.arg_members.size();
+    if (out && max) {
+        const size_t n = f.args.size() < max ? f.args.size() : max;
+        for (size_t k = 0; k < n; k++)
+            out[k] = f.args[k];
+    }
+    if (members_out && members_max) {
+        const size_t n = f.arg_members.size() < members_max ? f.arg_members.size() : members_max;
+        for (size_t k = 0; k < n; k++)
+            members_out[k] = f.arg_members[k];
+    }
+    return f.args.size();
 }
 
 extern "C" struct nir_shader *

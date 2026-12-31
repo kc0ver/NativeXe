@@ -52,6 +52,7 @@ struct CmdWalk {
     uint32_t clip_nonpersp = 0;
     uint32_t sf = 0;
     uint32_t raster = 0;
+    uint32_t raster_dw[GFX125_3DSTATE_RASTER_length] = {};
     uint32_t vf = 0;
     uint32_t vf_cut_enabled = 0;
     uint32_t vf_cut_index = 0;
@@ -222,9 +223,11 @@ CmdWalk walk_cmd(const nx_cmd_buf *c, bool expect_blt)
                 w.clip_nonpersp++;
         } else if (cmd_id == h_sf)
             w.sf++;
-        else if (cmd_id == h_raster)
+        else if (cmd_id == h_raster) {
             w.raster++;
-        else if (cmd_id == h_vf) {
+            if (len == GFX125_3DSTATE_RASTER_length)
+                memcpy(w.raster_dw, dw + i, sizeof(w.raster_dw));
+        } else if (cmd_id == h_vf) {
             w.vf++;
             if (len >= 2 && (dw[i + 0] & vf_cut_mask))
                 w.vf_cut_enabled++;
@@ -352,8 +355,8 @@ void test_render_invariants()
           "m4-fix68 guard: MULTISAMPLE + SAMPLE_MASK always emitted");
     check(w_skip.pipeline_select == 0 && w_skip.sba == 0 && w_skip.btpa == 0,
           "m4-fix69: skips PIPELINE_SELECT/SBA/BTPA");
-    check(w_skip.urb_vs == 0 && w_skip.sf == 0 && w_skip.raster == 0 && w_skip.const_all == 0,
-          "m4-fix69: skips URB_ALLOC_VS/SF/RASTER/CONSTANT_ALL");
+    check(w_skip.urb_vs == 0 && w_skip.sf == 0 && w_skip.raster == 1 && w_skip.const_all == 0,
+          "m4-fix69 + M4-T3: skips URB_ALLOC_VS/SF/CONSTANT_ALL while emitting dynamic RASTER");
     check(w_skip.hs == 0 && w_skip.te == 0 && w_skip.ds == 0 && w_skip.streamout == 0 && w_skip.gs == 0,
           "m4-fix69: skips HS/TE/DS/STREAMOUT/GS");
 
@@ -414,12 +417,15 @@ void test_render_invariants()
     }();
     check(iab_mask && (blend_hdr & iab_mask) != 0, "m4-fix74 guard: IndependentAlphaBlendEnable set for RT1");
 
-    /* Null RT1 fallback */
+    /* Null RT1 fallback (must use isl_null_fill_state_s: SURFTYPE_NULL + TILE4 + non-zero MOCS + RT size) */
     nx_cmd_reset(cb);
     d.rt1.addr = 0;
     check(nx_cmd_render_draw(cb, &d) == 0, "2-RT null RT1 draw returns 0");
-    const uint32_t rt1_dw0 = *reinterpret_cast<const uint32_t *>(mem.data() + 0x1a40u);
-    check(((rt1_dw0 >> 29) & 0x7u) == SURFTYPE_NULL, "m4-fix74 guard: null RT1 writes SURFTYPE_NULL");
+    const uint32_t *rt1_ss = reinterpret_cast<const uint32_t *>(mem.data() + 0x1a40u);
+    check(((rt1_ss[0] >> 29) & 0x7u) == SURFTYPE_NULL, "m4-fix74 guard: null RT1 writes SURFTYPE_NULL");
+    check(((rt1_ss[0] >> 12) & 0x3u) == TILE4, "null RT1 uses TILE4 (isl_null_fill_state_s)");
+    check(((rt1_ss[1] >> 24) & 0x7fu) != 0u, "null RT1 has non-zero MOCS (isl_null_fill_state_s)");
+    check(rt1_ss[2] != 0u, "null RT1 encodes non-1x1 RT dimensions");
 
     /* 5b) M4 Track 2 guard: NX_CMD_DRAW_SKIP_VF_STALL eliminates per-draw CS_STALL on indexed draws
      * while preserving VF+L3RO invalidation at batch start (SBA) and nx_cmd_render_barrier. */
@@ -436,8 +442,9 @@ void test_render_invariants()
     nx_cmd_reset(cb);
     d.batch_flags = NX_CMD_DRAW_NO_FABRIC_FLUSH | NX_CMD_DRAW_NO_PIPELINE_SELECT |
                     NX_CMD_DRAW_SKIP_SBA_BTPA | NX_CMD_DRAW_NO_END_STALL |
-                    NX_CMD_DRAW_SKIP_URB_ALLOC | NX_CMD_DRAW_SKIP_VF_STALL;
-    check(nx_cmd_render_draw(cb, &d) == 0, "mid-batch indexed draw with SKIP_VF_STALL returns 0");
+                    NX_CMD_DRAW_SKIP_URB_ALLOC | NX_CMD_DRAW_SKIP_VF_STALL |
+                    NX_CMD_DRAW_SKIP_DS_BUF;
+    check(nx_cmd_render_draw(cb, &d) == 0, "mid-batch indexed draw with SKIP_VF_STALL+SKIP_DS_BUF returns 0");
     CmdWalk w_vf1 = walk_cmd(cb, false);
     check(w_vf1.pipe_control == 0, "M4-T2 guard: mid-batch indexed draw emits 0 PIPE_CONTROL stalls");
 
@@ -456,7 +463,8 @@ void test_render_invariants()
     d = make_base_draw(&st);
     d.batch_flags = NX_CMD_DRAW_NO_FABRIC_FLUSH | NX_CMD_DRAW_NO_PIPELINE_SELECT |
                     NX_CMD_DRAW_SKIP_SBA_BTPA | NX_CMD_DRAW_SKIP_URB_ALLOC |
-                    NX_CMD_DRAW_SKIP_VF_STALL | NX_CMD_DRAW_COLOR_ONLY_FLUSH;
+                    NX_CMD_DRAW_SKIP_VF_STALL | NX_CMD_DRAW_SKIP_DS_BUF |
+                    NX_CMD_DRAW_COLOR_ONLY_FLUSH;
     check(nx_cmd_render_draw(cb, &d) == 0, "mid-batch draw with COLOR_ONLY_FLUSH returns 0");
     CmdWalk w_cdf = walk_cmd(cb, false);
     check(w_cdf.pipe_control == 2 && w_cdf.pc_rt_tile == 1 && w_cdf.pc_tex_inv == 1 && w_cdf.pc_heavy_flush == 0,
@@ -544,9 +552,9 @@ void test_compute_invariants()
     cs.uses_barrier = 1;
     check(nx_cmd_emit_compute(cb, &cs) == 0 && nx_cmd_batch_end(cb) == 0, "emit_compute succeeds");
     CmdWalk w = walk_cmd(cb, false);
-    check(!w.unknown && w.pipeline_select == 1 && w.sba == 1 && w.cfe_state == 1 &&
+    check(!w.unknown && w.pipeline_select == 2 && w.sba == 1 && w.cfe_state == 1 &&
           w.compute_walker == 1 && w.bb_end == 1,
-          "compute emits PIPELINE_SELECT + SBA + CFE_STATE + COMPUTE_WALKER + BB_END");
+          "compute emits PIPELINE_SELECT(3D+GPGPU) + SBA + CFE_STATE + COMPUTE_WALKER + BB_END");
     nx_cmd_destroy(cb);
     printf("compute invariants: ok\n");
 }
@@ -658,6 +666,135 @@ void test_dirty_runs()
     printf("dirty runs: ok\n");
 }
 
+void test_track3_batch1()
+{
+    std::vector<uint8_t> mem(2u << 20, 0);
+    nx_cmd_state_mem st{};
+    st.map = mem.data();
+    st.gpu_addr = 0x1000000ull;
+    st.pool_gpu_addr = 0x1000000ull;
+    st.pool_size = 2u << 20;
+    st.pool_offset = 0;
+    st.pci_device = 0x7d51;
+    st.urb_size_kb = 480;
+    st.instr_base = 0x500000ull;
+    st.instr_pages = 2;
+
+    nx_cmd_buf *cb = nx_cmd_create(512);
+    check(cb != nullptr, "T3-B1: nx_cmd_create");
+
+    /* 1) 3DSTATE_RASTER: cull_mode=BACK, front_ccw=1, fill_lines=1 */
+    nx_cmd_draw_3d d = make_base_draw(&st);
+    d.cull_mode = 2; /* MTLCullModeBack */
+    d.front_ccw = 1; /* MTLWindingCounterClockwise */
+    d.fill_lines = 1; /* MTLTriangleFillModeLines */
+    d.alpha_to_coverage = 1;
+    d.alpha_to_one = 1;
+    check(nx_cmd_render_draw(cb, &d) == 0, "T3-B1: raster/blend draw returns 0");
+    CmdWalk w_r = walk_cmd(cb, false);
+    check(w_r.raster == 1, "T3-B1: emits 3DSTATE_RASTER");
+    {
+        struct GFX125_3DSTATE_RASTER exp = { GFX125_3DSTATE_RASTER_header };
+        exp.ScissorRectangleEnable = true;
+        exp.CullMode = CULLMODE_BACK;
+        exp.FrontWinding = CounterClockwise;
+        exp.FrontFaceFillMode = FILL_MODE_WIREFRAME;
+        exp.BackFaceFillMode = FILL_MODE_WIREFRAME;
+        uint32_t exp_dw[GFX125_3DSTATE_RASTER_length]{};
+        GFX125_3DSTATE_RASTER_pack(nullptr, exp_dw, &exp);
+        check(memcmp(w_r.raster_dw, exp_dw, sizeof(exp_dw)) == 0,
+              "T3-B1: 3DSTATE_RASTER matches BACK/CCW/WIREFRAME");
+    }
+    /* BLEND_STATE: AlphaToCoverageEnable + AlphaToOneEnable */
+    {
+        const uint32_t blend_hdr = *reinterpret_cast<const uint32_t *>(mem.data() + 0x0080u);
+        struct GFX125_BLEND_STATE a{}, b{};
+        b.AlphaToCoverageEnable = true;
+        b.AlphaToOneEnable = true;
+        uint32_t da = 0, db = 0;
+        GFX125_BLEND_STATE_pack(nullptr, &da, &a);
+        GFX125_BLEND_STATE_pack(nullptr, &db, &b);
+        const uint32_t mask = da ^ db;
+        check(mask != 0 && (blend_hdr & mask) == mask,
+              "T3-B1: BLEND_STATE sets AlphaToCoverageEnable + AlphaToOneEnable");
+    }
+
+    /* 2) rasterization_disabled -> CULLMODE_BOTH */
+    nx_cmd_reset(cb);
+    d.rasterization_disabled = 1;
+    check(nx_cmd_render_draw(cb, &d) == 0, "T3-B1: rasterization_disabled draw returns 0");
+    CmdWalk w_rd = walk_cmd(cb, false);
+    {
+        struct GFX125_3DSTATE_RASTER exp = { GFX125_3DSTATE_RASTER_header };
+        exp.ScissorRectangleEnable = true;
+        exp.CullMode = CULLMODE_BOTH;
+        exp.FrontWinding = CounterClockwise;
+        exp.FrontFaceFillMode = FILL_MODE_WIREFRAME;
+        exp.BackFaceFillMode = FILL_MODE_WIREFRAME;
+        uint32_t exp_dw[GFX125_3DSTATE_RASTER_length]{};
+        GFX125_3DSTATE_RASTER_pack(nullptr, exp_dw, &exp);
+        check(memcmp(w_rd.raster_dw, exp_dw, sizeof(exp_dw)) == 0,
+              "T3-B1: rasterization_disabled emits CULLMODE_BOTH");
+    }
+
+    /* 3) SAMPLER_STATE ShadowFunction mapping (Less -> PREFILTEROP_LEQUAL, LessEqual -> PREFILTEROP_LESS) */
+    nx_cmd_reset(cb);
+    d = make_base_draw(&st);
+    d.samplers[0].present = 1;
+    d.samplers[0].normalized = 1;
+    d.samplers[0].max_anisotropy = 1;
+    d.samplers[0].lod_max = 14.0f;
+    d.samplers[0].compare_func = 1; /* MTLCompareFunctionLess */
+    d.samplers[1] = d.samplers[0];
+    d.samplers[1].compare_func = 3; /* MTLCompareFunctionLessEqual */
+    check(nx_cmd_render_draw(cb, &d) == 0, "T3-B1: shadow sampler draw returns 0");
+    {
+        auto shadow_bits = [](uint32_t op) {
+            struct GFX125_SAMPLER_STATE s{};
+            s.ShadowFunction = op;
+            uint32_t dw[4]{};
+            GFX125_SAMPLER_STATE_pack(nullptr, dw, &s);
+            return dw[1];
+        };
+        const uint32_t s_mask = shadow_bits(0x7u) ^ shadow_bits(0u);
+        const uint32_t *s0 = reinterpret_cast<const uint32_t *>(mem.data() + NX_CMD_OFF_SAMPLERS);
+        const uint32_t *s1 = reinterpret_cast<const uint32_t *>(mem.data() + NX_CMD_OFF_SAMPLERS + 16);
+        check(s_mask != 0 && (s0[1] & s_mask) == shadow_bits(PREFILTEROP_LEQUAL),
+              "T3-B1: sampler compare Less -> PREFILTEROP_LEQUAL");
+        check((s1[1] & s_mask) == shadow_bits(PREFILTEROP_LESS),
+              "T3-B1: sampler compare LessEqual -> PREFILTEROP_LESS");
+    }
+
+    /* 4) Full Metal 2 vertex formats, non-4B stride (3B & 6B), and constant step (stride=0) */
+    nx_cmd_reset(cb);
+    d = make_base_draw(&st);
+    d.pipe.vs.input_count = 4;
+    d.vertex_buffer_count = 3;
+    d.vertex_buffers[0] = { 0x800000ull, 256, 3, 0 };  /* unaligned 3-byte stride */
+    d.vertex_buffers[1] = { 0x801000ull, 256, 6, 0 };  /* unaligned 6-byte stride */
+    d.vertex_buffers[2] = { 0x802000ull, 16, 0, 0 };   /* MTLVertexStepFunctionConstant (stride=0) */
+    d.attributes[0] = { 0, NX_VERTEX_UCHAR3_NORMALIZED, 0 };
+    d.attributes[1] = { 0, NX_VERTEX_HALF3, 1 };
+    d.attributes[2] = { 0, NX_VERTEX_UCHAR4_NORMALIZED_BGRA, 2 };
+    d.attributes[3] = { 4, NX_VERTEX_INT1010102_NORMALIZED, 2 };
+    check(nx_cmd_render_draw(cb, &d) == 0,
+          "T3-B1: non-4B stride + constant step + new vertex formats accepted");
+
+    /* Verify every single enum in nx_cmd_vertex_format is accepted */
+    for (int f = NX_VERTEX_FLOAT1; f < NX_VERTEX_FORMAT_COUNT; f++) {
+        nx_cmd_reset(cb);
+        d = make_base_draw(&st);
+        d.pipe.vs.input_count = 1;
+        d.vertex_buffer_count = 1;
+        d.vertex_buffers[0] = { 0x800000ull, 256, 16, 0 };
+        d.attributes[0] = { 0, (nx_cmd_vertex_format)f, 0 };
+        check(nx_cmd_render_draw(cb, &d) == 0, "T3-B1: every NX_VERTEX_* format emits cleanly");
+    }
+
+    nx_cmd_destroy(cb);
+    printf("track3 batch1: ok\n");
+}
+
 } // namespace
 
 int main()
@@ -666,6 +803,7 @@ int main()
     test_blt_invariants();
     test_compute_invariants();
     test_dirty_runs();
+    test_track3_batch1();
     if (g_fails) {
         fprintf(stderr, "m4_offline_checks: %d FAILURE(S)\n", g_fails);
         return 1;

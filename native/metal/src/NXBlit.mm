@@ -25,7 +25,7 @@ struct NXBlitSpan {
 
     uint8_t *address() const
     {
-        void *base = buffer ? [buffer contents] : texture->_cpu;
+        void *base = buffer ? [buffer contents] : [texture nx_ensureCpuMap];
         return static_cast<uint8_t *>(base) + offset;
     }
 };
@@ -45,6 +45,8 @@ bool nx_blit_buffer(NXDevice *device, id<MTLBuffer> resource, NSUInteger offset,
     if (![resource isKindOfClass:[NXBuffer class]] || resource.device != device)
         return false;
     NXBuffer *buffer = (NXBuffer *)resource;
+    if (rows == 1 && pitch == 0)
+        pitch = rowBytes;
     if (!nx_blit_range_fits(buffer->_length, offset, pitch, rowBytes, rows))
         return false;
     *span = {buffer, nil, offset, pitch, 0, 0, false};
@@ -58,8 +60,11 @@ bool nx_blit_texture(NXDevice *device, id<MTLTexture> resource, NSUInteger slice
         origin.z || size.depth != 1)
         return false;
     NXTexture *texture = (NXTexture *)resource;
-    if (!texture->_cpu || level >= texture.mipmapLevelCount ||
-        slice >= (texture->_arrayLength ? texture->_arrayLength : 1))
+    const NSUInteger maxSlices = (texture->_textureType == MTLTextureTypeCube)
+                                     ? 6
+                                     : (texture->_arrayLength ? texture->_arrayLength : 1);
+    if ((!texture->_cpu && !texture->_bo) || level >= texture.mipmapLevelCount ||
+        slice >= maxSlices)
         return false;
     const nx_cmd_texture_level &lv = texture->_levels[level];
     const NSUInteger bpp = texture->_bpp ? texture->_bpp : 4;
@@ -68,10 +73,12 @@ bool nx_blit_texture(NXDevice *device, id<MTLTexture> resource, NSUInteger slice
         return false;
     NSUInteger rowBytes, x, y, sliceBytes, sliceOff, end, offset;
     const NSUInteger pitch = lv.pitch;
+    const bool isCube = (texture->_textureType == MTLTextureTypeCube);
     if (__builtin_mul_overflow(size.width, bpp, &rowBytes) ||
         __builtin_mul_overflow(origin.x, bpp, &x) ||
         __builtin_mul_overflow(origin.y, pitch, &y) ||
-        __builtin_mul_overflow((NSUInteger)lv.height, pitch, &sliceBytes) ||
+        (!isCube && __builtin_mul_overflow((NSUInteger)lv.height, pitch, &sliceBytes)) ||
+        (isCube && ((sliceBytes = texture->_volumeSlicePitch) == 0)) ||
         __builtin_mul_overflow(slice, sliceBytes, &sliceOff) ||
         __builtin_add_overflow(sliceOff, (NSUInteger)lv.offset, &sliceOff) ||
         __builtin_add_overflow(x, rowBytes, &end) || end > pitch ||
@@ -137,6 +144,29 @@ typedef void (^NXBlitOperation)(void);
     }
 }
 
+- (void)nx_drainBeforeCpuAccess:(id)a other:(id)b
+{
+    if (_drainedGpu || !_device)
+        return;
+    bool needDrain = _priorGpuWork ? true : false;
+    auto resInFlight = [](id r) -> bool {
+        if (!r)
+            return false;
+        if ([r isKindOfClass:[NXTexture class]])
+            return __atomic_load_n(&((NXTexture *)r)->_inFlightUses, __ATOMIC_ACQUIRE) > 1;
+        if ([r isKindOfClass:[NXBuffer class]])
+            return __atomic_load_n(&((NXBuffer *)r)->_inFlightUses, __ATOMIC_ACQUIRE) > 1;
+        return false;
+    };
+    if (!needDrain && (resInFlight(a) || resInFlight(b)))
+        needDrain = true;
+    if (needDrain) {
+        [_device nx_drainWaitQueue];
+        _drainedGpu = YES;
+        _priorGpuWork = NO;
+    }
+}
+
 - (void)nx_trackResource:(id)res
 {
     if (!res)
@@ -147,6 +177,16 @@ typedef void (^NXBlitOperation)(void);
         [_trackedResources addObject:res];
 }
 
+- (void)nx_trackWriteBuffer:(NXBuffer *)buf
+{
+    if (!buf)
+        return;
+    if (!_trackedWriteBuffers)
+        _trackedWriteBuffers = [NSMutableArray new];
+    if ([_trackedWriteBuffers indexOfObjectIdenticalTo:buf] == NSNotFound)
+        [_trackedWriteBuffers addObject:buf];
+}
+
 - (void)nx_recordCopyFrom:(const NXBlitSpan &)source to:(const NXBlitSpan &)destination
                 rowBytes:(NSUInteger)rowBytes rows:(NSUInteger)rows
 {
@@ -154,79 +194,310 @@ typedef void (^NXBlitOperation)(void);
     [self nx_trackResource:source.buffer];
     [self nx_trackResource:destination.texture];
     [self nx_trackResource:destination.buffer];
+    if (destination.buffer)
+        [self nx_trackWriteBuffer:destination.buffer];
     if (destination.texture)
         [self nx_recordWrittenTexture:destination.texture];
     const NXBlitSpan sourceSpan = source;
     const NXBlitSpan destinationSpan = destination;
     [self nx_recordOperation:^{
-        uint8_t *src = sourceSpan.address();
-        uint8_t *dst = destinationSpan.address();
-        /* 大尺寸单级 2D 纹理拷贝（>= 64 KiB、不同 BO）优先走专用 Copy/BLT 引擎
-         * （I915_EXEC_BLT / GFX125_XY_BLOCK_COPY_BLT），免去 CPU Tile4 swizzle。 */
-        if (sourceSpan.texture && destinationSpan.texture &&
-            sourceSpan.texture->_bo && destinationSpan.texture->_bo &&
-            sourceSpan.texture->_bo != destinationSpan.texture->_bo &&
-            !sourceSpan.texture->_bufferOffset &&
-            !destinationSpan.texture->_bufferOffset &&
-            sourceSpan.texture.mipmapLevelCount == 1 &&
-            destinationSpan.texture.mipmapLevelCount == 1 &&
-            sourceSpan.texture->_arrayLength <= 1 &&
-            destinationSpan.texture->_arrayLength <= 1 &&
-            sourceSpan.texture->_pixelFormat == destinationSpan.texture->_pixelFormat &&
-            (sourceSpan.tiled || destinationSpan.tiled) &&
-            rowBytes * rows >= (64u << 10) &&
+        /* 大尺寸拷贝（>= 64 KiB、不同 BO）优先走专用 Copy/BLT 引擎
+         * （I915_EXEC_BLT / GFX125_XY_BLOCK_COPY_BLT），覆盖：
+         * 1) Texture <-> Texture（Linear/Tile4 任意组合）
+         * 2) Buffer  <-> Texture（glTexSubImage2D / readback）
+         * 3) Buffer  <-> Buffer（线性块拷 + <4KB 尾部 CPU 补齐）
+         * 彻底避免 CPU 从 WC 映射 BO 做 memmove 读取的性能灾难。 */
+        nx_bo *srcBO = sourceSpan.buffer ? sourceSpan.buffer->_bo
+                     : (sourceSpan.texture ? sourceSpan.texture->_bo : NULL);
+        nx_bo *dstBO = destinationSpan.buffer ? destinationSpan.buffer->_bo
+                     : (destinationSpan.texture ? destinationSpan.texture->_bo : NULL);
+        const NSUInteger totalBytes = rowBytes * rows;
+        auto spanInFlight = [](const NXBlitSpan &sp) -> bool {
+            if (sp.texture)
+                return __atomic_load_n(&sp.texture->_inFlightUses, __ATOMIC_ACQUIRE) > 1;
+            if (sp.buffer)
+                return __atomic_load_n(&sp.buffer->_inFlightUses, __ATOMIC_ACQUIRE) > 1;
+            return false;
+        };
+        /* 只要任一资源在途或本 CB 已有前序 GPU 提交，回退 CPU 路径必然触发
+         * nx_drainBeforeCpuAccess -> nx_drainWaitQueue（毫秒级全管线停顿）；
+         * 此时无论拷贝多小都优先走异步 GPU BLT，彻底消除列表滚动等频繁小纹理上传时的停顿。 */
+        const bool avoidDrain = _priorGpuWork || spanInFlight(sourceSpan) || spanInFlight(destinationSpan);
+        if (srcBO && dstBO && srcBO != dstBO && (totalBytes >= (4u << 10) || avoidDrain) &&
             _device && _device->_dev) {
-            const uint32_t bpp = sourceSpan.texture->_bpp ? sourceSpan.texture->_bpp : 4u;
-            const bool sameSurf = sourceSpan.texture->_surface && destinationSpan.texture->_surface &&
-                IOSurfaceGetID(sourceSpan.texture->_surface) == IOSurfaceGetID(destinationSpan.texture->_surface);
-            if (!sameSurf && (rowBytes % bpp) == 0 && (sourceSpan.originXByte % bpp) == 0 &&
-                (destinationSpan.originXByte % bpp) == 0) {
-                if (sourceSpan.texture->_buffer && sourceSpan.texture->_buffer->_hostPtr)
-                    [sourceSpan.texture->_buffer nx_syncFromHost:"blt"];
-                nx_cmd_blt_copy_params bp{};
-                bp.src.addr = nx_bo_gpu_addr(sourceSpan.texture->_bo);
-                bp.src.width = (uint32_t)sourceSpan.texture->_width;
-                bp.src.height = (uint32_t)sourceSpan.texture->_height;
-                bp.src.pitch = (uint32_t)sourceSpan.pitch;
-                bp.src.tiled = sourceSpan.tiled ? 1u : 0u;
-                bp.dst.addr = nx_bo_gpu_addr(destinationSpan.texture->_bo);
-                bp.dst.width = (uint32_t)destinationSpan.texture->_width;
-                bp.dst.height = (uint32_t)destinationSpan.texture->_height;
-                bp.dst.pitch = (uint32_t)destinationSpan.pitch;
-                bp.dst.tiled = destinationSpan.tiled ? 1u : 0u;
-                bp.src_x = sourceSpan.originXByte / bpp;
-                bp.src_y = sourceSpan.originY;
-                bp.dst_x = destinationSpan.originXByte / bpp;
-                bp.dst_y = destinationSpan.originY;
-                bp.width = (uint32_t)(rowBytes / bpp);
-                bp.height = (uint32_t)rows;
-                bp.bpp = bpp;
-                if ([_device nx_ensureComputeScratchNeedState:NO
-                                                    needTable:NO
-                                                    needBytes:NO
-                                                   batchBytes:4096
-                                                        error:NULL]) {
-                    nx_cmd_buf *cb = _device->_computeCmdBuf;
-                    nx_bo *batch = _device->_computeBatchBO;
-                    nx_cmd_reset(cb);
-                    if (cb && batch && nx_cmd_blt_copy(cb, &bp) == 0 && nx_cmd_blt_end(cb) == 0) {
-                        __sync_synchronize();
-                        nx_bo *bos[3] = { sourceSpan.texture->_bo, destinationSpan.texture->_bo, batch };
-                        uint8_t wr[3] = { 0, 1, 0 };
-                        nx_submit sub{};
-                        sub.ring = NX_RING_COPY;
-                        sub.cmd = nx_cmd_data(cb);
-                        sub.cmd_dwords = nx_cmd_len(cb);
-                        sub.bos = bos;
-                        sub.n_bos = 3;
-                        sub.bo_writable = wr;
-                        char berr[128] = {};
-                        const int r = nx_submit_exec(_device->_dev, &sub, berr, sizeof(berr));
-                        if (r == 0)
+            auto run_blt_copy_with_src = [&](nx_bo *effSrcBO, uint32_t preSlot, bool hasPreSlot,
+                                             const nx_cmd_blt_copy_params &bp) -> bool {
+                uint32_t slot = preSlot;
+                if (!hasPreSlot) {
+                    slot = _device->_computeNextSlot++ % NX_COMPUTE_SCRATCH_SLOTS;
+                    dispatch_semaphore_wait(_device->_computeSlotFree[slot], DISPATCH_TIME_FOREVER);
+                }
+                struct NXBltSlotGuard {
+                    dispatch_semaphore_t sem;
+                    bool armed;
+                    ~NXBltSlotGuard() {
+                        if (armed && sem)
+                            dispatch_semaphore_signal(sem);
+                    }
+                } slotGuard{ _device->_computeSlotFree[slot], !hasPreSlot };
+
+                if (![_device nx_ensureComputeScratchSlot:slot
+                                                needState:NO
+                                                needTable:NO
+                                                needBytes:NO
+                                               batchBytes:4096
+                                                    error:NULL])
+                    return false;
+                nx_cmd_buf *cb = _device->_computeCmdBuf;
+                nx_bo *batch = _device->_computeBatchBO[slot];
+                nx_cmd_reset(cb);
+                if (!cb || !batch || nx_cmd_blt_copy(cb, &bp) != 0 || nx_cmd_blt_end(cb) != 0)
+                    return false;
+                __sync_synchronize();
+                nx_bo *bos[3] = { effSrcBO, dstBO, batch };
+                uint8_t wr[3] = { 0, 1, 0 };
+                nx_submit sub{};
+                sub.ring = NX_RING_COPY;
+                sub.cmd = nx_cmd_data(cb);
+                sub.cmd_dwords = nx_cmd_len(cb);
+                sub.bos = bos;
+                sub.n_bos = 3;
+                sub.has_write_mask = 1;
+                sub.bo_writable = wr;
+                char berr[128] = {};
+                if (_device->_waitQueue) {
+                    uint32_t handle = 0;
+                    const int r = nx_submit_async(_device->_dev, &sub, &handle, berr, sizeof(berr));
+                    if (r == 0) {
+                        slotGuard.armed = false;
+                        _priorGpuWork = YES;
+                        _priorComputeOrBlt = YES;
+                        _drainedGpu = NO;
+                        NXDevice *dev = _device;
+                        dispatch_async(dev->_waitQueue, ^{
+                            char werr[128] = {};
+                            uint64_t wus = 0;
+                            nx_wait_handle(dev->_dev, handle, &wus, werr, sizeof(werr));
+                            dispatch_semaphore_signal(dev->_computeSlotFree[slot]);
+                        });
+                        return true;
+                    }
+                    nx_oslog_msg("blt-copy async fallback to CPU (%s)", berr);
+                    return false;
+                }
+                const int r = nx_submit_exec(_device->_dev, &sub, berr, sizeof(berr));
+                if (r == 0)
+                    return true;
+                nx_oslog_msg("blt-copy fallback to CPU (%s)", berr);
+                return false;
+            };
+            auto run_blt_copy = [&](const nx_cmd_blt_copy_params &bp) -> bool {
+                return run_blt_copy_with_src(srcBO, 0, false, bp);
+            };
+
+            const bool texOkSrc = !sourceSpan.texture ||
+                (!sourceSpan.texture->_bufferOffset &&
+                 sourceSpan.texture.mipmapLevelCount == 1 &&
+                 sourceSpan.texture->_arrayLength <= 1);
+            const bool texOkDst = !destinationSpan.texture ||
+                (!destinationSpan.texture->_bufferOffset &&
+                 destinationSpan.texture.mipmapLevelCount == 1 &&
+                 destinationSpan.texture->_arrayLength <= 1);
+
+            if (sourceSpan.texture && destinationSpan.texture && texOkSrc && texOkDst &&
+                sourceSpan.texture->_pixelFormat == destinationSpan.texture->_pixelFormat) {
+                const uint32_t bpp = sourceSpan.texture->_bpp ? sourceSpan.texture->_bpp : 4u;
+                const bool sameSurf = sourceSpan.texture->_surface && destinationSpan.texture->_surface &&
+                    IOSurfaceGetID(sourceSpan.texture->_surface) == IOSurfaceGetID(destinationSpan.texture->_surface);
+                if (!sameSurf && (rowBytes % bpp) == 0 && (sourceSpan.originXByte % bpp) == 0 &&
+                    (destinationSpan.originXByte % bpp) == 0) {
+                    if (sourceSpan.texture->_buffer && sourceSpan.texture->_buffer->_hostPtr)
+                        [sourceSpan.texture->_buffer nx_syncFromHost:"blt"];
+                    nx_cmd_blt_copy_params bp{};
+                    bp.src.addr = nx_bo_gpu_addr(srcBO);
+                    bp.src.width = (uint32_t)sourceSpan.texture->_width;
+                    bp.src.height = (uint32_t)sourceSpan.texture->_height;
+                    bp.src.pitch = (uint32_t)sourceSpan.pitch;
+                    bp.src.tiled = sourceSpan.tiled ? 1u : 0u;
+                    bp.dst.addr = nx_bo_gpu_addr(dstBO);
+                    bp.dst.width = (uint32_t)destinationSpan.texture->_width;
+                    bp.dst.height = (uint32_t)destinationSpan.texture->_height;
+                    bp.dst.pitch = (uint32_t)destinationSpan.pitch;
+                    bp.dst.tiled = destinationSpan.tiled ? 1u : 0u;
+                    bp.src_x = sourceSpan.originXByte / bpp;
+                    bp.src_y = sourceSpan.originY;
+                    bp.dst_x = destinationSpan.originXByte / bpp;
+                    bp.dst_y = destinationSpan.originY;
+                    bp.width = (uint32_t)(rowBytes / bpp);
+                    bp.height = (uint32_t)rows;
+                    bp.bpp = bpp;
+                    if (run_blt_copy(bp))
+                        return;
+                }
+            } else if ((sourceSpan.buffer && destinationSpan.texture && texOkDst) ||
+                       (sourceSpan.texture && destinationSpan.buffer && texOkSrc)) {
+                NXTexture *tex = sourceSpan.texture ? sourceSpan.texture : destinationSpan.texture;
+                NXBuffer *buf = sourceSpan.buffer ? sourceSpan.buffer : destinationSpan.buffer;
+                const NXBlitSpan &bufSpan = sourceSpan.buffer ? sourceSpan : destinationSpan;
+                const NXBlitSpan &texSpan = sourceSpan.texture ? sourceSpan : destinationSpan;
+                const uint32_t bpp = tex->_bpp ? tex->_bpp : 4u;
+                const uint64_t bufAddr = nx_bo_gpu_addr(buf->_bo) + bufSpan.offset;
+                if ((bufAddr & 63ull) == 0 && (bufSpan.pitch % bpp) == 0 && (bufSpan.pitch & 3u) == 0 &&
+                    (rowBytes % bpp) == 0 && (texSpan.originXByte % bpp) == 0 &&
+                    bufSpan.pitch <= 262140u && rows <= 32767u && (rowBytes / bpp) <= 32767u) {
+                    if (sourceSpan.buffer && sourceSpan.buffer->_hostPtr)
+                        [sourceSpan.buffer nx_syncFromHost:"blt"];
+                    else if (sourceSpan.texture && sourceSpan.texture->_buffer && sourceSpan.texture->_buffer->_hostPtr)
+                        [sourceSpan.texture->_buffer nx_syncFromHost:"blt"];
+                    nx_cmd_blt_copy_params bp{};
+                    nx_cmd_blt_surface bs{};
+                    bs.addr = bufAddr;
+                    bs.width = (uint32_t)(bufSpan.pitch / bpp);
+                    bs.height = (uint32_t)rows;
+                    bs.pitch = (uint32_t)bufSpan.pitch;
+                    bs.tiled = 0;
+                    nx_cmd_blt_surface ts{};
+                    ts.addr = nx_bo_gpu_addr(tex->_bo);
+                    ts.width = (uint32_t)tex->_width;
+                    ts.height = (uint32_t)tex->_height;
+                    ts.pitch = (uint32_t)texSpan.pitch;
+                    ts.tiled = texSpan.tiled ? 1u : 0u;
+                    if (sourceSpan.buffer) {
+                        bp.src = bs;
+                        bp.dst = ts;
+                        bp.src_x = 0;
+                        bp.src_y = 0;
+                        bp.dst_x = texSpan.originXByte / bpp;
+                        bp.dst_y = texSpan.originY;
+                    } else {
+                        bp.src = ts;
+                        bp.dst = bs;
+                        bp.src_x = texSpan.originXByte / bpp;
+                        bp.src_y = texSpan.originY;
+                        bp.dst_x = 0;
+                        bp.dst_y = 0;
+                    }
+                    bp.width = (uint32_t)(rowBytes / bpp);
+                    bp.height = (uint32_t)rows;
+                    bp.bpp = bpp;
+                    if (run_blt_copy(bp))
+                        return;
+                } else if (sourceSpan.buffer && destinationSpan.texture && texOkDst &&
+                           __atomic_load_n(&buf->_inFlightGpuWrites, __ATOMIC_ACQUIRE) == 0 &&
+                           (rowBytes % bpp) == 0 && (texSpan.originXByte % bpp) == 0 &&
+                           rows <= 32767u && (rowBytes / bpp) <= 32767u) {
+                    /* 非 64B 基址或非 4B 行距对齐的 buf->tex（常见于 glTexSubImage2D 上传 R8/A8 字形或图标）：
+                     * 只要没有任何在途 GPU 写入 src 缓冲（允许跨多 CB 共享只读 staging ring buffer），
+                     * 按 64B 对齐行距拷入 64 KiB 暂存 BO 分带异步 GPU BLT，
+                     * 全程不触碰在途 dst 纹理的 CPU 映射，零 drain 完成上传。 */
+                    const uint32_t alignedPitch = (uint32_t)((rowBytes + 63u) & ~(NSUInteger)63u);
+                    if (alignedPitch > 0 && alignedPitch <= 65536u && alignedPitch <= 262140u) {
+                        if (sourceSpan.buffer->_hostPtr)
+                            [sourceSpan.buffer nx_syncFromHost:"blt"];
+                        uint8_t *src = sourceSpan.address();
+                        const NSUInteger maxBandRows = 65536u / alignedPitch;
+                        NSUInteger doneRows = 0;
+                        bool allOk = true;
+                        while (doneRows < rows) {
+                            const NSUInteger bandRows = std::min(rows - doneRows, maxBandRows);
+                            const uint32_t slot = _device->_computeNextSlot++ % NX_COMPUTE_SCRATCH_SLOTS;
+                            dispatch_semaphore_wait(_device->_computeSlotFree[slot], DISPATCH_TIME_FOREVER);
+                            if (![_device nx_ensureComputeScratchSlot:slot
+                                                            needState:NO
+                                                            needTable:NO
+                                                            needBytes:YES
+                                                           batchBytes:4096
+                                                                error:NULL]) {
+                                dispatch_semaphore_signal(_device->_computeSlotFree[slot]);
+                                allOk = false;
+                                break;
+                            }
+                            uint8_t *stageDst = (uint8_t *)_device->_computeBytesMap[slot];
+                            for (NSUInteger r = 0; r < bandRows; r++) {
+                                memcpy(stageDst + r * alignedPitch,
+                                       src + (doneRows + r) * bufSpan.pitch,
+                                       rowBytes);
+                            }
+                            nx_cmd_blt_copy_params bp{};
+                            bp.src.addr = nx_bo_gpu_addr(_device->_computeBytesBO[slot]);
+                            bp.src.width = alignedPitch / bpp;
+                            bp.src.height = (uint32_t)bandRows;
+                            bp.src.pitch = alignedPitch;
+                            bp.src.tiled = 0;
+                            bp.dst.addr = nx_bo_gpu_addr(tex->_bo);
+                            bp.dst.width = (uint32_t)tex->_width;
+                            bp.dst.height = (uint32_t)tex->_height;
+                            bp.dst.pitch = (uint32_t)texSpan.pitch;
+                            bp.dst.tiled = texSpan.tiled ? 1u : 0u;
+                            bp.src_x = 0;
+                            bp.src_y = 0;
+                            bp.dst_x = texSpan.originXByte / bpp;
+                            bp.dst_y = texSpan.originY + (uint32_t)doneRows;
+                            bp.width = (uint32_t)(rowBytes / bpp);
+                            bp.height = (uint32_t)bandRows;
+                            bp.bpp = bpp;
+                            if (!run_blt_copy_with_src(_device->_computeBytesBO[slot], slot, true, bp)) {
+                                dispatch_semaphore_signal(_device->_computeSlotFree[slot]);
+                                allOk = false;
+                                break;
+                            }
+                            doneRows += bandRows;
+                        }
+                        if (allOk)
                             return;
-                        nx_oslog_msg("blt-copy fallback to CPU (%s)", berr);
                     }
                 }
+            } else if (sourceSpan.buffer && destinationSpan.buffer && rows == 1) {
+                const uint64_t sAddr = nx_bo_gpu_addr(srcBO) + sourceSpan.offset;
+                const uint64_t dAddr = nx_bo_gpu_addr(dstBO) + destinationSpan.offset;
+                constexpr uint32_t kRowBytes = 4096u;
+                const uint64_t fullRows = rowBytes / kRowBytes;
+                if ((sAddr & 63ull) == 0 && (dAddr & 63ull) == 0 &&
+                    fullRows >= 1u && fullRows <= 32767u) {
+                    if (sourceSpan.buffer->_hostPtr)
+                        [sourceSpan.buffer nx_syncFromHost:"blt"];
+                    nx_cmd_blt_copy_params bp{};
+                    bp.src.addr = sAddr;
+                    bp.src.width = kRowBytes / 4u;
+                    bp.src.height = (uint32_t)fullRows;
+                    bp.src.pitch = kRowBytes;
+                    bp.src.tiled = 0;
+                    bp.dst.addr = dAddr;
+                    bp.dst.width = kRowBytes / 4u;
+                    bp.dst.height = (uint32_t)fullRows;
+                    bp.dst.pitch = kRowBytes;
+                    bp.dst.tiled = 0;
+                    bp.width = kRowBytes / 4u;
+                    bp.height = (uint32_t)fullRows;
+                    bp.bpp = 4u;
+                    if (run_blt_copy(bp)) {
+                        const NSUInteger copied = (NSUInteger)fullRows * kRowBytes;
+                        if (copied < rowBytes) {
+                            [self nx_drainBeforeCpuAccess:sourceSpan.buffer other:destinationSpan.buffer];
+                            uint8_t *src = sourceSpan.address();
+                            uint8_t *dst = destinationSpan.address();
+                            memmove(dst + copied, src + copied, rowBytes - copied);
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+        [self nx_drainBeforeCpuAccess:(sourceSpan.texture ?: (id)sourceSpan.buffer)
+                                other:(destinationSpan.texture ?: (id)destinationSpan.buffer)];
+        uint8_t *src = sourceSpan.address();
+        uint8_t *dst = destinationSpan.address();
+        if (totalBytes >= (16u << 10)) {
+            static uint32_t s_cpu_blit_log = 0;
+            if (__atomic_fetch_add(&s_cpu_blit_log, 1, __ATOMIC_RELAXED) < 12) {
+                nx_oslog_msg("cpu-blit #%u: %s->%s bytes=%lu (%lux%lu) tiled=%d->%d off=%lu->%lu pitch=%lu->%lu",
+                             s_cpu_blit_log,
+                             sourceSpan.buffer ? "buf" : "tex",
+                             destinationSpan.buffer ? "buf" : "tex",
+                             (unsigned long)totalBytes, (unsigned long)rowBytes, (unsigned long)rows,
+                             sourceSpan.tiled ? 1 : 0, destinationSpan.tiled ? 1 : 0,
+                             (unsigned long)sourceSpan.offset, (unsigned long)destinationSpan.offset,
+                             (unsigned long)sourceSpan.pitch, (unsigned long)destinationSpan.pitch);
             }
         }
         if (sourceSpan.tiled || destinationSpan.tiled) {
@@ -288,7 +559,13 @@ typedef void (^NXBlitOperation)(void);
         _error = nx_make_error(@"NativeXe: invalid blit fill buffer or range");
         return;
     }
-    [self nx_recordOperation:^{ memset(span.address(), value, range.length); }];
+    [self nx_trackResource:resource];
+    if ([resource isKindOfClass:[NXBuffer class]])
+        [self nx_trackWriteBuffer:(NXBuffer *)resource];
+    [self nx_recordOperation:^{
+        [self nx_drainBeforeCpuAccess:resource other:nil];
+        memset(span.address(), value, range.length);
+    }];
 }
 
 - (void)copyFromBuffer:(id<MTLBuffer>)source sourceOffset:(NSUInteger)sourceOffset
@@ -332,6 +609,7 @@ typedef void (^NXBlitOperation)(void);
             [self nx_trackResource:dstTex];
             [self nx_recordWrittenTexture:dstTex];
             [self nx_recordOperation:^{
+                [self nx_drainBeforeCpuAccess:srcTex other:dstTex];
                 if (srcTex->_bo && dstTex->_bo) {
                     void *s = srcTex->_cpu ? srcTex->_cpu : nx_bo_map(srcTex->_bo);
                     void *d = dstTex->_cpu ? dstTex->_cpu : nx_bo_map(dstTex->_bo);
@@ -439,6 +717,18 @@ typedef void (^NXBlitOperation)(void);
     if (options != MTLBlitOptionNone || !bpp ||
         !nx_blit_texture(_device, destination, slice, level, origin, size, &dst) ||
         !nx_blit_buffer(_device, source, offset, pitch, size.width * bpp, size.height, &src)) {
+        static uint32_t s_blit_fail_log = 0;
+        if (__atomic_fetch_add(&s_blit_fail_log, 1, __ATOMIC_RELAXED) < 12) {
+            nx_oslog_msg("blit-b2t-fail: opt=%lu bpp=%lu bufLen=%lu off=%lu pitch=%lu sz=%lux%lux%lu dstType=%lu fmt=%lu dst=%lux%lu mips=%lu sl=%lu lv=%lu org=%lu,%lu,%lu",
+                         (unsigned long)options, (unsigned long)bpp,
+                         (unsigned long)source.length, (unsigned long)offset, (unsigned long)pitch,
+                         (unsigned long)size.width, (unsigned long)size.height, (unsigned long)size.depth,
+                         (unsigned long)destination.textureType, (unsigned long)destination.pixelFormat,
+                         (unsigned long)destination.width, (unsigned long)destination.height,
+                         (unsigned long)destination.mipmapLevelCount,
+                         (unsigned long)slice, (unsigned long)level,
+                         (unsigned long)origin.x, (unsigned long)origin.y, (unsigned long)origin.z);
+        }
         _error = nx_make_error(@"NativeXe: invalid blit buffer-to-texture copy");
         return;
     }
@@ -616,7 +906,7 @@ static void nx_mipmap_box_filter_pixel(MTLPixelFormat fmt,
         return;
     }
     NXTexture *t = (NXTexture *)texture;
-    if (t->_mipmapLevels <= 1 || !t->_cpu || !nx_mipmap_format_supported(t->_pixelFormat)) {
+    if (t->_mipmapLevels <= 1 || ![t nx_ensureCpuMap] || !nx_mipmap_format_supported(t->_pixelFormat)) {
         nx_oslog_msg("generateMipmaps unsupported: fmt=%lu levels=%lu cpu=%d",
                      (unsigned long)t->_pixelFormat, (unsigned long)t->_mipmapLevels,
                      t->_cpu != NULL);
@@ -626,6 +916,7 @@ static void nx_mipmap_box_filter_pixel(MTLPixelFormat fmt,
     [self nx_recordWrittenTexture:t];
     [self nx_trackResource:t];
     [self nx_recordOperation:^{
+        [self nx_drainBeforeCpuAccess:t other:nil];
         const MTLPixelFormat fmt = t->_pixelFormat;
         const uint32_t bpp = t->_bpp ? t->_bpp : 4u;
         const NSUInteger slices = t->_arrayLength ? t->_arrayLength : 1u;

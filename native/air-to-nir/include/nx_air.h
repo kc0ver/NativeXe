@@ -27,6 +27,10 @@ typedef struct nx_air_module nx_air_module;
 
 /* 解析 .metallib / AIR 容器。失败返回 NULL 并在 err 写入原因。 */
 nx_air_module *nx_air_parse(const void *data, size_t size, char *err, size_t errlen);
+/* 解析单个 LLVM AIR bitcode 块（0x0B17C0DE wrapper 或裸 BC 0xC0 0xDE，如 _MTLFunctionInternal.bitcodeData）。 */
+nx_air_module *nx_air_parse_bitcode(const void *data, size_t size,
+                                    const char *func_name, nx_air_stage stage,
+                                    char *err, size_t errlen);
 void nx_air_module_destroy(nx_air_module *m);
 
 size_t nx_air_function_count(const nx_air_module *m);
@@ -85,6 +89,44 @@ typedef struct nx_air_options {
  * 返回入口点的常量个数（max 限制写入 out 的条数）。 */
 size_t nx_air_function_constant_list(nx_air_module *m, size_t i,
                                      nx_air_func_constant_info *out, size_t max);
+
+typedef enum nx_air_arg_kind {
+    NX_AIR_ARG_BUFFER = 0,            /* MTLArgumentTypeBuffer */
+    NX_AIR_ARG_THREADGROUP_MEM = 1,   /* MTLArgumentTypeThreadgroupMemory */
+    NX_AIR_ARG_TEXTURE = 2,           /* MTLArgumentTypeTexture */
+    NX_AIR_ARG_SAMPLER = 3,           /* MTLArgumentTypeSampler */
+} nx_air_arg_kind;
+
+typedef struct nx_air_struct_member_info {
+    uint32_t offset;
+    uint32_t size;
+    char name[128];
+    char type_name[64];
+} nx_air_struct_member_info;
+
+typedef struct nx_air_arg_info {
+    uint32_t kind;          /* nx_air_arg_kind */
+    uint32_t index;         /* [[buffer(N)]] / [[texture(N)]] / [[sampler(N)]] */
+    uint32_t access;        /* 0=read, 1=read_write, 2=write (MTLArgumentAccess) */
+    uint32_t active;        /* 1=active (!unused), 0=unused */
+    uint32_t array_length;  /* >= 1 */
+    uint32_t buffer_size;   /* bytes */
+    uint32_t buffer_align;  /* bytes */
+    uint32_t tex_dim;       /* 1=1D, 2=2D, 3=3D, 4=Cube, 5=Buffer, 6=2DMS */
+    uint32_t tex_array;     /* 0 or 1 */
+    uint32_t tex_depth;     /* 0 or 1 */
+    uint32_t member_start;  /* 起始偏移（索引进 members_out） */
+    uint32_t member_count;  /* struct 成员数 */
+    char name[128];
+    char type_name[128];
+} nx_air_arg_info;
+
+/* 查询入口点的资源绑定参数（buffer/threadgroup/texture/sampler）用于 Metal PipelineReflection。
+ * out / members_out 均可传 NULL；返回参数个数，members_total（可 NULL）返回结构体成员总数。 */
+size_t nx_air_function_arguments(nx_air_module *m, size_t i,
+                                 nx_air_arg_info *out, size_t max,
+                                 nx_air_struct_member_info *members_out, size_t members_max,
+                                 size_t *members_total);
 
 /* 把第 i 个入口点翻译成 NIR。
  * nir_options 由 nx_compile_nir_options() 提供（Intel brw 后端的 NIR 选项）；

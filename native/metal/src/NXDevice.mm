@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fnmatch.h>
 #include <mach/mach.h>
@@ -186,6 +187,239 @@ static bool nx_process_allowed(const char *me, mach_port_t accelPort)
 - (uint64_t)registryID;
 @end
 
+// ---- Pipeline Reflection（供 AppleMetalOpenGLRenderer / RenderBox 等查询 uniform buffer / texture / sampler 绑定槽）----
+@interface NXStructMember : NSObject {
+@public
+    NSString *_name;
+    NSUInteger _offset;
+    MTLDataType _dataType;
+    NSUInteger _argumentIndex;
+}
+@end
+
+@implementation NXStructMember
++ (BOOL)resolveInstanceMethod:(SEL)sel { return nx_install_catchall_stub(self, sel) || [super resolveInstanceMethod:sel]; }
+- (BOOL)isKindOfClass:(Class)aClass { return [super isKindOfClass:aClass] || aClass == [MTLStructMember class]; }
+- (NSString *)name { return _name ?: @""; }
+- (NSUInteger)offset { return _offset; }
+- (MTLDataType)dataType { return _dataType; }
+- (NSUInteger)argumentIndex { return _argumentIndex; }
+- (MTLStructType *)structType { return nil; }
+- (MTLArrayType *)arrayType { return nil; }
+- (MTLTextureReferenceType *)textureReferenceType { return nil; }
+- (MTLPointerType *)pointerType { return nil; }
+@end
+
+@interface NXStructType : NSObject {
+@public
+    NSArray<NXStructMember *> *_members;
+}
+@end
+
+@implementation NXStructType
++ (BOOL)resolveInstanceMethod:(SEL)sel { return nx_install_catchall_stub(self, sel) || [super resolveInstanceMethod:sel]; }
+- (BOOL)isKindOfClass:(Class)aClass { return [super isKindOfClass:aClass] || aClass == [MTLStructType class] || aClass == [MTLType class]; }
+- (MTLDataType)dataType { return MTLDataTypeStruct; }
+- (NSArray<MTLStructMember *> *)members { return (NSArray<MTLStructMember *> *)(_members ?: @[]); }
+- (MTLStructMember *)memberByName:(NSString *)name
+{
+    for (NXStructMember *m in _members) {
+        if ([m->_name isEqualToString:name])
+            return (MTLStructMember *)m;
+    }
+    return nil;
+}
+@end
+
+@interface NXArgument : NSObject {
+@public
+    NSString *_name;
+    MTLArgumentType _type;
+    MTLArgumentAccess _access;
+    NSUInteger _index;
+    BOOL _active;
+    NSUInteger _arrayLength;
+    NSUInteger _bufferAlignment;
+    NSUInteger _bufferDataSize;
+    MTLDataType _bufferDataType;
+    NXStructType *_bufferStructType;
+    MTLTextureType _textureType;
+    MTLDataType _textureDataType;
+    BOOL _isDepthTexture;
+}
+@end
+
+@implementation NXArgument
++ (BOOL)resolveInstanceMethod:(SEL)sel { return nx_install_catchall_stub(self, sel) || [super resolveInstanceMethod:sel]; }
+- (BOOL)isKindOfClass:(Class)aClass { return [super isKindOfClass:aClass] || aClass == [MTLArgument class]; }
+- (NSString *)name { return _name ?: @""; }
+- (MTLArgumentType)type { return _type; }
+- (MTLArgumentAccess)access { return _access; }
+- (NSUInteger)index { return _index; }
+- (BOOL)isActive { return _active; }
+- (BOOL)active { return _active; }
+- (BOOL)isUsed { return _active; }
+- (BOOL)used { return _active; }
+- (BOOL)isArgument { return YES; }
+- (NSUInteger)arrayLength { return _arrayLength; }
+- (NSUInteger)bufferAlignment { return _bufferAlignment; }
+- (NSUInteger)bufferDataSize { return _bufferDataSize; }
+- (MTLDataType)bufferDataType { return _bufferDataType; }
+- (MTLStructType *)bufferStructType { return (MTLStructType *)_bufferStructType; }
+- (MTLPointerType *)bufferPointerType { return nil; }
+- (NSUInteger)threadgroupMemoryAlignment { return _bufferAlignment; }
+- (NSUInteger)threadgroupMemoryDataSize { return _bufferDataSize; }
+- (MTLTextureType)textureType { return _textureType; }
+- (MTLDataType)textureDataType { return _textureDataType; }
+- (BOOL)isDepthTexture { return _isDepthTexture; }
+@end
+
+@interface NXRenderPipelineReflection : NSObject {
+@public
+    NSArray<NXArgument *> *_vertexArguments;
+    NSArray<NXArgument *> *_fragmentArguments;
+}
+@end
+
+@implementation NXRenderPipelineReflection
++ (BOOL)resolveInstanceMethod:(SEL)sel { return nx_install_catchall_stub(self, sel) || [super resolveInstanceMethod:sel]; }
+- (BOOL)isKindOfClass:(Class)aClass { return [super isKindOfClass:aClass] || aClass == [MTLRenderPipelineReflection class]; }
+- (NSArray<MTLArgument *> *)vertexArguments { return (NSArray<MTLArgument *> *)(_vertexArguments ?: @[]); }
+- (NSArray<MTLArgument *> *)fragmentArguments { return (NSArray<MTLArgument *> *)(_fragmentArguments ?: @[]); }
+- (NSArray<id<MTLBinding>> *)vertexBindings { return (NSArray<id<MTLBinding>> *)(_vertexArguments ?: @[]); }
+- (NSArray<id<MTLBinding>> *)fragmentBindings { return (NSArray<id<MTLBinding>> *)(_fragmentArguments ?: @[]); }
+- (NSArray<MTLArgument *> *)tileArguments { return @[]; }
+- (NSArray<id<MTLBinding>> *)tileBindings { return @[]; }
+- (NSArray<id<MTLBinding>> *)objectBindings { return @[]; }
+- (NSArray<id<MTLBinding>> *)meshBindings { return @[]; }
+@end
+
+@interface NXComputePipelineReflection : NSObject {
+@public
+    NSArray<NXArgument *> *_arguments;
+}
+@end
+
+@implementation NXComputePipelineReflection
++ (BOOL)resolveInstanceMethod:(SEL)sel { return nx_install_catchall_stub(self, sel) || [super resolveInstanceMethod:sel]; }
+- (BOOL)isKindOfClass:(Class)aClass { return [super isKindOfClass:aClass] || aClass == [MTLComputePipelineReflection class]; }
+- (NSArray<MTLArgument *> *)arguments { return (NSArray<MTLArgument *> *)(_arguments ?: @[]); }
+- (NSArray<id<MTLBinding>> *)bindings { return (NSArray<id<MTLBinding>> *)(_arguments ?: @[]); }
+@end
+
+static MTLDataType nx_mtl_data_type_from_air(const char *tn, BOOL isTexture)
+{
+    if (!tn || !*tn)
+        return isTexture ? MTLDataTypeFloat : MTLDataTypeStruct;
+    if (isTexture) {
+        if (strstr(tn, "<half") || strstr(tn, "half")) return MTLDataTypeHalf;
+        if (strstr(tn, "<uint") || strstr(tn, "uint")) return MTLDataTypeUInt;
+        if (strstr(tn, "<int")  || strstr(tn, "int"))  return MTLDataTypeInt;
+        if (strstr(tn, "<ushort")) return MTLDataTypeUShort;
+        if (strstr(tn, "<short"))  return MTLDataTypeShort;
+        return MTLDataTypeFloat;
+    }
+    if (strstr(tn, "float4x4")) return MTLDataTypeFloat4x4;
+    if (strstr(tn, "float4x3")) return MTLDataTypeFloat4x3;
+    if (strstr(tn, "float3x4")) return MTLDataTypeFloat3x4;
+    if (strstr(tn, "float3x3")) return MTLDataTypeFloat3x3;
+    if (strstr(tn, "float2x2")) return MTLDataTypeFloat2x2;
+    if (strstr(tn, "float4"))   return MTLDataTypeFloat4;
+    if (strstr(tn, "float3"))   return MTLDataTypeFloat3;
+    if (strstr(tn, "float2"))   return MTLDataTypeFloat2;
+    if (strstr(tn, "float"))    return MTLDataTypeFloat;
+    if (strstr(tn, "half4"))    return MTLDataTypeHalf4;
+    if (strstr(tn, "half3"))    return MTLDataTypeHalf3;
+    if (strstr(tn, "half2"))    return MTLDataTypeHalf2;
+    if (strstr(tn, "half"))     return MTLDataTypeHalf;
+    if (strstr(tn, "uint4"))    return MTLDataTypeUInt4;
+    if (strstr(tn, "uint3"))    return MTLDataTypeUInt3;
+    if (strstr(tn, "uint2"))    return MTLDataTypeUInt2;
+    if (strstr(tn, "uint"))     return MTLDataTypeUInt;
+    if (strstr(tn, "int4"))     return MTLDataTypeInt4;
+    if (strstr(tn, "int3"))     return MTLDataTypeInt3;
+    if (strstr(tn, "int2"))     return MTLDataTypeInt2;
+    if (strstr(tn, "int"))      return MTLDataTypeInt;
+    if (strstr(tn, "ushort"))   return MTLDataTypeUShort;
+    if (strstr(tn, "short"))    return MTLDataTypeShort;
+    if (strstr(tn, "uchar"))    return MTLDataTypeUChar;
+    if (strstr(tn, "char"))     return MTLDataTypeChar;
+    if (strstr(tn, "bool"))     return MTLDataTypeBool;
+    return MTLDataTypeStruct;
+}
+
+static MTLTextureType nx_mtl_tex_type_from_air(uint32_t dim, uint32_t isArray)
+{
+    switch (dim) {
+    case 1: return isArray ? MTLTextureType1DArray : MTLTextureType1D;
+    case 2: return isArray ? MTLTextureType2DArray : MTLTextureType2D;
+    case 3: return MTLTextureType3D;
+    case 4: return isArray ? MTLTextureTypeCubeArray : MTLTextureTypeCube;
+    case 5: return MTLTextureTypeTextureBuffer;
+    case 6: return isArray ? MTLTextureType2DMultisampleArray : MTLTextureType2DMultisample;
+    default: return MTLTextureType2D;
+    }
+}
+
+static NSArray<NXArgument *> *nx_build_arguments_for_function(NXFunction *fn)
+{
+    if (!fn || !fn->_library || !fn->_library->_module)
+        return @[];
+    size_t memberTotal = 0;
+    const size_t n = nx_air_function_arguments(fn->_library->_module, fn->_index,
+                                               NULL, 0, NULL, 0, &memberTotal);
+    if (n == 0)
+        return @[];
+    std::vector<nx_air_arg_info> raw(n);
+    std::vector<nx_air_struct_member_info> members(memberTotal);
+    nx_air_function_arguments(fn->_library->_module, fn->_index,
+                              raw.data(), raw.size(),
+                              members.empty() ? NULL : members.data(), members.size(),
+                              NULL);
+    NSMutableArray<NXArgument *> *out = [NSMutableArray arrayWithCapacity:n];
+    for (size_t i = 0; i < n; i++) {
+        const nx_air_arg_info &a = raw[i];
+        NXArgument *obj = [NXArgument new];
+        obj->_name = a.name[0] ? [NSString stringWithUTF8String:a.name] : @"";
+        obj->_type = (MTLArgumentType)a.kind;
+        obj->_access = (MTLArgumentAccess)a.access;
+        obj->_index = a.index;
+        obj->_active = a.active != 0;
+        obj->_arrayLength = a.array_length ? a.array_length : 1;
+        obj->_bufferAlignment = a.buffer_align ? a.buffer_align : 1;
+        obj->_bufferDataSize = a.buffer_size;
+        if (a.kind == NX_AIR_ARG_TEXTURE) {
+            obj->_textureType = nx_mtl_tex_type_from_air(a.tex_dim, a.tex_array);
+            obj->_textureDataType = nx_mtl_data_type_from_air(a.type_name, YES);
+            obj->_isDepthTexture = a.tex_depth != 0;
+            obj->_bufferDataType = MTLDataTypeNone;
+        } else if (a.kind == NX_AIR_ARG_BUFFER || a.kind == NX_AIR_ARG_THREADGROUP_MEM) {
+            obj->_bufferDataType = a.member_count
+                ? MTLDataTypeStruct
+                : nx_mtl_data_type_from_air(a.type_name, NO);
+            if (a.member_count && a.member_start + a.member_count <= members.size()) {
+                NSMutableArray<NXStructMember *> *marr = [NSMutableArray arrayWithCapacity:a.member_count];
+                for (uint32_t m = 0; m < a.member_count; m++) {
+                    const nx_air_struct_member_info &mi = members[a.member_start + m];
+                    NXStructMember *sm = [NXStructMember new];
+                    sm->_name = mi.name[0] ? [NSString stringWithUTF8String:mi.name] : @"";
+                    sm->_offset = mi.offset;
+                    sm->_dataType = nx_mtl_data_type_from_air(mi.type_name, NO);
+                    sm->_argumentIndex = m;
+                    [marr addObject:sm];
+                }
+                NXStructType *st = [NXStructType new];
+                st->_members = marr;
+                obj->_bufferStructType = st;
+            }
+        } else {
+            obj->_bufferDataType = MTLDataTypeNone;
+        }
+        [out addObject:obj];
+    }
+    return out;
+}
+
 @implementation NXDevice
 
 + (BOOL)resolveInstanceMethod:(SEL)sel
@@ -228,6 +462,9 @@ static bool nx_process_allowed(const char *me, mach_port_t accelPort)
     dispatch_queue_set_specific(_waitQueue, (__bridge void *)_waitQueue, (__bridge void *)_waitQueue, NULL);
     for (uint32_t s = 0; s < NX_RENDER_SCRATCH_SLOTS; s++)
         _renderSlotFree[s] = dispatch_semaphore_create(1);
+    for (uint32_t s = 0; s < NX_COMPUTE_SCRATCH_SLOTS; s++)
+        _computeSlotFree[s] = dispatch_semaphore_create(1);
+    _defaultMocs = nx_mocs_default(&_devinfo);
     // Hardware timeline syncobj wait is enabled by default (XeGfx.kext _idr_preload
     // preemption_level 1 panic is fixed in M4 Track 1); set NX_USE_TIMELINE=0 to fall back to GEM_WAIT.
     const char *useTl = getenv("NX_USE_TIMELINE");
@@ -313,24 +550,26 @@ static bool nx_process_allowed(const char *me, mach_port_t accelPort)
         nx_cmd_destroy(_computeCmdBuf);
         _computeCmdBuf = NULL;
     }
-    if (_computeBatchBO && _dev) {
-        nx_bo_free(_dev, _computeBatchBO);
-        _computeBatchBO = NULL;
-    }
-    if (_computeBytesBO && _dev) {
-        nx_bo_free(_dev, _computeBytesBO);
-        _computeBytesBO = NULL;
-        _computeBytesMap = NULL;
-    }
-    if (_computeTableBO && _dev) {
-        nx_bo_free(_dev, _computeTableBO);
-        _computeTableBO = NULL;
-        _computeTableMap = NULL;
-    }
-    if (_computeStateBO && _dev) {
-        nx_bo_free(_dev, _computeStateBO);
-        _computeStateBO = NULL;
-        _computeStateMap = NULL;
+    for (uint32_t s = 0; s < NX_COMPUTE_SCRATCH_SLOTS; s++) {
+        if (_computeBatchBO[s] && _dev) {
+            nx_bo_free(_dev, _computeBatchBO[s]);
+            _computeBatchBO[s] = NULL;
+        }
+        if (_computeBytesBO[s] && _dev) {
+            nx_bo_free(_dev, _computeBytesBO[s]);
+            _computeBytesBO[s] = NULL;
+            _computeBytesMap[s] = NULL;
+        }
+        if (_computeTableBO[s] && _dev) {
+            nx_bo_free(_dev, _computeTableBO[s]);
+            _computeTableBO[s] = NULL;
+            _computeTableMap[s] = NULL;
+        }
+        if (_computeStateBO[s] && _dev) {
+            nx_bo_free(_dev, _computeStateBO[s]);
+            _computeStateBO[s] = NULL;
+            _computeStateMap[s] = NULL;
+        }
     }
     if (_renderTimeline && _dev) {
         nx_timeline_destroy(_dev, _renderTimeline);
@@ -431,13 +670,14 @@ static bool nx_process_allowed(const char *me, mach_port_t accelPort)
     return YES;
 }
 
-- (BOOL)nx_ensureComputeScratchNeedState:(BOOL)needState
-                               needTable:(BOOL)needTable
-                               needBytes:(BOOL)needBytes
-                              batchBytes:(size_t)batchBytes
-                                   error:(NSError **)err
+- (BOOL)nx_ensureComputeScratchSlot:(uint32_t)slot
+                          needState:(BOOL)needState
+                          needTable:(BOOL)needTable
+                          needBytes:(BOOL)needBytes
+                         batchBytes:(size_t)batchBytes
+                              error:(NSError **)err
 {
-    if (!_dev) {
+    if (!_dev || slot >= NX_COMPUTE_SCRATCH_SLOTS) {
         nx_fail(err, @"NativeXe: no backend device");
         return NO;
     }
@@ -463,15 +703,15 @@ static bool nx_process_allowed(const char *me, mach_port_t accelPort)
             *slotMap = mp;
         return YES;
     };
-    if (needState && !ensure_bo(&_computeStateBO, &_computeStateMap, NX_CMD_STATE_MEM_SIZE, "state"))
+    if (needState && !ensure_bo(&_computeStateBO[slot], &_computeStateMap[slot], NX_CMD_STATE_MEM_SIZE, "state"))
         return NO;
-    if (needTable && !ensure_bo(&_computeTableBO, &_computeTableMap, 4096, "table"))
+    if (needTable && !ensure_bo(&_computeTableBO[slot], &_computeTableMap[slot], 32768u, "table"))
         return NO;
-    if (needBytes && !ensure_bo(&_computeBytesBO, &_computeBytesMap, 8u * 4096u, "bytes"))
+    if (needBytes && !ensure_bo(&_computeBytesBO[slot], &_computeBytesMap[slot], 65536u, "bytes"))
         return NO;
     if (batchBytes > 0) {
         const size_t wantBatch = batchBytes > 16384u ? ((batchBytes + 4095u) & ~(size_t)4095u) : 16384u;
-        if (!ensure_bo(&_computeBatchBO, NULL, wantBatch, "batch"))
+        if (!ensure_bo(&_computeBatchBO[slot], NULL, wantBatch, "batch"))
             return NO;
     }
     if (!_computeCmdBuf) {
@@ -1140,13 +1380,203 @@ static NxVmRangeKind nx_classify_vm_range(void *pointer, size_t pageSize)
     return nil;
 }
 
+static NSData *nx_glir_to_air_bitcode(const void *glir, size_t size)
+{
+    if (!glir || size < 4)
+        return nil;
+    using fn_ctx_create_t = void *(*)(void);
+    using fn_ctx_dispose_t = void (*)(void *);
+    using fn_mod_dispose_t = void (*)(void *);
+    using fn_write_bc_t = void *(*)(void *);
+    using fn_buf_start_t = const char *(*)(void *);
+    using fn_buf_size_t = size_t (*)(void *);
+    using fn_buf_dispose_t = void (*)(void *);
+    using fn_glvm_init_t = void (*)(void);
+    using fn_glvm_gen_t = void *(*)(void *, const void *, size_t);
+
+    static struct {
+        bool ready;
+        fn_ctx_create_t ctx_create;
+        fn_ctx_dispose_t ctx_dispose;
+        fn_mod_dispose_t mod_dispose;
+        fn_write_bc_t write_bc;
+        fn_buf_start_t buf_start;
+        fn_buf_size_t buf_size;
+        fn_buf_dispose_t buf_dispose;
+        fn_glvm_gen_t glvm_gen;
+    } s_glvm = {};
+    static dispatch_once_t s_once;
+    dispatch_once(&s_once, ^{
+        void *llvm = dlopen("/System/Library/PrivateFrameworks/GPUCompiler.framework/Versions/32023/Libraries/libLLVM.dylib",
+                            RTLD_LAZY | RTLD_LOCAL);
+        void *glvm = dlopen("/System/Library/Frameworks/OpenGL.framework/Versions/A/Libraries/libGLVMPlugin32023.dylib",
+                            RTLD_LAZY | RTLD_LOCAL);
+        if (!llvm || !glvm) {
+            nx_oslog_msg("glir->air: dlopen failed (llvm=%p glvm=%p)", llvm, glvm);
+            return;
+        }
+        s_glvm.ctx_create  = (fn_ctx_create_t)dlsym(llvm, "LLVMContextCreate");
+        s_glvm.ctx_dispose = (fn_ctx_dispose_t)dlsym(llvm, "LLVMContextDispose");
+        s_glvm.mod_dispose = (fn_mod_dispose_t)dlsym(llvm, "LLVMDisposeModule");
+        s_glvm.write_bc    = (fn_write_bc_t)dlsym(llvm, "LLVMWriteBitcodeToMemoryBuffer");
+        s_glvm.buf_start   = (fn_buf_start_t)dlsym(llvm, "LLVMGetBufferStart");
+        s_glvm.buf_size    = (fn_buf_size_t)dlsym(llvm, "LLVMGetBufferSize");
+        s_glvm.buf_dispose = (fn_buf_dispose_t)dlsym(llvm, "LLVMDisposeMemoryBuffer");
+        auto glvm_init     = (fn_glvm_init_t)dlsym(glvm, "oglCodeGenServiceInitialize");
+        s_glvm.glvm_gen    = (fn_glvm_gen_t)dlsym(glvm, "oglCodeGenServiceGenerateIR");
+        if (s_glvm.ctx_create && s_glvm.ctx_dispose && s_glvm.mod_dispose &&
+            s_glvm.write_bc && s_glvm.buf_start && s_glvm.buf_size &&
+            s_glvm.buf_dispose && s_glvm.glvm_gen) {
+            if (glvm_init)
+                glvm_init();
+            s_glvm.ready = true;
+        } else {
+            nx_oslog_msg("glir->air: missing dlsym in libLLVM/libGLVMPlugin32023");
+        }
+    });
+    if (!s_glvm.ready)
+        return nil;
+
+    static os_unfair_lock s_glvm_lock = OS_UNFAIR_LOCK_INIT;
+    os_unfair_lock_lock(&s_glvm_lock);
+    NSData *out = nil;
+    void *ctx = s_glvm.ctx_create();
+    if (ctx) {
+        void *mod = s_glvm.glvm_gen(ctx, glir, size);
+        if (mod) {
+            void *buf = s_glvm.write_bc(mod);
+            if (buf) {
+                const char *ptr = s_glvm.buf_start(buf);
+                const size_t len = s_glvm.buf_size(buf);
+                if (ptr && len >= 4)
+                    out = [NSData dataWithBytes:ptr length:len];
+                s_glvm.buf_dispose(buf);
+            }
+            s_glvm.mod_dispose(mod);
+        }
+        s_glvm.ctx_dispose(ctx);
+    }
+    os_unfair_lock_unlock(&s_glvm_lock);
+    return out;
+}
+
+- (NXFunction *)nx_resolveFunction:(id<MTLFunction>)fn error:(NSError **)err
+{
+    if (!fn)
+        return nil;
+    if ([fn isKindOfClass:[NXFunction class]]) {
+        if (fn.device != self)
+            return nil;
+        return (NXFunction *)fn;
+    }
+    if (fn.device != self)
+        return nil;
+    /* Apple 私有 SPI（如 AppleMetalOpenGLRenderer 调用 _MTLDevice 的 newFunctionWithGLIR:）
+     * 会直接返回 _MTLFunctionInternal（其 device == self），从中提取 bitcodeData 包装成
+     * NXFunction 并按对象关联缓存，供后续 AIR->NIR 编译与 stage cache 复用。 */
+    static char kNXWrappedFunctionKey = 0;
+    @synchronized (fn) {
+        NXFunction *cached = objc_getAssociatedObject(fn, &kNXWrappedFunctionKey);
+        if (cached)
+            return cached;
+
+        id raw = nil;
+        SEL bcSel = sel_registerName("bitcodeData");
+        SEL bciSel = sel_registerName("bitcodeDataInternal");
+        if ([fn respondsToSelector:bcSel])
+            raw = ((id (*)(id, SEL))objc_msgSend)(fn, bcSel);
+        if (!raw && [fn respondsToSelector:bciSel])
+            raw = ((id (*)(id, SEL))objc_msgSend)(fn, bciSel);
+        if (!raw || ![raw isKindOfClass:[NSData class]]) {
+            static uint32_t s_nb_log = 0;
+            if (__atomic_fetch_add(&s_nb_log, 1, __ATOMIC_RELAXED) < 16)
+                nx_oslog_msg("wrap-fn: '%s' (%s) has no bitcodeData (raw=%s)",
+                             fn.name.UTF8String ?: "?", object_getClassName(fn),
+                             raw ? object_getClassName(raw) : "nil");
+            return nil;
+        }
+        NSData *bytes = [NSData dataWithData:(NSData *)raw];
+        if (bytes.length < 4)
+            return nil;
+
+        uint32_t magic = 0;
+        memcpy(&magic, bytes.bytes, sizeof(magic));
+        if (magic <= 4u) {
+            NSData *airData = nx_glir_to_air_bitcode(bytes.bytes, bytes.length);
+            if (!airData || airData.length < 4) {
+                static uint32_t s_gf_log = 0;
+                if (__atomic_fetch_add(&s_gf_log, 1, __ATOMIC_RELAXED) < 16)
+                    nx_oslog_msg("wrap-fn: GLIR->AIR failed for '%s' (magic=%u, %lu B)",
+                                 fn.name.UTF8String ?: "?", magic, (unsigned long)bytes.length);
+                return nil;
+            }
+            static uint32_t s_gok_log = 0;
+            if (__atomic_fetch_add(&s_gok_log, 1, __ATOMIC_RELAXED) < 16)
+                nx_oslog_msg("wrap-fn: GLIR (magic=%u, %lu B) -> AIR bitcode (%lu B)",
+                             magic, (unsigned long)bytes.length, (unsigned long)airData.length);
+            bytes = airData;
+        }
+
+        nx_air_stage st = NX_AIR_STAGE_KERNEL;
+        switch (fn.functionType) {
+        case MTLFunctionTypeVertex:   st = NX_AIR_STAGE_VERTEX;   break;
+        case MTLFunctionTypeFragment: st = NX_AIR_STAGE_FRAGMENT; break;
+        case MTLFunctionTypeKernel:   st = NX_AIR_STAGE_KERNEL;   break;
+        default:
+            nx_oslog_msg("wrap-fn: '%s' unsupported functionType=%lu",
+                         fn.name.UTF8String ?: "?", (unsigned long)fn.functionType);
+            return nil;
+        }
+
+        char e[512] = {};
+        nx_air_module *m = NULL;
+        if (memcmp(bytes.bytes, "MTLB", 4) == 0)
+            m = nx_air_parse(bytes.bytes, bytes.length, e, sizeof(e));
+        else
+            m = nx_air_parse_bitcode(bytes.bytes, bytes.length,
+                                     fn.name.UTF8String ?: "__main", st, e, sizeof(e));
+        if (!m) {
+            static uint32_t s_pe_log = 0;
+            if (__atomic_fetch_add(&s_pe_log, 1, __ATOMIC_RELAXED) < 16) {
+                const uint8_t *b = (const uint8_t *)bytes.bytes;
+                nx_oslog_msg("wrap-fn: '%s' (%s, %lu B, magic=%02x%02x%02x%02x) parse failed: %s",
+                             fn.name.UTF8String ?: "?", object_getClassName(fn),
+                             (unsigned long)bytes.length,
+                             b[0], b[1], b[2], b[3], e);
+            }
+            if (err)
+                *err = nx_make_error([NSString stringWithFormat:@"NativeXe: wrap function bitcode failed: %s", e]);
+            return nil;
+        }
+
+        NXLibrary *lib = [NXLibrary new];
+        lib->_device = self;
+        lib->_module = m;
+        lib->_data = bytes;
+        NXFunction *wrapped = [NXFunction new];
+        wrapped->_library = lib;
+        wrapped->_index = 0;
+        wrapped->_name = [fn.name copy] ?: @"__main";
+        wrapped->_type = fn.functionType;
+        objc_setAssociatedObject(fn, &kNXWrappedFunctionKey, wrapped, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+        static uint32_t s_ok_log = 0;
+        if (__atomic_fetch_add(&s_ok_log, 1, __ATOMIC_RELAXED) < 16)
+            nx_oslog_msg("wrap-fn: wrapped '%s' (%s, type=%lu, %lu B) -> NXFunction",
+                         wrapped->_name.UTF8String ?: "?", object_getClassName(fn),
+                         (unsigned long)wrapped->_type, (unsigned long)bytes.length);
+        return wrapped;
+    }
+}
+
 - (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
                                                               error:(NSError **)err
 {
-    if (![computeFunction isKindOfClass:[NXFunction class]])
-        return nx_fail(err, @"NativeXe: function is not from this device");
+    NXFunction *cf = [self nx_resolveFunction:computeFunction error:err];
+    if (!cf)
+        return (err && *err) ? nil : nx_fail(err, @"NativeXe: function is not from this device");
     NXComputePipelineState *ps = [NXComputePipelineState new];
-    ps->_function = (NXFunction *)computeFunction;
+    ps->_function = cf;
     ps->_device = self;
     const uint32_t default_ls[3] = { 64, 1, 1 };
     if ([ps nx_ensureCompiledForLocalSize:default_ls error:err] != 0)
@@ -1160,9 +1590,18 @@ static NxVmRangeKind nx_classify_vm_range(void *pointer, size_t pageSize)
                                                                error:(NSError **)err
 {
     (void)options;
-    if (reflection)
-        *reflection = nil;
-    return [self newComputePipelineStateWithFunction:computeFunction error:err];
+    id<MTLComputePipelineState> ps = [self newComputePipelineStateWithFunction:computeFunction error:err];
+    if (reflection) {
+        if (ps) {
+            NXFunction *cf = [self nx_resolveFunction:computeFunction error:NULL];
+            NXComputePipelineReflection *refl = [NXComputePipelineReflection new];
+            refl->_arguments = nx_build_arguments_for_function(cf);
+            *reflection = (MTLComputePipelineReflection *)refl;
+        } else {
+            *reflection = nil;
+        }
+    }
+    return ps;
 }
 
 - (void)newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
@@ -1181,13 +1620,16 @@ static NxVmRangeKind nx_classify_vm_range(void *pointer, size_t pageSize)
                                     options:(MTLPipelineOption)options
                           completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)completionHandler
 {
-    (void)options;
     MTLNewComputePipelineStateWithReflectionCompletionHandler cb = [completionHandler copy];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSError *e = nil;
-        id<MTLComputePipelineState> ps = [self newComputePipelineStateWithFunction:computeFunction error:&e];
+        MTLComputePipelineReflection *refl = nil;
+        id<MTLComputePipelineState> ps = [self newComputePipelineStateWithFunction:computeFunction
+                                                                           options:options
+                                                                        reflection:&refl
+                                                                             error:&e];
         if (cb)
-            cb(ps, nil, e);
+            cb(ps, refl, e);
     });
 }
 
@@ -1222,12 +1664,15 @@ static NxVmRangeKind nx_classify_vm_range(void *pointer, size_t pageSize)
 {
     /* MPS (SkyLight desktop_window_effects_update) 走 descriptor 版本；不实现会落进
      * MTLIOAccelDevice 父类实现返回 nil 并在 MPS 断言崩溃。 */
-    (void)options;
-    if (reflection)
-        *reflection = nil;
-    if (!descriptor || !descriptor.computeFunction)
+    if (!descriptor || !descriptor.computeFunction) {
+        if (reflection)
+            *reflection = nil;
         return nx_fail(err, @"NativeXe: compute pipeline descriptor has no function");
-    return [self newComputePipelineStateWithFunction:descriptor.computeFunction error:err];
+    }
+    return [self newComputePipelineStateWithFunction:descriptor.computeFunction
+                                             options:options
+                                          reflection:reflection
+                                               error:err];
 }
 
 - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
@@ -1238,12 +1683,13 @@ static NxVmRangeKind nx_classify_vm_range(void *pointer, size_t pageSize)
     MTLNewComputePipelineStateWithReflectionCompletionHandler cb = [completionHandler copy];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSError *e = nil;
+        MTLComputePipelineReflection *refl = nil;
         id<MTLComputePipelineState> ps = [self newComputePipelineStateWithDescriptor:descCopy
                                                                               options:options
-                                                                           reflection:NULL
+                                                                           reflection:&refl
                                                                                 error:&e];
         if (cb)
-            cb(ps, nil, e);
+            cb(ps, refl, e);
     });
 }
 
@@ -1436,10 +1882,20 @@ static NxVmRangeKind nx_classify_vm_range(void *pointer, size_t pageSize)
         descriptor.rAddressMode > MTLSamplerAddressModeClampToBorderColor ||
         descriptor.maxAnisotropy < 1 || descriptor.maxAnisotropy > 16 ||
         descriptor.borderColor > MTLSamplerBorderColorOpaqueWhite ||
-        descriptor.compareFunction != MTLCompareFunctionNever ||
-        descriptor.reductionMode != MTLSamplerReductionModeWeightedAverage ||
-        descriptor.supportArgumentBuffers)
+        descriptor.compareFunction > MTLCompareFunctionAlways ||
+        descriptor.reductionMode != MTLSamplerReductionModeWeightedAverage) {
+        static uint32_t s_slog = 0;
+        if (descriptor && __atomic_fetch_add(&s_slog, 1, __ATOMIC_RELAXED) < 32) {
+            nx_oslog_msg("sampler-fail: min=%lu mag=%lu mip=%lu addr=%lu/%lu/%lu aniso=%lu border=%lu cmp=%lu red=%lu arg=%d",
+                         (unsigned long)descriptor.minFilter, (unsigned long)descriptor.magFilter,
+                         (unsigned long)descriptor.mipFilter, (unsigned long)descriptor.sAddressMode,
+                         (unsigned long)descriptor.tAddressMode, (unsigned long)descriptor.rAddressMode,
+                         (unsigned long)descriptor.maxAnisotropy, (unsigned long)descriptor.borderColor,
+                         (unsigned long)descriptor.compareFunction, (unsigned long)descriptor.reductionMode,
+                         (int)descriptor.supportArgumentBuffers);
+        }
         return nil;
+    }
     const double lodMin = descriptor.lodMinClamp;
     const double lodMax = descriptor.lodMaxClamp;
     const double lodBias = descriptor.lodBias;
@@ -1461,10 +1917,78 @@ static NxVmRangeKind nx_classify_vm_range(void *pointer, size_t pageSize)
     sampler->_address[2] = (uint8_t)descriptor.rAddressMode;
     sampler->_borderColor = (uint8_t)descriptor.borderColor;
     sampler->_maxAnisotropy = (uint8_t)descriptor.maxAnisotropy;
+    sampler->_compareFunction = (uint8_t)descriptor.compareFunction;
     sampler->_lodMin = clampd(lodMin, 0.0, 14.0);
     sampler->_lodMax = std::max(sampler->_lodMin, clampd(lodMax, 0.0, 14.0));
     sampler->_lodBias = clampd(lodBias, -16.0, 15.996);
     return sampler;
+}
+
+static id nx_pso_fail(NSError **err, NSString *msg)
+{
+    static uint32_t s_plog = 0;
+    if (__atomic_fetch_add(&s_plog, 1, __ATOMIC_RELAXED) < 64)
+        nx_oslog_msg("pso-fail: %s", msg.UTF8String ?: "?");
+    return nx_fail(err, msg);
+}
+
+static bool nx_mtl_vertex_format(MTLVertexFormat fmt, nx_cmd_vertex_format *out, NSUInteger *size)
+{
+    switch (fmt) {
+    case MTLVertexFormatUChar:               *out = NX_VERTEX_UCHAR1; *size = 1; return true;
+    case MTLVertexFormatUChar2:              *out = NX_VERTEX_UCHAR2; *size = 2; return true;
+    case MTLVertexFormatUChar3:              *out = NX_VERTEX_UCHAR3; *size = 3; return true;
+    case MTLVertexFormatUChar4:              *out = NX_VERTEX_UCHAR4; *size = 4; return true;
+    case MTLVertexFormatChar:                *out = NX_VERTEX_CHAR1; *size = 1; return true;
+    case MTLVertexFormatChar2:               *out = NX_VERTEX_CHAR2; *size = 2; return true;
+    case MTLVertexFormatChar3:               *out = NX_VERTEX_CHAR3; *size = 3; return true;
+    case MTLVertexFormatChar4:               *out = NX_VERTEX_CHAR4; *size = 4; return true;
+    case MTLVertexFormatUCharNormalized:     *out = NX_VERTEX_UCHAR1_NORMALIZED; *size = 1; return true;
+    case MTLVertexFormatUChar2Normalized:    *out = NX_VERTEX_UCHAR2_NORMALIZED; *size = 2; return true;
+    case MTLVertexFormatUChar3Normalized:    *out = NX_VERTEX_UCHAR3_NORMALIZED; *size = 3; return true;
+    case MTLVertexFormatUChar4Normalized:    *out = NX_VERTEX_UCHAR4_NORMALIZED; *size = 4; return true;
+    case MTLVertexFormatCharNormalized:      *out = NX_VERTEX_CHAR1_NORMALIZED; *size = 1; return true;
+    case MTLVertexFormatChar2Normalized:     *out = NX_VERTEX_CHAR2_NORMALIZED; *size = 2; return true;
+    case MTLVertexFormatChar3Normalized:     *out = NX_VERTEX_CHAR3_NORMALIZED; *size = 3; return true;
+    case MTLVertexFormatChar4Normalized:     *out = NX_VERTEX_CHAR4_NORMALIZED; *size = 4; return true;
+    case MTLVertexFormatUChar4Normalized_BGRA: *out = NX_VERTEX_UCHAR4_NORMALIZED_BGRA; *size = 4; return true;
+    case MTLVertexFormatUShort:              *out = NX_VERTEX_USHORT1; *size = 2; return true;
+    case MTLVertexFormatUShort2:             *out = NX_VERTEX_USHORT2; *size = 4; return true;
+    case MTLVertexFormatUShort3:             *out = NX_VERTEX_USHORT3; *size = 6; return true;
+    case MTLVertexFormatUShort4:             *out = NX_VERTEX_USHORT4; *size = 8; return true;
+    case MTLVertexFormatShort:               *out = NX_VERTEX_SHORT1; *size = 2; return true;
+    case MTLVertexFormatShort2:              *out = NX_VERTEX_SHORT2; *size = 4; return true;
+    case MTLVertexFormatShort3:              *out = NX_VERTEX_SHORT3; *size = 6; return true;
+    case MTLVertexFormatShort4:              *out = NX_VERTEX_SHORT4; *size = 8; return true;
+    case MTLVertexFormatUShortNormalized:    *out = NX_VERTEX_USHORT1_NORMALIZED; *size = 2; return true;
+    case MTLVertexFormatUShort2Normalized:   *out = NX_VERTEX_USHORT2_NORMALIZED; *size = 4; return true;
+    case MTLVertexFormatUShort3Normalized:   *out = NX_VERTEX_USHORT3_NORMALIZED; *size = 6; return true;
+    case MTLVertexFormatUShort4Normalized:   *out = NX_VERTEX_USHORT4_NORMALIZED; *size = 8; return true;
+    case MTLVertexFormatShortNormalized:     *out = NX_VERTEX_SHORT1_NORMALIZED; *size = 2; return true;
+    case MTLVertexFormatShort2Normalized:    *out = NX_VERTEX_SHORT2_NORMALIZED; *size = 4; return true;
+    case MTLVertexFormatShort3Normalized:    *out = NX_VERTEX_SHORT3_NORMALIZED; *size = 6; return true;
+    case MTLVertexFormatShort4Normalized:    *out = NX_VERTEX_SHORT4_NORMALIZED; *size = 8; return true;
+    case MTLVertexFormatHalf:                *out = NX_VERTEX_HALF1; *size = 2; return true;
+    case MTLVertexFormatHalf2:               *out = NX_VERTEX_HALF2; *size = 4; return true;
+    case MTLVertexFormatHalf3:               *out = NX_VERTEX_HALF3; *size = 6; return true;
+    case MTLVertexFormatHalf4:               *out = NX_VERTEX_HALF4; *size = 8; return true;
+    case MTLVertexFormatFloat:               *out = NX_VERTEX_FLOAT1; *size = 4; return true;
+    case MTLVertexFormatFloat2:              *out = NX_VERTEX_FLOAT2; *size = 8; return true;
+    case MTLVertexFormatFloat3:              *out = NX_VERTEX_FLOAT3; *size = 12; return true;
+    case MTLVertexFormatFloat4:              *out = NX_VERTEX_FLOAT4; *size = 16; return true;
+    case MTLVertexFormatInt:                 *out = NX_VERTEX_INT1; *size = 4; return true;
+    case MTLVertexFormatInt2:                *out = NX_VERTEX_INT2; *size = 8; return true;
+    case MTLVertexFormatInt3:                *out = NX_VERTEX_INT3; *size = 12; return true;
+    case MTLVertexFormatInt4:                *out = NX_VERTEX_INT4; *size = 16; return true;
+    case MTLVertexFormatUInt:                *out = NX_VERTEX_UINT1; *size = 4; return true;
+    case MTLVertexFormatUInt2:               *out = NX_VERTEX_UINT2; *size = 8; return true;
+    case MTLVertexFormatUInt3:               *out = NX_VERTEX_UINT3; *size = 12; return true;
+    case MTLVertexFormatUInt4:               *out = NX_VERTEX_UINT4; *size = 16; return true;
+    case MTLVertexFormatInt1010102Normalized:  *out = NX_VERTEX_INT1010102_NORMALIZED; *size = 4; return true;
+    case MTLVertexFormatUInt1010102Normalized: *out = NX_VERTEX_UINT1010102_NORMALIZED; *size = 4; return true;
+    case MTLVertexFormatFloatRG11B10:        *out = NX_VERTEX_FLOAT_RG11B10; *size = 4; return true;
+    default: return false;
+    }
 }
 static bool nx_blend_factor(MTLBlendFactor factor, bool source, nx_cmd_blend_factor *out)
 {
@@ -1521,11 +2045,13 @@ static bool nx_blend_attachment(MTLRenderPipelineColorAttachmentDescriptor *ca, 
 {
     if (!descriptor)
         return nx_fail(err, @"NativeXe: nil render pipeline descriptor");
-    id<MTLFunction> vf = descriptor.vertexFunction;
-    id<MTLFunction> ff = descriptor.fragmentFunction;
-    if (!ff && descriptor.rasterizationEnabled && [vf isKindOfClass:[NXFunction class]] && vf.device == self) {
-        /* 仅写深度/模板的管线（如 RenderBox path_edges_vertex, sfmt=Stencil8, ca0.mask=0）：
-         * 合成并缓存一个无副作用的空片元函数，让光栅化照常执行。 */
+    id<MTLFunction> rawVf = descriptor.vertexFunction;
+    id<MTLFunction> rawFf = descriptor.fragmentFunction;
+    NXFunction *vf = [self nx_resolveFunction:rawVf error:err];
+    NXFunction *ff = rawFf ? [self nx_resolveFunction:rawFf error:err] : nil;
+    if (!rawFf && vf) {
+        /* 仅写深度/模板的管线（如 RenderBox path_edges_vertex）或 rasterizationEnabled=NO：
+         * 合成并缓存一个无副作用的空片元函数，让管线顺利编译执行。 */
         static NSMutableDictionary<NSValue *, id<MTLFunction>> *s_empty_fs = nil;
         static os_unfair_lock s_empty_fs_lock = OS_UNFAIR_LOCK_INIT;
         os_unfair_lock_lock(&s_empty_fs_lock);
@@ -1546,41 +2072,40 @@ static bool nx_blend_attachment(MTLRenderPipelineColorAttachmentDescriptor *ca, 
                 os_unfair_lock_unlock(&s_empty_fs_lock);
             }
         }
-        ff = cached;
+        ff = [cached isKindOfClass:[NXFunction class]] ? (NXFunction *)cached : nil;
     }
-    if (![vf isKindOfClass:[NXFunction class]] || ![ff isKindOfClass:[NXFunction class]] ||
-        vf.device != self || ff.device != self) {
+    if (!vf || !ff) {
         static uint32_t s_flog = 0;
         if (__atomic_fetch_add(&s_flog, 1, __ATOMIC_RELAXED) < 16) {
             nx_oslog_msg("foreign-fn: vf=%s(%s dev=%p) ff=%s(%s dev=%p) self=%p",
-                         vf ? (vf.name.UTF8String ?: "?") : "nil",
-                         vf ? class_getName([vf class]) : "-",
-                         vf ? (__bridge void *)vf.device : NULL,
-                         ff ? (ff.name.UTF8String ?: "?") : "nil",
-                         ff ? class_getName([ff class]) : "-",
-                         ff ? (__bridge void *)ff.device : NULL,
+                         rawVf ? (rawVf.name.UTF8String ?: "?") : "nil",
+                         rawVf ? class_getName([rawVf class]) : "-",
+                         rawVf ? (__bridge void *)rawVf.device : NULL,
+                         rawFf ? (rawFf.name.UTF8String ?: "?") : "nil",
+                         rawFf ? class_getName([rawFf class]) : "-",
+                         rawFf ? (__bridge void *)rawFf.device : NULL,
                          (__bridge void *)self);
         }
-        return nx_fail(err, @"NativeXe: vertex/fragment function is not from this device");
+        return (err && *err) ? nil : nx_fail(err, @"NativeXe: vertex/fragment function is not from this device");
     }
     MTLRenderPipelineColorAttachmentDescriptor *ca = descriptor.colorAttachments[0];
     MTLPixelFormat fmt = ca ? ca.pixelFormat : MTLPixelFormatInvalid;
     const MTLPixelFormat depthFmt = descriptor.depthAttachmentPixelFormat;
     const MTLPixelFormat stencilFmt = descriptor.stencilAttachmentPixelFormat;
     const bool noColorTarget = (fmt == MTLPixelFormatInvalid);
+    const bool rasterDisabled = !descriptor.rasterizationEnabled;
     if (noColorTarget) {
-        if (depthFmt == MTLPixelFormatInvalid && stencilFmt == MTLPixelFormatInvalid)
-            return nx_fail(err, @"NativeXe: render pipeline has no color, depth, or stencil format");
+        if (!rasterDisabled && depthFmt == MTLPixelFormatInvalid && stencilFmt == MTLPixelFormatInvalid)
+            return nx_pso_fail(err, @"NativeXe: render pipeline has no color, depth, or stencil format");
         fmt = MTLPixelFormatBGRA8Unorm;
     } else if (!nx_mtl_format_renderable(fmt)) {
-        return nx_fail(err, [NSString stringWithFormat:@"NativeXe: unsupported pipeline color format %lu",
-                             (unsigned long)fmt]);
+        return nx_pso_fail(err, [NSString stringWithFormat:@"NativeXe: unsupported pipeline color format %lu",
+                                 (unsigned long)fmt]);
     }
     const NSUInteger rasterSamples = descriptor.rasterSampleCount ? descriptor.rasterSampleCount : 1;
-    if ((rasterSamples != 1 && rasterSamples != 2 && rasterSamples != 4) ||
-        descriptor.alphaToCoverageEnabled || descriptor.alphaToOneEnabled ||
-        !descriptor.rasterizationEnabled)
-        return nx_fail(err, @"NativeXe: unsupported render pipeline configuration");
+    if (rasterSamples != 1 && rasterSamples != 2 && rasterSamples != 4)
+        return nx_pso_fail(err, [NSString stringWithFormat:@"NativeXe: unsupported rasterSampleCount %lu",
+                                 (unsigned long)rasterSamples]);
     const bool depthOk = depthFmt == MTLPixelFormatInvalid ||
                          depthFmt == MTLPixelFormatDepth32Float ||
                          depthFmt == MTLPixelFormatDepth16Unorm ||
@@ -1595,9 +2120,10 @@ static bool nx_blend_attachment(MTLRenderPipelineColorAttachmentDescriptor *ca, 
     const bool stencilCombined = stencilFmt == MTLPixelFormatDepth32Float_Stencil8 ||
                                  stencilFmt == MTLPixelFormatDepth24Unorm_Stencil8;
     if (!depthOk || !stencilOk ||
-        (depthCombined && depthFmt != stencilFmt) ||
-        (stencilCombined && depthFmt != stencilFmt))
-        return nx_fail(err, @"NativeXe: unsupported or mismatched depth/stencil attachment format");
+        (depthCombined && stencilFmt != MTLPixelFormatInvalid && depthFmt != stencilFmt) ||
+        (stencilCombined && depthFmt != MTLPixelFormatInvalid && depthFmt != stencilFmt))
+        return nx_pso_fail(err, [NSString stringWithFormat:@"NativeXe: unsupported or mismatched depth=%lu/stencil=%lu format",
+                                 (unsigned long)depthFmt, (unsigned long)stencilFmt]);
     MTLRenderPipelineColorAttachmentDescriptor *ca1 = descriptor.colorAttachments[1];
     const bool hasActiveCA1 = ca1 && ca1.pixelFormat != MTLPixelFormatInvalid &&
                               ca1.writeMask != MTLColorWriteMaskNone;
@@ -1659,6 +2185,9 @@ static bool nx_blend_attachment(MTLRenderPipelineColorAttachmentDescriptor *ca, 
     }
     ps->_device = self;
     ps->_rasterSampleCount = rasterSamples;
+    ps->_alphaToCoverage = descriptor.alphaToCoverageEnabled ? YES : NO;
+    ps->_alphaToOne = descriptor.alphaToOneEnabled ? YES : NO;
+    ps->_rasterizationDisabled = rasterDisabled ? YES : NO;
     ps->_vertexFunction = (NXFunction *)vf;
     ps->_fragmentFunction = (NXFunction *)ff;
     {
@@ -1687,28 +2216,35 @@ static bool nx_blend_attachment(MTLRenderPipelineColorAttachmentDescriptor *ca, 
     ps->_depthFormat = depthFmt;
     ps->_stencilFormat = stencilFmt;
     ps->_label = [descriptor.label copy];
-    if ([ps nx_compileWithError:err] != 0)
+    if ([ps nx_compileWithError:err] != 0) {
+        static uint32_t s_clog = 0;
+        if (__atomic_fetch_add(&s_clog, 1, __ATOMIC_RELAXED) < 64) {
+            nx_oslog_msg("pso-compile-fail: vf=%s ff=%s err=%s",
+                         vf.name.UTF8String ?: "?", ff.name.UTF8String ?: "?",
+                         (err && *err) ? ((*err).localizedDescription.UTF8String ?: "?") : "-");
+        }
         return nil;
+    }
     if ((ps->_fs_bin.ps.computed_depth_mode || ps->_fs_bin.ps.computed_stencil) &&
         ((ps->_fs_bin.ps.computed_depth_mode && depthFmt == MTLPixelFormatInvalid) ||
          (ps->_fs_bin.ps.computed_stencil && stencilFmt == MTLPixelFormatInvalid))) {
-        return nx_fail(err, @"NativeXe: fragment shader writes depth/stencil without a matching attachment format");
+        return nx_pso_fail(err, @"NativeXe: fragment shader writes depth/stencil without a matching attachment format");
     }
     const nx_vs_meta &vsm = ps->_vs_bin.vs;
     if (vsm.input_count) {
         MTLVertexDescriptor *vertex = descriptor.vertexDescriptor;
         if (!vertex || vsm.input_count > NX_CMD_MAX_VERTEX_ATTRIBUTES)
-            return nx_fail(err, @"NativeXe: missing vertex descriptor or too many vertex inputs");
+            return nx_pso_fail(err, @"NativeXe: missing vertex descriptor or too many vertex inputs");
         ps->_vertexBufferCount = 0;
         for (unsigned slot = 0; slot < vsm.input_count; slot++) {
             const unsigned loc = vsm.input_metal_index[slot];
             MTLVertexAttributeDescriptor *attr = vertex.attributes[loc];
             if (!attr)
-                return nx_fail(err, [NSString stringWithFormat:
+                return nx_pso_fail(err, [NSString stringWithFormat:
                     @"NativeXe: missing vertex attribute descriptor at %u", loc]);
             const NSUInteger bufferIndex = attr.bufferIndex;
             if (bufferIndex >= NX_MAX_RENDER_BUFFERS)
-                return nx_fail(err, [NSString stringWithFormat:
+                return nx_pso_fail(err, [NSString stringWithFormat:
                     @"NativeXe: vertex input buffer index %lu out of range at attribute %u",
                     (unsigned long)bufferIndex, loc]);
             uint32_t vbSlot = UINT32_MAX;
@@ -1720,50 +2256,39 @@ static bool nx_blend_attachment(MTLRenderPipelineColorAttachmentDescriptor *ca, 
             }
             if (vbSlot == UINT32_MAX) {
                 if (ps->_vertexBufferCount >= NX_CMD_MAX_VERTEX_BUFFERS)
-                    return nx_fail(err, @"NativeXe: too many vertex buffers");
+                    return nx_pso_fail(err, @"NativeXe: too many vertex buffers");
                 MTLVertexBufferLayoutDescriptor *layout = vertex.layouts[bufferIndex];
+                const BOOL constantStep = layout && layout.stepFunction == MTLVertexStepFunctionConstant &&
+                                          layout.stepRate == 0;
                 const BOOL perVertex = layout && layout.stepFunction == MTLVertexStepFunctionPerVertex &&
                                        layout.stepRate == 1;
                 const BOOL perInstance = layout && layout.stepFunction == MTLVertexStepFunctionPerInstance &&
                                          layout.stepRate >= 1 && layout.stepRate <= 0x7fffffffu;
-                if (!layout || (!perVertex && !perInstance) ||
-                    layout.stride == 0 || layout.stride > 4095 ||
-                    layout.stride % sizeof(float) != 0)
-                    return nx_fail(err, [NSString stringWithFormat:
+                if (!layout || (!constantStep && !perVertex && !perInstance) ||
+                    (!constantStep && layout.stride == 0) || layout.stride > 4095)
+                    return nx_pso_fail(err, [NSString stringWithFormat:
                         @"NativeXe: unsupported vertex layout at buffer(%lu): stride=%lu step=%lu rate=%lu (attr=%u fmt=%lu off=%lu)",
                         (unsigned long)bufferIndex, (unsigned long)layout.stride,
                         (unsigned long)layout.stepFunction, (unsigned long)layout.stepRate,
                         loc, (unsigned long)attr.format, (unsigned long)attr.offset]);
                 vbSlot = ps->_vertexBufferCount++;
                 ps->_vertexBufferMetalIndices[vbSlot] = bufferIndex;
-                ps->_vertexBufferStrides[vbSlot] = (uint32_t)layout.stride;
+                ps->_vertexBufferStrides[vbSlot] = constantStep ? 0u : (uint32_t)layout.stride;
                 ps->_vertexBufferStepRates[vbSlot] = perInstance ? (uint32_t)layout.stepRate : 0u;
             }
             nx_cmd_vertex_format format;
-            NSUInteger size;
-            NSUInteger align = sizeof(float);
-            if (attr.format >= MTLVertexFormatFloat && attr.format <= MTLVertexFormatFloat4) {
-                const NSUInteger components = attr.format - MTLVertexFormatFloat + 1;
-                format = (nx_cmd_vertex_format)(NX_VERTEX_FLOAT1 + components - 1);
-                size = components * sizeof(float);
-            } else if (attr.format == MTLVertexFormatUChar4Normalized) {
-                format = NX_VERTEX_UCHAR4_NORMALIZED;
-                size = 4;
-            } else if (attr.format == MTLVertexFormatUShort2) {
-                format = NX_VERTEX_USHORT2;
-                size = 4;
-                align = 2;
-            } else {
-                return nx_fail(err, [NSString stringWithFormat:
+            NSUInteger size = 0;
+            if (!nx_mtl_vertex_format(attr.format, &format, &size)) {
+                return nx_pso_fail(err, [NSString stringWithFormat:
                     @"NativeXe: unsupported vertex format %lu at attribute %u (buf=%lu off=%lu)",
                     (unsigned long)attr.format, loc, (unsigned long)bufferIndex, (unsigned long)attr.offset]);
             }
             const uint32_t stride = ps->_vertexBufferStrides[vbSlot];
-            if (attr.offset > 2047 || attr.offset % align != 0 || attr.offset + size > stride)
-                return nx_fail(err, [NSString stringWithFormat:
-                    @"NativeXe: unsupported vertex attribute layout at %u: buf=%lu fmt=%lu off=%lu size=%lu align=%lu stride=%u",
+            if (attr.offset > 2047 || (stride > 0 && attr.offset + size > stride))
+                return nx_pso_fail(err, [NSString stringWithFormat:
+                    @"NativeXe: unsupported vertex attribute layout at %u: buf=%lu fmt=%lu off=%lu size=%lu stride=%u",
                     loc, (unsigned long)bufferIndex, (unsigned long)attr.format,
-                    (unsigned long)attr.offset, (unsigned long)size, (unsigned long)align, stride]);
+                    (unsigned long)attr.offset, (unsigned long)size, stride]);
             ps->_vertexAttributes[loc] = { (uint32_t)attr.offset, format, (uint8_t)vbSlot };
         }
     }
@@ -1775,12 +2300,42 @@ static bool nx_blend_attachment(MTLRenderPipelineColorAttachmentDescriptor *ca, 
                                                         reflection:(MTLAutoreleasedRenderPipelineReflection *)reflection
                                                              error:(NSError **)err
 {
-    /* RenderBox（iconservicesagent / System Settings / Spotlight）走 4 参数版本；
-     * 不实现会落进 _MTLDevice 父类静默返回 nil 且 *err=nil，导致所有 RenderBox 绘制变成全透明。 */
+    /* RenderBox / AppleMetalOpenGLRenderer (GLDRendererMetal) 走 4 参数版本：
+     * GLDRendererMetal 通过 reflection.vertexArguments / fragmentArguments 获取
+     * programUniformBufferMtlIndex 与 texture/sampler 槽位，返回 nil 会导致所有 uniform buffer 均未绑定。 */
     (void)options;
-    if (reflection)
-        *reflection = nil;
-    return [self newRenderPipelineStateWithDescriptor:descriptor error:err];
+    id<MTLRenderPipelineState> ps = [self newRenderPipelineStateWithDescriptor:descriptor error:err];
+    if (reflection) {
+        if (ps) {
+            NXFunction *vf = [self nx_resolveFunction:descriptor.vertexFunction error:NULL];
+            NXFunction *ff = descriptor.fragmentFunction
+                ? [self nx_resolveFunction:descriptor.fragmentFunction error:NULL]
+                : nil;
+            NXRenderPipelineReflection *refl = [NXRenderPipelineReflection new];
+            refl->_vertexArguments = nx_build_arguments_for_function(vf);
+            refl->_fragmentArguments = nx_build_arguments_for_function(ff);
+            *reflection = (MTLRenderPipelineReflection *)refl;
+            static int s_reflLogged = 0;
+            if (s_reflLogged < 8) {
+                s_reflLogged++;
+                NSMutableString *vs = [NSMutableString new];
+                for (NXArgument *a in refl->_vertexArguments)
+                    [vs appendFormat:@"%@(%lu:%lu sz=%lu act=%d) ",
+                     a->_name, (unsigned long)a->_type, (unsigned long)a->_index,
+                     (unsigned long)a->_bufferDataSize, a->_active ? 1 : 0];
+                NSMutableString *fs = [NSMutableString new];
+                for (NXArgument *a in refl->_fragmentArguments)
+                    [fs appendFormat:@"%@(%lu:%lu sz=%lu act=%d) ",
+                     a->_name, (unsigned long)a->_type, (unsigned long)a->_index,
+                     (unsigned long)a->_bufferDataSize, a->_active ? 1 : 0];
+                nx_oslog_msg("refl-render #%d: vs=[%s] fs=[%s]",
+                             s_reflLogged, vs.UTF8String, fs.UTF8String);
+            }
+        } else {
+            *reflection = nil;
+        }
+    }
+    return ps;
 }
 
 - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
@@ -1804,12 +2359,13 @@ static bool nx_blend_attachment(MTLRenderPipelineColorAttachmentDescriptor *ca, 
     MTLNewRenderPipelineStateWithReflectionCompletionHandler cb = [completionHandler copy];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSError *e = nil;
+        MTLRenderPipelineReflection *refl = nil;
         id<MTLRenderPipelineState> ps = [self newRenderPipelineStateWithDescriptor:descCopy
                                                                            options:options
-                                                                        reflection:NULL
+                                                                        reflection:&refl
                                                                              error:&e];
         if (cb)
-            cb(ps, nil, e);
+            cb(ps, refl, e);
     });
 }
 
@@ -1832,27 +2388,20 @@ static bool nx_blend_attachment(MTLRenderPipelineColorAttachmentDescriptor *ca, 
 
     const float c[4] = { (float)color.red, (float)color.green,
                          (float)color.blue, (float)color.alpha };
-    uint32_t bits[4] = {};
-    memcpy(bits, c, sizeof(bits));
-    uint32_t dbits = 0;
-    memcpy(&dbits, &depthValue, sizeof(dbits));
+    (void)c;
+    (void)depthValue;
+    (void)stencilValue;
     struct ClearFastKey {
         uint64_t colorFmt, depthFmt, stencilFmt;
-        uint32_t bits[4], dbits;
-        uint8_t flags, stencilVal;
+        uint8_t flags;
         bool operator==(const ClearFastKey &o) const {
             return colorFmt == o.colorFmt && depthFmt == o.depthFmt &&
-                   stencilFmt == o.stencilFmt && dbits == o.dbits &&
-                   flags == o.flags && stencilVal == o.stencilVal &&
-                   bits[0] == o.bits[0] && bits[1] == o.bits[1] &&
-                   bits[2] == o.bits[2] && bits[3] == o.bits[3];
+                   stencilFmt == o.stencilFmt && flags == o.flags;
         }
     };
     const ClearFastKey fkey = {
         (uint64_t)colorFormat, (uint64_t)depthFormat, (uint64_t)stencilFormat,
-        { bits[0], bits[1], bits[2], bits[3] }, dbits,
-        (uint8_t)((writeColor ? 1u : 0u) | (writeDepth ? 2u : 0u) | (writeStencil ? 4u : 0u)),
-        stencilValue
+        (uint8_t)((writeColor ? 1u : 0u) | (writeDepth ? 2u : 0u) | (writeStencil ? 4u : 0u))
     };
     static struct {
         NXDevice *dev;
@@ -1869,12 +2418,10 @@ static bool nx_blend_attachment(MTLRenderPipelineColorAttachmentDescriptor *ca, 
         }
     }
     os_unfair_lock_unlock(&_clearPipelineCacheLock);
-    NSString *key = [NSString stringWithFormat:@"%lu:%d:%08x%08x%08x%08x:%lu:%d:%08x:%lu:%d:%u",
+    NSString *key = [NSString stringWithFormat:@"%lu:%d:%lu:%d:%lu:%d",
                      (unsigned long)colorFormat, writeColor ? 1 : 0,
-                     bits[0], bits[1], bits[2], bits[3],
-                     (unsigned long)depthFormat, writeDepth ? 1 : 0, dbits,
-                     (unsigned long)stencilFormat, writeStencil ? 1 : 0,
-                     (unsigned)stencilValue];
+                     (unsigned long)depthFormat, writeDepth ? 1 : 0,
+                     (unsigned long)stencilFormat, writeStencil ? 1 : 0];
     os_unfair_lock_lock(&_clearPipelineCacheLock);
     NXRenderPipelineState *cached = _clearPipelineCache ? _clearPipelineCache[key] : nil;
     if (cached) {
@@ -1887,15 +2434,16 @@ static bool nx_blend_attachment(MTLRenderPipelineColorAttachmentDescriptor *ca, 
     NSMutableString *src = [NSMutableString stringWithFormat:
         @"#include <metal_stdlib>\n"
          "using namespace metal;\n"
+         "struct NxClearParams { float4 color; float depth; uint stencil; uint2 _pad; };\n"
          "struct NxClearVsOut { float4 pos [[position]]; };\n"
          "vertex NxClearVsOut nx_clear_vs(uint vid [[vertex_id]]) {\n"
          "    float2 p = float2((vid == 1) ? 3.0 : -1.0, (vid == 2) ? 3.0 : -1.0);\n"
          "    NxClearVsOut o; o.pos = float4(p, 0.0, 1.0); return o;\n"
          "}\n"];
     if (!writeDepth && !writeStencil) {
-        [src appendFormat:@"fragment float4 nx_clear_fs() {\n"
-                          "    return float4(%.9g, %.9g, %.9g, %.9g);\n"
-                          "}\n", c[0], c[1], c[2], c[3]];
+        [src appendString:@"fragment float4 nx_clear_fs(constant NxClearParams &p [[buffer(0)]]) {\n"
+                           "    return p.color;\n"
+                           "}\n"];
     } else {
         [src appendString:@"struct NxClearOut { float4 color [[color(0)]];"];
         if (writeDepth)
@@ -1903,13 +2451,12 @@ static bool nx_blend_attachment(MTLRenderPipelineColorAttachmentDescriptor *ca, 
         if (writeStencil)
             [src appendString:@" uint stencil [[stencil]];"];
         [src appendString:@" };\n"];
-        [src appendFormat:@"fragment NxClearOut nx_clear_fs() {\n"
-                          "    NxClearOut o; o.color = float4(%.9g, %.9g, %.9g, %.9g);",
-         c[0], c[1], c[2], c[3]];
+        [src appendString:@"fragment NxClearOut nx_clear_fs(constant NxClearParams &p [[buffer(0)]]) {\n"
+                           "    NxClearOut o; o.color = p.color;"];
         if (writeDepth)
-            [src appendFormat:@" o.depth = %.9g;", depthValue];
+            [src appendString:@" o.depth = p.depth;"];
         if (writeStencil)
-            [src appendFormat:@" o.stencil = %uu;", (unsigned)stencilValue];
+            [src appendString:@" o.stencil = p.stencil;"];
         [src appendString:@" return o;\n}\n"];
     }
 
@@ -1983,6 +2530,334 @@ static bool nx_blend_attachment(MTLRenderPipelineColorAttachmentDescriptor *ca, 
         (f.compare == b.compare && f.fail == b.fail && f.depth_fail == b.depth_fail &&
          f.pass == b.pass && f.read_mask == b.read_mask && f.write_mask == b.write_mask));
     return ds;
+}
+
+@end
+
+struct NXArgSlot {
+    uint32_t index;
+    uint32_t offset;
+    uint32_t elemSize;
+    uint32_t arrayLength;
+};
+
+static void nx_arg_type_size_align(MTLDataType dt, uint32_t *outSize, uint32_t *outAlign)
+{
+    switch (dt) {
+    case MTLDataTypeBool:
+    case MTLDataTypeChar:
+    case MTLDataTypeUChar:
+        *outSize = 1; *outAlign = 1; return;
+    case MTLDataTypeBool2:
+    case MTLDataTypeChar2:
+    case MTLDataTypeUChar2:
+    case MTLDataTypeShort:
+    case MTLDataTypeUShort:
+    case MTLDataTypeHalf:
+        *outSize = 2; *outAlign = 2; return;
+    case MTLDataTypeBool3:
+    case MTLDataTypeChar3:
+    case MTLDataTypeUChar3:
+    case MTLDataTypeBool4:
+    case MTLDataTypeChar4:
+    case MTLDataTypeUChar4:
+    case MTLDataTypeShort2:
+    case MTLDataTypeUShort2:
+    case MTLDataTypeHalf2:
+    case MTLDataTypeInt:
+    case MTLDataTypeUInt:
+    case MTLDataTypeFloat:
+        *outSize = 4; *outAlign = 4; return;
+    case MTLDataTypeShort3:
+    case MTLDataTypeUShort3:
+    case MTLDataTypeHalf3:
+    case MTLDataTypeShort4:
+    case MTLDataTypeUShort4:
+    case MTLDataTypeHalf4:
+    case MTLDataTypeInt2:
+    case MTLDataTypeUInt2:
+    case MTLDataTypeFloat2:
+    case MTLDataTypeLong:
+    case MTLDataTypeULong:
+        *outSize = 8; *outAlign = 8; return;
+    case MTLDataTypeInt3:
+    case MTLDataTypeUInt3:
+    case MTLDataTypeFloat3:
+    case MTLDataTypeInt4:
+    case MTLDataTypeUInt4:
+    case MTLDataTypeFloat4:
+    case MTLDataTypeLong2:
+    case MTLDataTypeULong2:
+        *outSize = 16; *outAlign = 16; return;
+    case MTLDataTypeFloat2x2:
+        *outSize = 16; *outAlign = 8; return;
+    case MTLDataTypeFloat3x3:
+        *outSize = 48; *outAlign = 16; return;
+    case MTLDataTypeFloat4x4:
+        *outSize = 64; *outAlign = 16; return;
+    case MTLDataTypeTexture:
+    case MTLDataTypeSampler:
+    case MTLDataTypePointer:
+    case MTLDataTypeRenderPipeline:
+    case MTLDataTypeComputePipeline:
+    case MTLDataTypeIndirectCommandBuffer:
+    case MTLDataTypeVisibleFunctionTable:
+    case MTLDataTypeIntersectionFunctionTable:
+    case MTLDataTypePrimitiveAccelerationStructure:
+    case MTLDataTypeInstanceAccelerationStructure:
+    default:
+        *outSize = 8; *outAlign = 8; return;
+    }
+}
+
+@interface NXArgumentEncoder : NSObject <MTLArgumentEncoder> {
+@public
+    NXDevice *_device;
+    NSString *_label;
+    std::vector<NXArgSlot> _slots;
+    NSUInteger _encodedLength;
+    NSUInteger _alignment;
+    NXBuffer *_argBuffer;
+    NSUInteger _argOffset;
+}
+@end
+
+@implementation NXArgumentEncoder
+
++ (BOOL)resolveInstanceMethod:(SEL)sel
+{
+    if (nx_install_protocol_stub(self, @protocol(MTLArgumentEncoder), sel))
+        return YES;
+    if (nx_install_catchall_stub(self, sel))
+        return YES;
+    return [super resolveInstanceMethod:sel];
+}
+
+- (id<MTLDevice>)device { return _device; }
+- (NSString *)label { return _label; }
+- (void)setLabel:(NSString *)label { _label = [label copy]; }
+- (NSUInteger)encodedLength { return _encodedLength; }
+- (NSUInteger)alignment { return _alignment; }
+
+- (uint8_t *)nx_slotPtrAtIndex:(NSUInteger)index
+{
+    if (!_argBuffer)
+        return NULL;
+    uint8_t *base = (uint8_t *)[_argBuffer contents];
+    if (!base)
+        return NULL;
+    for (const auto &s : _slots) {
+        if (index >= s.index && index < s.index + s.arrayLength) {
+            size_t off = _argOffset + s.offset + (size_t)(index - s.index) * s.elemSize;
+            if (off + s.elemSize <= _argBuffer->_length)
+                return base + off;
+            return NULL;
+        }
+    }
+    return NULL;
+}
+
+- (void)setArgumentBuffer:(id<MTLBuffer>)argumentBuffer offset:(NSUInteger)offset
+{
+    _argBuffer = [argumentBuffer isKindOfClass:[NXBuffer class]] ? (NXBuffer *)argumentBuffer : nil;
+    _argOffset = offset;
+}
+
+- (void)setArgumentBuffer:(id<MTLBuffer>)argumentBuffer
+              startOffset:(NSUInteger)startOffset
+             arrayElement:(NSUInteger)arrayElement
+{
+    [self setArgumentBuffer:argumentBuffer offset:startOffset + arrayElement * _encodedLength];
+}
+
+- (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
+{
+    if (_argBuffer) {
+        NXBuffer *nb = [buffer isKindOfClass:[NXBuffer class]] ? (NXBuffer *)buffer : nil;
+        [_argBuffer nx_setArgBufEntryAtOffset:_argOffset
+                                         slot:index
+                                         kind:NX_ARGBUF_BUFFER
+                                     resource:nb
+                                 bufferOffset:offset];
+    }
+    uint8_t *p = [self nx_slotPtrAtIndex:index];
+    if (!p)
+        return;
+    uint64_t va = 0;
+    if ([buffer isKindOfClass:[NXBuffer class]]) {
+        NXBuffer *nb = (NXBuffer *)buffer;
+        if (nb->_bo)
+            va = nx_bo_gpu_addr(nb->_bo) + offset;
+    }
+    memcpy(p, &va, sizeof(va));
+}
+
+- (void)setBuffers:(const id<MTLBuffer> __nullable [__nonnull])buffers offsets:(const NSUInteger [__nonnull])offsets withRange:(NSRange)range
+{
+    for (NSUInteger i = 0; i < range.length; i++)
+        [self setBuffer:buffers[i] offset:offsets[i] atIndex:range.location + i];
+}
+
+- (void)setTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index
+{
+    if (_argBuffer) {
+        NXTexture *nt = [texture isKindOfClass:[NXTexture class]] ? (NXTexture *)texture : nil;
+        [_argBuffer nx_setArgBufEntryAtOffset:_argOffset
+                                         slot:index
+                                         kind:NX_ARGBUF_TEXTURE
+                                     resource:nt
+                                 bufferOffset:0];
+    }
+    uint8_t *p = [self nx_slotPtrAtIndex:index];
+    if (!p)
+        return;
+    uint64_t val = 0;
+    if ([texture isKindOfClass:[NXTexture class]]) {
+        NXTexture *nt = (NXTexture *)texture;
+        val = nt->_bo ? nx_bo_gpu_addr(nt->_bo) : (uint64_t)(uintptr_t)nt;
+    }
+    memcpy(p, &val, sizeof(val));
+}
+
+- (void)setTextures:(const id<MTLTexture> __nullable [__nonnull])textures withRange:(NSRange)range
+{
+    for (NSUInteger i = 0; i < range.length; i++)
+        [self setTexture:textures[i] atIndex:range.location + i];
+}
+
+- (void)setSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index
+{
+    if (_argBuffer) {
+        NXSamplerState *ns = [sampler isKindOfClass:[NXSamplerState class]] ? (NXSamplerState *)sampler : nil;
+        [_argBuffer nx_setArgBufEntryAtOffset:_argOffset
+                                         slot:index
+                                         kind:NX_ARGBUF_SAMPLER
+                                     resource:ns
+                                 bufferOffset:0];
+    }
+    uint8_t *p = [self nx_slotPtrAtIndex:index];
+    if (!p)
+        return;
+    uint64_t val = (uint64_t)(uintptr_t)sampler;
+    memcpy(p, &val, sizeof(val));
+}
+
+- (void)setSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers withRange:(NSRange)range
+{
+    for (NSUInteger i = 0; i < range.length; i++)
+        [self setSamplerState:samplers[i] atIndex:range.location + i];
+}
+
+- (void *)constantDataAtIndex:(NSUInteger)index
+{
+    return [self nx_slotPtrAtIndex:index];
+}
+
+- (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipeline atIndex:(NSUInteger)index
+{
+    uint8_t *p = [self nx_slotPtrAtIndex:index];
+    if (!p)
+        return;
+    uint64_t val = (uint64_t)(uintptr_t)pipeline;
+    memcpy(p, &val, sizeof(val));
+}
+
+- (void)setRenderPipelineStates:(const id<MTLRenderPipelineState> __nullable [__nonnull])pipelines withRange:(NSRange)range
+{
+    for (NSUInteger i = 0; i < range.length; i++)
+        [self setRenderPipelineState:pipelines[i] atIndex:range.location + i];
+}
+
+- (void)setComputePipelineState:(id<MTLComputePipelineState>)pipeline atIndex:(NSUInteger)index
+{
+    uint8_t *p = [self nx_slotPtrAtIndex:index];
+    if (!p)
+        return;
+    uint64_t val = (uint64_t)(uintptr_t)pipeline;
+    memcpy(p, &val, sizeof(val));
+}
+
+- (void)setComputePipelineStates:(const id<MTLComputePipelineState> __nullable [__nonnull])pipelines withRange:(NSRange)range
+{
+    for (NSUInteger i = 0; i < range.length; i++)
+        [self setComputePipelineState:pipelines[i] atIndex:range.location + i];
+}
+
+- (void)setIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer atIndex:(NSUInteger)index
+{
+    uint8_t *p = [self nx_slotPtrAtIndex:index];
+    if (!p)
+        return;
+    uint64_t val = (uint64_t)(uintptr_t)indirectCommandBuffer;
+    memcpy(p, &val, sizeof(val));
+}
+
+- (void)setIndirectCommandBuffers:(const id<MTLIndirectCommandBuffer> __nullable [__nonnull])buffers withRange:(NSRange)range
+{
+    for (NSUInteger i = 0; i < range.length; i++)
+        [self setIndirectCommandBuffer:buffers[i] atIndex:range.location + i];
+}
+
+- (id<MTLArgumentEncoder>)newArgumentEncoderForBufferAtIndex:(NSUInteger)index
+{
+    (void)index;
+    return nil;
+}
+
+@end
+
+@implementation NXDevice (NXArgumentEncoder)
+
+- (id<MTLArgumentEncoder>)newArgumentEncoderWithArguments:(NSArray<MTLArgumentDescriptor *> *)arguments
+{
+    return [self newArgumentEncoderWithArguments:arguments structType:NULL];
+}
+
+- (id<MTLArgumentEncoder>)newArgumentEncoderWithArguments:(NSArray<MTLArgumentDescriptor *> *)arguments
+                                               structType:(MTLStructType * _Nullable * _Nullable)structType
+{
+    if (structType)
+        *structType = nil;
+    if (!arguments || arguments.count == 0)
+        return nil;
+
+    NSArray<MTLArgumentDescriptor *> *sorted = [arguments sortedArrayUsingComparator:
+        ^NSComparisonResult(MTLArgumentDescriptor *a, MTLArgumentDescriptor *b) {
+            if (a.index < b.index) return NSOrderedAscending;
+            if (a.index > b.index) return NSOrderedDescending;
+            return NSOrderedSame;
+        }];
+
+    NXArgumentEncoder *enc = [NXArgumentEncoder new];
+    enc->_device = self;
+    uint32_t curOff = 0;
+    uint32_t maxAlign = 8;
+    enc->_slots.reserve(sorted.count);
+    for (MTLArgumentDescriptor *d in sorted) {
+        uint32_t sz = 8, al = 8;
+        nx_arg_type_size_align(d.dataType, &sz, &al);
+        if (al > maxAlign)
+            maxAlign = al;
+        curOff = (curOff + al - 1u) & ~(al - 1u);
+        uint32_t cnt = d.arrayLength > 0 ? (uint32_t)d.arrayLength : 1u;
+        enc->_slots.push_back(NXArgSlot{
+            (uint32_t)d.index,
+            curOff,
+            sz,
+            cnt,
+        });
+        curOff += sz * cnt;
+    }
+    if (curOff == 0)
+        curOff = maxAlign;
+    curOff = (curOff + maxAlign - 1u) & ~(maxAlign - 1u);
+    enc->_encodedLength = curOff;
+    enc->_alignment = maxAlign;
+    nx_log_msg("newArgumentEncoderWithArguments: count=%lu len=%lu align=%lu",
+               (unsigned long)arguments.count,
+               (unsigned long)enc->_encodedLength,
+               (unsigned long)enc->_alignment);
+    return enc;
 }
 
 @end
@@ -2355,6 +3230,21 @@ static int nx_function_set_constants(NXFunction *fn, MTLFunctionConstantValues *
     return _bcHash;
 }
 
+- (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferIndex:(NSUInteger)bufferIndex
+{
+    return [self newArgumentEncoderWithBufferIndex:bufferIndex reflection:NULL];
+}
+
+- (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferIndex:(NSUInteger)bufferIndex
+                                                 reflection:(MTLAutoreleasedArgument *)reflection
+{
+    if (reflection)
+        *reflection = nil;
+    nx_log_msg("NXFunction newArgumentEncoderWithBufferIndex:%lu fn=%s (unimplemented)",
+               (unsigned long)bufferIndex, _name.UTF8String ?: "?");
+    return nil;
+}
+
 @end
 
 @interface NXEventNotification : NSObject {
@@ -2477,6 +3367,13 @@ static int nx_function_set_constants(NXFunction *fn, MTLFunctionConstantValues *
 
 @end
 
+struct nx_compute_variant {
+    uint32_t local_size[3];
+    nx_shader_bin bin;
+    nx_bo *code_bo;
+    nx_cmd_sampler inline_samplers[NX_MAX_RENDER_SAMPLERS];
+};
+
 @implementation NXComputePipelineState
 
 + (BOOL)resolveInstanceMethod:(SEL)sel
@@ -2490,19 +3387,51 @@ static int nx_function_set_constants(NXFunction *fn, MTLFunctionConstantValues *
 
 - (void)dealloc
 {
-    if (_compiled) {
-        if (_code_bo && _device && _device->_dev)
-            nx_bo_free(_device->_dev, _code_bo);
-        _code_bo = NULL;
-        _compiled = NO;
+    if (_variants) {
+        auto *vec = (std::vector<nx_compute_variant> *)_variants;
+        for (auto &v : *vec) {
+            if (v.code_bo && _device && _device->_dev)
+                nx_bo_free(_device->_dev, v.code_bo);
+            nx_shader_bin_destroy(&v.bin);
+        }
+        delete vec;
+        _variants = NULL;
     }
-    nx_shader_bin_destroy(&_bin);
+    _code_bo = NULL;
+    _compiled = NO;
+    memset(&_bin, 0, sizeof(_bin));
 }
 
 - (int)nx_ensureCompiledForLocalSize:(const uint32_t *)ls error:(NSError **)err
 {
-    if (_compiled && _local_size[0] == ls[0] && _local_size[1] == ls[1] && _local_size[2] == ls[2])
+    const uint32_t nls[3] = {
+        ls[0] ? ls[0] : 1u,
+        ls[1] ? ls[1] : 1u,
+        ls[2] ? ls[2] : 1u,
+    };
+
+    os_unfair_lock_lock(&_variantsLock);
+    if (_compiled && _local_size[0] == nls[0] && _local_size[1] == nls[1] && _local_size[2] == nls[2]) {
+        os_unfair_lock_unlock(&_variantsLock);
         return 0;
+    }
+    if (_variants) {
+        auto *vec = (std::vector<nx_compute_variant> *)_variants;
+        for (const auto &v : *vec) {
+            if (v.local_size[0] == nls[0] && v.local_size[1] == nls[1] && v.local_size[2] == nls[2]) {
+                _bin = v.bin;
+                _code_bo = v.code_bo;
+                memcpy(_inlineSamplers, v.inline_samplers, sizeof(_inlineSamplers));
+                for (int d = 0; d < 3; d++)
+                    _local_size[d] = nls[d];
+                _compiled = YES;
+                os_unfair_lock_unlock(&_variantsLock);
+                return 0;
+            }
+        }
+    }
+    os_unfair_lock_unlock(&_variantsLock);
+
     if (!_function || !_function->_library || !_function->_library->_module || !_device || !_device->_dev) {
         nx_fail(err, @"NativeXe: pipeline has no function/device");
         return -EINVAL;
@@ -2512,7 +3441,7 @@ static int nx_function_set_constants(NXFunction *fn, MTLFunctionConstantValues *
     NmAirInlineSamplerInfo inlineInfo[NX_AIR_MAX_INLINE_SAMPLERS] = {};
     o.inline_samplers = inlineInfo;
     for (int d = 0; d < 3; d++)
-        o.local_size[d] = ls[d] ? ls[d] : 1u;
+        o.local_size[d] = nls[d];
     if (_function->_funcConstantCount && _function->_funcConstants) {
         o.func_constants = (const nx_air_func_constant *)_function->_funcConstants.bytes;
         o.func_constant_count = _function->_funcConstantCount;
@@ -2571,21 +3500,57 @@ static int nx_function_set_constants(NXFunction *fn, MTLFunctionConstantValues *
     memcpy(p, newbin.code, newbin.size);
     __sync_synchronize();
 
-    if (_compiled) {
-        nx_shader_bin_destroy(&_bin);
-        if (_code_bo)
-            nx_bo_free(_device->_dev, _code_bo);
+    size_t variantCount = 0;
+    os_unfair_lock_lock(&_variantsLock);
+    if (!_variants)
+        _variants = new std::vector<nx_compute_variant>();
+    auto *vec = (std::vector<nx_compute_variant> *)_variants;
+    bool found = false;
+    for (const auto &v : *vec) {
+        if (v.local_size[0] == nls[0] && v.local_size[1] == nls[1] && v.local_size[2] == nls[2]) {
+            _bin = v.bin;
+            _code_bo = v.code_bo;
+            memcpy(_inlineSamplers, v.inline_samplers, sizeof(_inlineSamplers));
+            for (int d = 0; d < 3; d++)
+                _local_size[d] = nls[d];
+            _compiled = YES;
+            found = true;
+            break;
+        }
     }
-    _bin = newbin;
-    _code_bo = newbo;
-    memcpy(_inlineSamplers, newInline, sizeof(newInline));
-    for (int d = 0; d < 3; d++)
-        _local_size[d] = ls[d];
-    _compiled = YES;
-    nx_log_msg("pipeline '%s': %zu bytes, simd=%u threads=%u grf=%u slm=%u ls=%ux%ux%u code_va=0x%llx",
+    if (!found) {
+        nx_compute_variant entry{};
+        for (int d = 0; d < 3; d++)
+            entry.local_size[d] = nls[d];
+        entry.bin = newbin;
+        entry.code_bo = newbo;
+        memcpy(entry.inline_samplers, newInline, sizeof(entry.inline_samplers));
+        vec->push_back(entry);
+        variantCount = vec->size();
+        _bin = newbin;
+        _code_bo = newbo;
+        memcpy(_inlineSamplers, newInline, sizeof(_inlineSamplers));
+        for (int d = 0; d < 3; d++)
+            _local_size[d] = nls[d];
+        _compiled = YES;
+    }
+    os_unfair_lock_unlock(&_variantsLock);
+
+    if (found) {
+        nx_bo_free(_device->_dev, newbo);
+        nx_shader_bin_destroy(&newbin);
+        return 0;
+    }
+
+    if (variantCount == 16 || variantCount == 64) {
+        nx_oslog_msg("compute-variants '%s': count=%zu latest_ls=%ux%ux%u",
+                     _function->_name.UTF8String ?: "?", variantCount,
+                     nls[0], nls[1], nls[2]);
+    }
+    nx_log_msg("pipeline '%s': %zu bytes, simd=%u threads=%u grf=%u slm=%u ls=%ux%ux%u code_va=0x%llx (variants=%zu)",
                _function->_name.UTF8String, _bin.size, _bin.simd, _bin.threads, _bin.reg_count,
                _bin.slm_size, _local_size[0], _local_size[1], _local_size[2],
-               (unsigned long long)nx_bo_gpu_addr(_code_bo));
+               (unsigned long long)nx_bo_gpu_addr(_code_bo), variantCount);
     return 0;
 }
 

@@ -70,6 +70,16 @@ const NxFormatInfo *nx_texture_format_info(MTLPixelFormat fmt)
         { MTLPixelFormatRGBA32Float,    NX_CMD_FMT_RGBA32_FLOAT, 16, true },
         { MTLPixelFormatA8Unorm,        NX_CMD_FMT_A8_UNORM,    1, false },
         { MTLPixelFormatRGBA16Unorm,    NX_CMD_FMT_RGBA16_UNORM, 8, true },
+        { MTLPixelFormatR32Sint,        NX_CMD_FMT_R32_SINT,    4, false },
+        { MTLPixelFormatR16Sint,        NX_CMD_FMT_R16_SINT,    2, false },
+        { MTLPixelFormatRG8Sint,        NX_CMD_FMT_RG8_SINT,    2, false },
+        { MTLPixelFormatRG16Sint,       NX_CMD_FMT_RG16_SINT,   4, false },
+        { MTLPixelFormatRG32Uint,       NX_CMD_FMT_RG32_UINT,   8, false },
+        { MTLPixelFormatRG32Sint,       NX_CMD_FMT_RG32_SINT,   8, false },
+        { MTLPixelFormatRGBA8Sint,      NX_CMD_FMT_RGBA8_SINT,  4, false },
+        { MTLPixelFormatRGBA16Sint,     NX_CMD_FMT_RGBA16_SINT, 8, false },
+        { MTLPixelFormatRGBA32Uint,     NX_CMD_FMT_RGBA32_UINT, 16, false },
+        { MTLPixelFormatRGBA32Sint,     NX_CMD_FMT_RGBA32_SINT, 16, false },
     };
     for (const NxFormatInfo &info : table) {
         if (info.fmt == fmt)
@@ -125,6 +135,22 @@ bool nx_texture_desc_ok(MTLTextureDescriptor *desc)
                desc.depth > 0 && desc.depth <= 2048 &&
                desc.sampleCount == 1 && desc.mipmapLevelCount == 1 && desc.arrayLength == 1 &&
                !(desc.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite));
+    if (desc.textureType == MTLTextureTypeTextureBuffer)
+        return nx_texture_color_format(desc.pixelFormat) &&
+               desc.width > 0 && desc.height == 1 && desc.depth == 1 &&
+               desc.sampleCount == 1 && desc.mipmapLevelCount == 1 && desc.arrayLength == 1 &&
+               !(desc.usage & MTLTextureUsageRenderTarget);
+    if (desc.textureType == MTLTextureTypeCube)
+        return nx_texture_color_format(desc.pixelFormat) &&
+               desc.width > 0 && desc.width == desc.height && desc.depth <= 1 &&
+               desc.sampleCount <= 1 && desc.arrayLength <= 1 &&
+               desc.mipmapLevelCount <= NX_MAX_TEXTURE_MIP_LEVELS;
+    if (desc.textureType == MTLTextureType2DArray)
+        return nx_texture_color_format(desc.pixelFormat) &&
+               desc.width > 0 && desc.height > 0 && desc.depth <= 1 &&
+               desc.sampleCount <= 1 &&
+               desc.arrayLength >= 1 && desc.arrayLength <= 2048 &&
+               desc.mipmapLevelCount <= NX_MAX_TEXTURE_MIP_LEVELS;
     if (desc.textureType != MTLTextureType2D &&
         desc.textureType != MTLTextureType2DMultisample)
         return false;
@@ -697,6 +723,25 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
         bpr = pitch;
         need = total;
         tiled = YES;
+    } else if (desc.textureType == MTLTextureTypeCube) {
+        size_t total = 0;
+        if (nx_cmd_cube_layout(dev->_devinfo.pci_device, nx_mtl_cmd_format(desc.pixelFormat),
+                               (uint32_t)width, (uint32_t)levels,
+                               &total, _levels, NX_MAX_TEXTURE_MIP_LEVELS, &_volumeSlicePitch) != 0 ||
+            total == 0)
+            return nil;
+        bpr = _levels[0].pitch;
+        need = total;
+    } else if (desc.textureType == MTLTextureType2DArray) {
+        size_t total = 0;
+        if (nx_cmd_2d_array_layout(dev->_devinfo.pci_device, nx_mtl_cmd_format(desc.pixelFormat),
+                                   (uint32_t)width, (uint32_t)height,
+                                   (uint32_t)levels, (uint32_t)desc.arrayLength,
+                                   &total, _levels, NX_MAX_TEXTURE_MIP_LEVELS, &_volumeSlicePitch) != 0 ||
+            total == 0)
+            return nil;
+        bpr = _levels[0].pitch;
+        need = total;
     } else if (desc.textureType == MTLTextureType3D) {
         uint32_t pitch = 0;
         if (nx_cmd_volume_layout(dev->_devinfo.pci_device, nx_mtl_cmd_format(desc.pixelFormat),
@@ -733,8 +778,9 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
         const bool want_tile4 = s_tile4 && !hot_notile4() &&
             desc.textureType == MTLTextureType2D &&
             desc.arrayLength <= 1 &&
-            desc.storageMode == MTLStorageModePrivate &&
-            !(desc.usage & MTLTextureUsageShaderWrite) &&
+            (desc.storageMode == MTLStorageModePrivate ||
+             (desc.storageMode == MTLStorageModeManaged && (desc.usage & MTLTextureUsageRenderTarget))) &&
+            (!(desc.usage & MTLTextureUsageShaderWrite) || (desc.usage & MTLTextureUsageRenderTarget)) &&
             nx_mtl_format_renderable(desc.pixelFormat) &&
             desc.pixelFormat != MTLPixelFormatRG16Uint;
         if (want_tile4) {
@@ -764,15 +810,19 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
                    (unsigned long)height, err);
         return nil;
     }
-    void *map = nx_bo_map(bo);
-    if (!map) {
-        nx_bo_free(dev->_dev, bo);
-        nx_log_msg("texture map %lux%lu failed", (unsigned long)width,
-                   (unsigned long)height);
-        return nil;
+    const bool needZero = zeroFill && (s_force_zero_fill || !nx_bo_is_fresh_zeroed(bo));
+    void *map = NULL;
+    if (needZero || desc.storageMode == MTLStorageModeShared) {
+        map = nx_bo_map(bo);
+        if (!map) {
+            nx_bo_free(dev->_dev, bo);
+            nx_log_msg("texture map %lux%lu failed", (unsigned long)width,
+                       (unsigned long)height);
+            return nil;
+        }
+        if (needZero)
+            memset(map, 0, nx_bo_size(bo));
     }
-    if (zeroFill && (s_force_zero_fill || !nx_bo_is_fresh_zeroed(bo)))
-        memset(map, 0, nx_bo_size(bo));
     nx_texture_common_init(self, dev, desc, width, height, bpr, map, bo);
     _tiled = tiled;
     _mipmapLevels = levels;
@@ -807,18 +857,24 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
                  bytesPerImage:(NSUInteger)bytesPerImage
 {
     if (!buffer || !buffer->_bo || !nx_texture_desc_ok(desc) ||
-        desc.textureType != MTLTextureType2D || desc.mipmapLevelCount != 1 ||
+        (desc.textureType != MTLTextureType2D && desc.textureType != MTLTextureTypeTextureBuffer) ||
+        desc.mipmapLevelCount != 1 ||
         !nx_texture_color_format(desc.pixelFormat))
         return nil;
     const NSUInteger bpp = nx_mtl_format_bpp(desc.pixelFormat);
+    const bool isTexBuf = (desc.textureType == MTLTextureTypeTextureBuffer);
     NSUInteger rowBytes, lastRow, imageBytes;
     /* 2D 纹理忽略 bytesPerImage；CA 会传“最后一行结束”的紧凑值（小于 bpr*height）。
      * 只需确认 offset + (height-1)*bpr + width*bpp 落在 buffer 内。 */
     (void)bytesPerImage;
+    if (isTexBuf && bytesPerRow == 0)
+        bytesPerRow = desc.width * bpp;
     /* Intel Xe-LPG linear 表面（非 display）ISL 只要求 row_pitch 按元素大小对齐（采样纹理为 1B）；
      * 这里放宽至 32B（仍为所有受支持像素格式 bpp 的整数倍），由 isl_surf_init_s 做最终硬件校验。 */
     if (!bpp || desc.width > UINT32_MAX || desc.height > UINT32_MAX ||
-        bytesPerRow > UINT32_MAX || offset % 64 || bytesPerRow % 32 ||
+        bytesPerRow > UINT32_MAX ||
+        (!isTexBuf && ((offset % 64) || (bytesPerRow % 32))) ||
+        (isTexBuf && (offset % bpp)) ||
         __builtin_mul_overflow(desc.width, bpp, &rowBytes) || bytesPerRow < rowBytes ||
         __builtin_mul_overflow(desc.height - 1, bytesPerRow, &lastRow) ||
         __builtin_add_overflow(lastRow, rowBytes, &imageBytes) ||
@@ -1502,10 +1558,11 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
 - (id<MTLTexture>)parentTexture { return _parentTexture; }
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat
 {
+    const NSUInteger maxSlices = (_textureType == MTLTextureTypeCube) ? 6 : self.arrayLength;
     return [self newTextureViewWithPixelFormat:pixelFormat
                                    textureType:_textureType
                                         levels:NSMakeRange(0, self.mipmapLevelCount)
-                                        slices:NSMakeRange(0, self.arrayLength)];
+                                        slices:NSMakeRange(0, maxSlices)];
 }
 
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat
@@ -1528,14 +1585,21 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
 {
     const bool depthViewOk = nx_texture_depth_format(pixelFormat) && pixelFormat == _pixelFormat;
     const bool colorViewOk = nx_texture_color_format(pixelFormat) && nx_mtl_format_bpp(pixelFormat) == _bpp;
+    const NSUInteger maxSlices = (_textureType == MTLTextureTypeCube) ? 6 : self.arrayLength;
+    const bool slice2D = ((_textureType == MTLTextureTypeCube || _textureType == MTLTextureType2DArray) &&
+                          textureType == MTLTextureType2D &&
+                          sliceRange.length == 1 && sliceRange.location < maxSlices);
+    const bool arrayToCube = (_textureType == MTLTextureType2DArray && textureType == MTLTextureTypeCube &&
+                              _width == _height && sliceRange.length == 6 &&
+                              sliceRange.location + 6 <= maxSlices);
     if ((!_bo && !_stencil_bo) || (!colorViewOk && !depthViewOk) ||
-        textureType != _textureType ||
+        (textureType != _textureType && !slice2D && !arrayToCube) ||
         levelRange.length == 0 ||
         levelRange.location > self.mipmapLevelCount ||
         levelRange.length > self.mipmapLevelCount - levelRange.location ||
         sliceRange.length == 0 ||
-        sliceRange.location > self.arrayLength ||
-        sliceRange.length > self.arrayLength - sliceRange.location) {
+        sliceRange.location > maxSlices ||
+        sliceRange.length > maxSlices - sliceRange.location) {
         nx_oslog_msg("texture view rejected: self fmt=%lu type=%lu mips=%lu arr=%lu -> fmt=%lu type=%lu lv=%lu+%lu sl=%lu+%lu",
                      (unsigned long)_pixelFormat, (unsigned long)_textureType,
                      (unsigned long)self.mipmapLevelCount, (unsigned long)self.arrayLength,
@@ -1544,7 +1608,7 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
                      (unsigned long)sliceRange.location, (unsigned long)sliceRange.length);
         return nil;
     }
-    if (sliceRange.location != 0) {
+    if (sliceRange.location != 0 && _volumeSlicePitch == 0) {
         nx_oslog_msg("texture view rejected: non-zero slice %lu", (unsigned long)sliceRange.location);
         return nil;
     }
@@ -1566,10 +1630,15 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
     v->_buffer = _buffer;
     v->_parentTexture = self;
     v->_bufferOffset = _bufferOffset;
+    if (sliceRange.location > 0 && _volumeSlicePitch > 0) {
+        const NSUInteger faceOff = sliceRange.location * _volumeSlicePitch;
+        v->_bufferOffset = _bufferOffset + faceOff;
+        v->_cpu = _cpu ? (uint8_t *)_cpu + faceOff : NULL;
+    }
     v->_width = _width;
     v->_height = _height;
     v->_depth = _depth;
-    v->_arrayLength = sliceRange.length;
+    v->_arrayLength = (textureType == MTLTextureTypeCube) ? 1 : sliceRange.length;
     v->_sampleCount = _sampleCount;
     v->_bytesPerRow = _bytesPerRow;
     v->_volumeSlicePitch = _volumeSlicePitch;
@@ -1608,12 +1677,32 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
     return &_levels[level];
 }
 
+- (void *)nx_ensureCpuMap
+{
+    if (_cpu)
+        return _cpu;
+    if (_parentTexture) {
+        void *p = [_parentTexture nx_ensureCpuMap];
+        if (p)
+            _cpu = (uint8_t *)p + (_bufferOffset - _parentTexture->_bufferOffset);
+        return _cpu;
+    }
+    if (!_bo)
+        return NULL;
+    void *m = nx_bo_map(_bo);
+    if (m)
+        _cpu = m;
+    return _cpu;
+}
+
 - (uint8_t *)nx_regionAddress:(MTLRegion)region mipmapLevel:(NSUInteger)level
                          slice:(NSUInteger)slice bytesPerRow:(NSUInteger)bytesPerRow
                  bytesPerImage:(NSUInteger)bytesPerImage
 {
     const nx_cmd_texture_level *lv = [self nx_levelInfo:level];
-    if (!_cpu || !lv || slice >= self.arrayLength ||
+    void *cpu = [self nx_ensureCpuMap];
+    const NSUInteger maxSlices = (_textureType == MTLTextureTypeCube) ? 6u : self.arrayLength;
+    if (!cpu || !lv || slice >= maxSlices ||
         !region.size.width || !region.size.height || !region.size.depth ||
         region.origin.x > lv->width || region.size.width > lv->width - region.origin.x ||
         region.origin.y > lv->height || region.size.height > lv->height - region.origin.y ||
@@ -1627,7 +1716,9 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
             return NULL;
     }
     NSUInteger sliceOff = 0;
-    if (__builtin_mul_overflow((NSUInteger)lv->height * lv->pitch, slice, &sliceOff) ||
+    const NSUInteger sliceStride = (_textureType == MTLTextureTypeCube && _volumeSlicePitch > 0)
+        ? (NSUInteger)_volumeSlicePitch : (NSUInteger)lv->height * lv->pitch;
+    if (__builtin_mul_overflow(sliceStride, slice, &sliceOff) ||
         __builtin_add_overflow(sliceOff, (NSUInteger)lv->offset, &sliceOff) ||
         sliceOff > _allocSize)
         return NULL;

@@ -59,6 +59,16 @@ int nx_cmd_batch_end(nx_cmd_buf *c);             /* MI_BATCH_BUFFER_END = 0x0500
 #define NX_CMD_FMT_A8_UNORM 24u        /* ISL_FORMAT_A8_UNORM（WindowServer 遮罩图） */
 #define NX_CMD_FMT_RGBA16_UNORM 25u    /* ISL_FORMAT_R16G16B16A16_UNORM（CA 模糊中间层） */
 #define NX_CMD_FMT_RGB10A2 26u         /* ISL_FORMAT_R10G10B10A2_UNORM（Spotlight/IconServices） */
+#define NX_CMD_FMT_R32_SINT 27u        /* ISL_FORMAT_R32_SINT */
+#define NX_CMD_FMT_R16_SINT 28u        /* ISL_FORMAT_R16_SINT */
+#define NX_CMD_FMT_RG8_SINT 29u        /* ISL_FORMAT_R8G8_SINT */
+#define NX_CMD_FMT_RG16_SINT 30u       /* ISL_FORMAT_R16G16_SINT */
+#define NX_CMD_FMT_RG32_UINT 31u       /* ISL_FORMAT_R32G32_UINT */
+#define NX_CMD_FMT_RG32_SINT 32u       /* ISL_FORMAT_R32G32_SINT */
+#define NX_CMD_FMT_RGBA8_SINT 33u      /* ISL_FORMAT_R8G8B8A8_SINT */
+#define NX_CMD_FMT_RGBA16_SINT 34u     /* ISL_FORMAT_R16G16B16A16_SINT */
+#define NX_CMD_FMT_RGBA32_UINT 35u     /* ISL_FORMAT_R32G32B32A32_UINT */
+#define NX_CMD_FMT_RGBA32_SINT 36u     /* ISL_FORMAT_R32G32B32A32_SINT */
 
 /* 图元拓扑（值与 Xe 3D_Prim_Topo_Type 对齐；0 表示默认三角形列表）。 */
 #define NX_CMD_TOPO_POINT_LIST 1u
@@ -180,6 +190,8 @@ typedef struct nx_cmd_render_target {
     uint32_t samples;       /* 0/1 = single-sample; 2/4 = MSAA (requires tiled=1) */
     uint8_t has_swizzle;    /* 1 = 按 swizzle[0..3] 配置采样通道映射（0=zero,1=one,2=r,3=g,4=b,5=a） */
     uint8_t swizzle[4];
+    uint8_t is_cube;        /* 1 = 2D CubeMap 采样纹理（array_len=6, ISL_SURF_USAGE_CUBE_BIT） */
+    uint8_t is_buffer;      /* 1 = 1D TextureBuffer（isl_buffer_fill_state_s, TEXTURE_BIT） */
 } nx_cmd_render_target;
 
 /* 线性 2D 纹理（含 mip 链）的 ISL 布局。offset/pitch 都是字节；
@@ -201,6 +213,15 @@ int nx_cmd_texture_layout(uint32_t pci_device, uint32_t format,
 int nx_cmd_volume_layout(uint32_t pci_device, uint32_t format,
                          uint32_t width, uint32_t height, uint32_t depth,
                          size_t *total_size, uint32_t *pitch, size_t *slice_pitch);
+int nx_cmd_cube_layout(uint32_t pci_device, uint32_t format,
+                       uint32_t width, uint32_t levels,
+                       size_t *total_size, nx_cmd_texture_level *levels_out,
+                       uint32_t max_levels, size_t *slice_pitch);
+int nx_cmd_2d_array_layout(uint32_t pci_device, uint32_t format,
+                           uint32_t width, uint32_t height,
+                           uint32_t levels, uint32_t array_len,
+                           size_t *total_size, nx_cmd_texture_level *levels_out,
+                           uint32_t max_levels, size_t *slice_pitch);
 /* 查询单级 2D Tile4 纹理/RT 的 ISL 布局（大小与行距）。 */
 int nx_cmd_tile4_layout(uint32_t pci_device, uint32_t format,
                         uint32_t width, uint32_t height,
@@ -221,8 +242,8 @@ typedef struct nx_cmd_pipeline_3d {
 typedef struct nx_cmd_vertex_buffer {
     uint64_t addr;
     uint32_t size;           /* bytes accessible starting at addr */
-    uint32_t stride;
-    uint32_t step_rate;      /* 0 = per-vertex; >=1 = per-instance divisor */
+    uint32_t stride;         /* 0 = constant (BufferPitch=0), 1..4095 = byte stride */
+    uint32_t step_rate;      /* 0 = per-vertex (or constant when stride==0); >=1 = per-instance divisor */
 } nx_cmd_vertex_buffer;
 
 typedef enum nx_cmd_vertex_format {
@@ -232,6 +253,53 @@ typedef enum nx_cmd_vertex_format {
     NX_VERTEX_FLOAT4,
     NX_VERTEX_UCHAR4_NORMALIZED,
     NX_VERTEX_USHORT2,
+    NX_VERTEX_UCHAR1,
+    NX_VERTEX_UCHAR2,
+    NX_VERTEX_UCHAR3,
+    NX_VERTEX_UCHAR4,
+    NX_VERTEX_CHAR1,
+    NX_VERTEX_CHAR2,
+    NX_VERTEX_CHAR3,
+    NX_VERTEX_CHAR4,
+    NX_VERTEX_UCHAR1_NORMALIZED,
+    NX_VERTEX_UCHAR2_NORMALIZED,
+    NX_VERTEX_UCHAR3_NORMALIZED,
+    NX_VERTEX_CHAR1_NORMALIZED,
+    NX_VERTEX_CHAR2_NORMALIZED,
+    NX_VERTEX_CHAR3_NORMALIZED,
+    NX_VERTEX_CHAR4_NORMALIZED,
+    NX_VERTEX_UCHAR4_NORMALIZED_BGRA,
+    NX_VERTEX_USHORT1,
+    NX_VERTEX_USHORT3,
+    NX_VERTEX_USHORT4,
+    NX_VERTEX_SHORT1,
+    NX_VERTEX_SHORT2,
+    NX_VERTEX_SHORT3,
+    NX_VERTEX_SHORT4,
+    NX_VERTEX_USHORT1_NORMALIZED,
+    NX_VERTEX_USHORT2_NORMALIZED,
+    NX_VERTEX_USHORT3_NORMALIZED,
+    NX_VERTEX_USHORT4_NORMALIZED,
+    NX_VERTEX_SHORT1_NORMALIZED,
+    NX_VERTEX_SHORT2_NORMALIZED,
+    NX_VERTEX_SHORT3_NORMALIZED,
+    NX_VERTEX_SHORT4_NORMALIZED,
+    NX_VERTEX_HALF1,
+    NX_VERTEX_HALF2,
+    NX_VERTEX_HALF3,
+    NX_VERTEX_HALF4,
+    NX_VERTEX_INT1,
+    NX_VERTEX_INT2,
+    NX_VERTEX_INT3,
+    NX_VERTEX_INT4,
+    NX_VERTEX_UINT1,
+    NX_VERTEX_UINT2,
+    NX_VERTEX_UINT3,
+    NX_VERTEX_UINT4,
+    NX_VERTEX_INT1010102_NORMALIZED,
+    NX_VERTEX_UINT1010102_NORMALIZED,
+    NX_VERTEX_FLOAT_RG11B10,
+    NX_VERTEX_FORMAT_COUNT
 } nx_cmd_vertex_format;
 
 typedef struct nx_cmd_vertex_attribute {
@@ -274,6 +342,7 @@ typedef struct nx_cmd_sampler {
     uint8_t address_w;
     uint8_t border_color;    /* nx_cmd_border_color */
     uint8_t max_anisotropy;  /* 1..16 */
+    uint8_t compare_func;    /* 0 = Never (default), 1..7 = Less..Always (MTLCompareFunction) */
     float lod_min;
     float lod_max;
     float lod_bias;
@@ -327,6 +396,11 @@ int nx_cmd_compute_fill_state(uint32_t pci_device, void *state_map, uint64_t sta
  * 成功返回 0；失败返回负 errno。 */
 int nx_cmd_emit_compute(nx_cmd_buf *c, const nx_cmd_compute *s);
 
+/* 同批次续发（仅限无 state_addr 且 code_addr 与前一条相同）：
+ * 复用已生效的 SBA 与 GPGPU PIPELINE_SELECT，仅发 CFE_STATE -> COMPUTE_WALKER ->
+ * PIPE_CONTROL(post-flush)，避免同 encoder 内数十次全管线 stalling flush。 */
+int nx_cmd_emit_compute_next(nx_cmd_buf *c, const nx_cmd_compute *s);
+
 
 typedef enum nx_cmd_blend_factor {
     NX_BLEND_ZERO, NX_BLEND_ONE,
@@ -369,6 +443,8 @@ typedef struct nx_cmd_index_buffer {
 #define NX_CMD_DRAW_SKIP_VF_STALL      (1u << 5) /* 跳过每 draw 的 VF cache CS stall（VF/L3RO invalidate 已在批首 SBA 后及 render_barrier 发射） */
 #define NX_CMD_DRAW_COLOR_ONLY_FLUSH   (1u << 6) /* 仅刷新 Color RT + TileCache 并失效 texture cache（无 Depth/HDC/Untyped/DC，对齐 ANV COLOR_ATTACHMENT_WRITE） */
 #define NX_CMD_DRAW_ALLOW_SELF_READ    (1u << 7) /* 显式允许颜色 RT 与采样纹理同址（1:1 原位自读反馈环） */
+#define NX_CMD_DRAW_REUSE_STATE        (1u << 8) /* 批内与上一笔 3D 状态完全一致：跳过状态内存填充与重发，仅发必发不变量(MULTISAMPLE/SAMPLE_MASK/VF_TOPOLOGY)与图元 */
+#define NX_CMD_DRAW_SKIP_DS_BUF        (1u << 9) /* 批内深度/模板缓冲附件未变：跳过重发 3DSTATE_DEPTH_BUFFER/STENCIL_BUFFER/HIZ/CLEAR_PARAMS，避免每笔隐式深度管线停顿 */
 
 typedef struct nx_cmd_draw_3d {
     const nx_cmd_state_mem *state;
@@ -391,6 +467,9 @@ typedef struct nx_cmd_draw_3d {
     nx_cmd_render_target sampled_textures[NX_MAX_RENDER_TEXTURES]; /* indexed by Metal texture slot */
     uint8_t texture_bti[NX_MAX_RENDER_TEXTURES]; /* BTI per texture slot; 0 = unused */
     nx_cmd_sampler samplers[NX_MAX_RENDER_SAMPLERS]; /* indexed by sampler slot */
+    nx_cmd_render_target vs_sampled_textures[NX_MAX_RENDER_TEXTURES]; /* VS textures by Metal slot */
+    uint8_t vs_texture_bti[NX_MAX_RENDER_TEXTURES]; /* VS BTI per texture slot; 0 = unused */
+    nx_cmd_sampler vs_samplers[NX_MAX_RENDER_SAMPLERS]; /* VS samplers by sampler slot */
     nx_cmd_depth_stencil ds;              /* format == 0 表示无深度/模板附件 */
     nx_cmd_constant_buffer vs_constants[NX_MAX_RENDER_BUFFERS];
     nx_cmd_constant_buffer ps_constants[NX_MAX_RENDER_BUFFERS];
@@ -406,6 +485,13 @@ typedef struct nx_cmd_draw_3d {
     uint32_t have_float_vp;         /* 1 = 使用下面的精确浮点 viewport（允许负偏移/超出 RT），x/y/width/height 为 RT 交集 */
     float vp_x, vp_y, vp_w, vp_h;
     float vp_znear, vp_zfar;
+    uint8_t cull_mode;              /* 0 = none, 1 = front, 2 = back (MTLCullMode) */
+    uint8_t front_ccw;              /* 0 = clockwise, 1 = counter-clockwise (MTLWinding) */
+    uint8_t fill_lines;             /* 0 = solid, 1 = wireframe (MTLTriangleFillMode) */
+    uint8_t alpha_to_coverage;      /* 0/1 -> BLEND_STATE.AlphaToCoverageEnable */
+    uint8_t alpha_to_one;           /* 0/1 -> BLEND_STATE.AlphaToOneEnable */
+    uint8_t rasterization_disabled; /* 0/1 -> 3DSTATE_RASTER CULLMODE_BOTH */
+    uint64_t indirect_addr;         /* 非 0 = 硬件 Indirect Draw 参数缓冲 GPU 地址（4B 对齐） */
 } nx_cmd_draw_3d;
 
 /* 发一次完整 3D 绘制（M2 每次全量重发状态）：

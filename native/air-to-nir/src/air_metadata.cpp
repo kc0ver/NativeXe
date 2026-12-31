@@ -65,7 +65,8 @@ void parse_texture_type_name(const std::string &tn, AirArgMeta &arg) {
     }
 }
 
-AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node);
+AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node,
+                          AirStage stage = AirStage::Unknown);
 
 void parse_struct_type_info(const AirModule &mod,
                             const AirMetadata &sti,
@@ -131,7 +132,7 @@ void parse_struct_type_info(const AirModule &mod,
     }
 }
 
-AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
+AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node, AirStage stage) {
     AirArgMeta arg;
     if (node.operands.empty()) return arg;
     uint64_t v = 0;
@@ -141,6 +142,11 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
         i = 1;
     }
     bool saw_air_sample = false;
+    bool saw_gl_default_uniform = false;
+    bool saw_gl_ubo = false;
+    bool saw_gl_tf = false;
+    bool has_gl_binding = false;
+    uint32_t gl_binding = 0;
     while (i < node.operands.size()) {
         std::string key;
         if (!md_is_string(mod, node.operands[i], key)) { ++i; continue; }
@@ -358,6 +364,18 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
                 arg.arg_name = s;
                 ++i;
             }
+        } else if (key == "air.default_uniform") {
+            saw_gl_default_uniform = true;
+        } else if (key == "air.uniform") {
+            saw_gl_ubo = true;
+        } else if (key == "air.vertex_transform_feedback") {
+            saw_gl_tf = true;
+        } else if (key == "air.binding") {
+            if (i < node.operands.size() && md_is_uint(mod, node.operands[i], v)) {
+                gl_binding = static_cast<uint32_t>(v);
+                has_gl_binding = true;
+                ++i;
+            }
         }
     }
     if (saw_air_sample) {
@@ -374,6 +392,34 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
     }
     if (arg.kind == AirArgKind::Texture) {
         parse_texture_type_name(arg.type_name, arg);
+    }
+    if (arg.arg_name.empty()) {
+        const char *pfx = (stage == AirStage::Vertex)   ? "vs_"
+                        : (stage == AirStage::Fragment) ? "fs_"
+                                                        : "";
+        if (saw_gl_default_uniform ||
+            (arg.kind == AirArgKind::Buffer && arg.has_location_index &&
+             arg.location_index == 0u && !saw_gl_ubo && !saw_gl_tf)) {
+            arg.arg_name = std::string(pfx) + "uniform_buffer";
+        } else if (saw_gl_ubo) {
+            arg.arg_name = std::string(pfx) + "ubo_" + std::to_string(has_gl_binding ? gl_binding : arg.location_index);
+        } else if (saw_gl_tf) {
+            arg.arg_name = "tf_buffer_" + std::to_string(has_gl_binding ? gl_binding : arg.location_index);
+        } else if (arg.kind == AirArgKind::Buffer && arg.has_location_index &&
+                   stage == AirStage::Vertex && arg.location_index >= 18u) {
+            /* libGLVMPlugin32023 emits Metal UBOs as air.buffer with location_index = 18 + ubo_idx (VS)
+             * without air.uniform or air.arg_name; AppleMetalOpenGLRenderer::processReflection matches "vs_ubo_<N>". */
+            arg.arg_name = "vs_ubo_" + std::to_string(arg.location_index - 18u);
+        } else if (arg.kind == AirArgKind::Buffer && arg.has_location_index &&
+                   stage == AirStage::Fragment && arg.location_index >= 2u) {
+            /* libGLVMPlugin32023 emits Metal UBOs as air.buffer with location_index = 2 + ubo_idx (FS)
+             * without air.uniform or air.arg_name; AppleMetalOpenGLRenderer::processReflection matches "fs_ubo_<N>". */
+            arg.arg_name = "fs_ubo_" + std::to_string(arg.location_index - 2u);
+        } else if (arg.kind == AirArgKind::Texture && arg.has_location_index) {
+            arg.arg_name = std::string(pfx) + "tex_" + std::to_string(has_gl_binding ? gl_binding : arg.location_index);
+        } else if (arg.kind == AirArgKind::Sampler && arg.has_location_index) {
+            arg.arg_name = std::string(pfx) + "smp_" + std::to_string(has_gl_binding ? gl_binding : arg.location_index);
+        }
     }
     return arg;
 }
@@ -489,7 +535,7 @@ void parse_entry_list(AirModule &mod, const std::string &named_key, AirStage sta
                 for (uint32_t iid : ins_md->operands) {
                     const AirMetadata *im = get_md(mod, iid);
                     if (im && im->kind == MdKind::Node) {
-                        ep.inputs.push_back(parse_arg_node(mod, *im));
+                        ep.inputs.push_back(parse_arg_node(mod, *im, ep.stage));
                     }
                 }
             }

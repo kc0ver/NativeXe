@@ -118,7 +118,15 @@
   - [x] `Spotlight` 空 compute encoder（`compute encoder without dispatch`）契约确认（已于 M4 主线 2 按 Metal 2 规范改为合法 no-op 并纳入 `m4_unified_mem_test` 回归）。
   - [x] 访达（Finder）左上角 Liquid Glass 白色高光闪烁已修复。
   - [x] Chromium / Microsoft Edge GPU 沙盒与渲染管线兼容（Gate 1 Seatbelt `'XGDR'` 沙盒直通、Gate 2 MSAA / Skia Graphite / ANGLE WebGL 跑通，并完成 5 轮用户态渲染/BO/锁竞争优化；`edge://gpu` 显示 `Intel Arc 130T (NativeXe)` 硬件加速生效且 `GPU process crash count: 0`）。
+  - [x] **Minecraft 26.4.1（OpenGL / `AppleMetalOpenGLRenderer`）黑屏**：`native/air-to-nir/src/air_metadata.cpp` 修复 GLIR Metal UBO 反射命名（`vs_ubo_<location_index-18>` / `fs_ubo_<location_index-2>`），`const-buf-missing` 归零、画面正常显示；同时补齐 ARL-H 硬件规避项（`Wa_14016712196`、`Wa_1606932921`、`Wa_14024015672`、`3DSTATE_VFG`）、`isl_null_fill_state_s` 合法 `SURFTYPE_NULL`、`nx_nir_prune_fs_outputs()`（按 `colorAttachments` 裁剪 `texturedFragment2DFloat` 冗余 8-RT 输出：`784 B / 8 RT` → `304 B / 1 RT`）以及 `nx_cb_track_inflight` 对 `dr.pipeline` / `_resolveTexture` 的在途保活。
 - **待解决问题（主线 3 继续攻关，请勿误判为已解决）**：
+  - [ ] **Minecraft 26.4.1 偶发 `RCS0` GPU HANG（`ecode 12:1:85dff5fb` / `85dffffb`，连续 3 次 7.5s 超时后 context 被 ban 报 `EXECBUFFER2: Input/output error`）**：
+    - **现象**：OpenGL 模式（`AppleMetalOpenGLRenderer`）正常以 ~100 fps 渲染数百帧后随机触发 `RCS0` 挂死；此前 Vulkan 模式（MoltenVK）香草 MC 亦偶发同一错误码 `12:1:85dff5fb` 且帧率约 30 fps。HMCL 启动器同进程连续 6,000+ batch 0 挂死。
+    - **已验证证据与已排除根因**：
+      1. 解码 `ecode = IPEHR ^ RING_INSTDONE` 确认 CS 停在 `PIPE_CONTROL(CS_STALL)` 等待 3D 管线排空（`0x7A000A04` / `0x7A000004`、`RING_INSTDONE = 0xFFDFFFFF`），与具体 cache flush 位无关；
+      2. 已排除 8-RT / `SURFTYPE_NULL`（裁剪至 1-RT 后仍复现）、已排除 `Wa_14016712196` / `Wa_1606932921` / `Wa_14024015672` / SBA IC 失效 / `FlushLLC` 缺失；
+      3. 开启 `/Library/XeGfx/nobatchopt`（`bf=0x0`，每笔 draw 全量发射状态 + 全量 stalling `PIPE_CONTROL`）后仍复现，且进度标记证实挂死可发生在**批中私有 Tile4 FBO 绘制（如 `draw[7]` 模糊 pass）**，也可发生在末尾 Linear IOSurface `texturedVertex2D/texturedFragment2DFloat` 绘制——排除了批内状态跳过优化与单一 `texturedVertex2D` / `IOSurface` 路径；
+      4. 后续需转向底层排查：跨进程 `WindowServer` / `java` 并发争抢单 `RCS0` 时的硬件抢占/上下文切换、内核 `XeGfx.kext` GuC 提交/中断/SLPC 或 GT/Engine 级 ARL-H 硬件规避项（以及 `m3_depth_stencil` 子项 7 偶发编译子进程 `SIGBUS`）。
   - [ ] **Safari**：右上液态玻璃工具栏下载按钮与闪烁问题虽然现象消失，但实际**回退到了软件渲染**（需排查为何未走硬件加速并恢复 NativeXe 硬件渲染且保持画面正常）；
   - [ ] **终端（Terminal）与系统信息（System Information）**：原有渲染/显示 bug 仍存在；
   - [ ] **Microsoft Edge**：已支持 GPU 渲染，但**性能仍待优化**（打开 B站、Apple 官网流畅，但登录态 `gemini.google.com` 仍会卡顿/卡死，待排查密集 `EXECBUFFER2` 与单 render 环抢占）；

@@ -282,13 +282,17 @@ int nx_lower_render_resources(nir_shader *nir, nx_shader_bin *out, char *err, si
                         dimension = 2;
                     else if (tex->sampler_dim == GLSL_SAMPLER_DIM_3D && !tex->is_array)
                         dimension = 3;
+                    else if (tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE && !tex->is_array)
+                        dimension = 4;
+                    else if (tex->sampler_dim == GLSL_SAMPLER_DIM_BUF && !tex->is_array)
+                        dimension = 5;
                     const bool op_ok = tex->op == nir_texop_tex || tex->op == nir_texop_txl ||
                                        tex->op == nir_texop_txd || tex->op == nir_texop_txb ||
                                        tex->op == nir_texop_txf || tex->op == nir_texop_txf_ms ||
                                        tex->op == nir_texop_txs ||
                                        tex->op == nir_texop_texture_samples ||
                                        tex->op == nir_texop_query_levels;
-                    if ((!is_frag && !is_compute) || !dimension || !op_ok ||
+                    if (!dimension || !op_ok ||
                         tex->is_shadow || tex->is_sparse ||
                         tex->texture_index >= NX_MAX_RENDER_TEXTURES ||
                         tex->sampler_index >= NX_AIR_INLINE_SAMPLER_BASE + NX_AIR_MAX_INLINE_SAMPLERS ||
@@ -358,7 +362,7 @@ int nx_lower_render_resources(nir_shader *nir, nx_shader_bin *out, char *err, si
         }
         out->ps.color_target_count = color_target_count;
     }
-    unsigned next_bti = is_frag ? color_target_count : (is_compute ? 1u : 0u);
+    unsigned next_bti = is_frag ? color_target_count : 1u;
     unsigned tex_count = 0;
     for (unsigned slot = 0; slot < NX_MAX_RENDER_TEXTURES; slot++) {
         out->texture_bti[slot] = 0;
@@ -399,7 +403,7 @@ int nx_lower_render_resources(nir_shader *nir, nx_shader_bin *out, char *err, si
         sampler_used |= 1u << slot;
     }
     out->surface_count = tex_count;
-    out->sampler_used_mask = (is_frag || is_compute) ? sampler_used : 0;
+    out->sampler_used_mask = sampler_used;
     out->sampler_count = (uint32_t)__builtin_popcount(out->sampler_used_mask);
 
     /* Second pass: rewrite binding slots to hardware BTI / sampler slots. */
@@ -576,6 +580,121 @@ int nx_lower_mem_to_inline(struct nir_shader *nir, nx_shader_bin *out, char *err
     return 0;
 }
 
+/* brw_preprocess_nir runs nir_opt_large_constants(..., 32) which lifts constant
+ * arrays > 32 bytes (e.g. Minecraft clouds.vsh faceColors[6]) into
+ * nir_intrinsic_load_constant + nir->constant_data. brw_from_nir does not emit
+ * load_constant directly (ANV lowers it with shader relocs); lower it here into
+ * a balanced binary-search bcsel tree of immediate loads so no relocs are needed. */
+int nx_lower_load_constants(struct nir_shader *nir, char *err, size_t errlen)
+{
+    bool any = false;
+    nir_foreach_function_impl(impl, nir) {
+        nir_foreach_block_safe(block, impl) {
+            nir_foreach_instr_safe(instr, block) {
+                if (instr->type != nir_instr_type_intrinsic)
+                    continue;
+                nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+                if (intrin->intrinsic != nir_intrinsic_load_constant)
+                    continue;
+                any = true;
+                if (!nir->constant_data || nir->constant_data_size == 0) {
+                    if (err && errlen)
+                        snprintf(err, errlen, "nx_compile: load_constant with empty constant_data");
+                    return -EINVAL;
+                }
+                const uint8_t *data = (const uint8_t *)nir->constant_data;
+                const size_t data_size = nir->constant_data_size;
+                const unsigned base = nir_intrinsic_base(intrin);
+                const unsigned range = nir_intrinsic_range(intrin);
+                const unsigned num_comp = intrin->def.num_components;
+                const unsigned bit_size = intrin->def.bit_size;
+                const unsigned elem_bytes = bit_size / 8u;
+                const unsigned load_bytes = num_comp * elem_bytes;
+                if (elem_bytes == 0 || (bit_size != 8 && bit_size != 16 &&
+                                        bit_size != 32 && bit_size != 64)) {
+                    if (err && errlen)
+                        snprintf(err, errlen, "nx_compile: unsupported load_constant bit_size=%u", bit_size);
+                    return -ENOTSUP;
+                }
+
+                auto emit_const_at = [&](nir_builder &b, size_t pos) -> nir_def * {
+                    nir_const_value vals[NIR_MAX_VEC_COMPONENTS];
+                    memset(vals, 0, sizeof(vals));
+                    for (unsigned c = 0; c < num_comp; c++) {
+                        const size_t off = pos + c * elem_bytes;
+                        if (off + elem_bytes <= data_size) {
+                            if (bit_size == 8) {
+                                uint8_t v = 0; memcpy(&v, data + off, 1); vals[c].u8 = v;
+                            } else if (bit_size == 16) {
+                                uint16_t v = 0; memcpy(&v, data + off, 2); vals[c].u16 = v;
+                            } else if (bit_size == 32) {
+                                uint32_t v = 0; memcpy(&v, data + off, 4); vals[c].u32 = v;
+                            } else {
+                                uint64_t v = 0; memcpy(&v, data + off, 8); vals[c].u64 = v;
+                            }
+                        }
+                    }
+                    return nir_build_imm(&b, num_comp, bit_size, vals);
+                };
+
+                nir_builder b = nir_builder_at(nir_before_instr(instr));
+                if (nir_src_is_const(intrin->src[0])) {
+                    const size_t off = (size_t)base + (size_t)nir_src_as_uint(intrin->src[0]);
+                    nir_def_replace(&intrin->def, emit_const_at(b, off));
+                    continue;
+                }
+
+                unsigned align_mul = nir_intrinsic_align_mul(intrin);
+                unsigned align_off = nir_intrinsic_align_offset(intrin);
+                unsigned step = 1u;
+                unsigned shift = 0u;
+                if (align_mul >= 1u && (align_mul & (align_mul - 1u)) == 0u) {
+                    step = align_mul;
+                    align_off %= align_mul;
+                    while ((1u << shift) < step)
+                        shift++;
+                } else {
+                    align_off = 0u;
+                }
+
+                const size_t start = (size_t)base + (size_t)align_off;
+                const size_t end = std::min(data_size,
+                                            range ? (size_t)base + (size_t)range : data_size);
+                const size_t count = (end > start && end - start >= load_bytes)
+                                         ? ((end - start - load_bytes) / step + 1u)
+                                         : 1u;
+                if (count > 1024u) {
+                    if (err && errlen)
+                        snprintf(err, errlen, "nx_compile: load_constant table too large (%zu slots)", count);
+                    return -ENOTSUP;
+                }
+
+                nir_def *off_def = intrin->src[0].ssa;
+                if (off_def->bit_size != 32u)
+                    off_def = nir_u2u32(&b, off_def);
+                if (align_off)
+                    off_def = nir_isub(&b, off_def, nir_imm_int(&b, (int)align_off));
+                nir_def *idx = shift ? nir_ushr_imm(&b, off_def, shift) : off_def;
+
+                auto build_tree = [&](auto &self, size_t lo, size_t hi) -> nir_def * {
+                    if (lo + 1u >= hi)
+                        return emit_const_at(b, start + lo * step);
+                    const size_t mid = lo + (hi - lo) / 2u;
+                    nir_def *lhs = self(self, lo, mid);
+                    nir_def *rhs = self(self, mid, hi);
+                    return nir_bcsel(&b, nir_ult_imm(&b, idx, (uint32_t)mid), lhs, rhs);
+                };
+                nir_def_replace(&intrin->def, build_tree(build_tree, 0, count));
+            }
+        }
+    }
+    if (any) {
+        nir->constant_data = nullptr;
+        nir->constant_data_size = 0;
+    }
+    return 0;
+}
+
 } // namespace
 
 extern "C" void nx_devinfo_init_arc130t(nx_devinfo *d)
@@ -746,6 +865,9 @@ static int nx_compile_inprocess(nx_air_stage stage, const nx_devinfo *dev, struc
     nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
     struct brw_nir_compiler_opts nir_opts = {};
     brw_preprocess_nir(c.compiler, nir, &nir_opts);
+    ret = nx_lower_load_constants(nir, err, errlen);
+    if (ret)
+        return ret;
     ret = nx_lower_render_resources(nir, out, err, errlen);
     if (ret)
         return ret;
@@ -1284,6 +1406,48 @@ struct NxCompileSlot {
  * 直接打死整个图形服务，所以把编译放进 fork 出来的子进程：子进程崩溃/超时只返回错误。
  * 使用 4 槽并发限流代替单全局锁，避免后台异步编译大型 uber-shader（如 QuartzCore Xgc）
  * 时把 CA::CG::Queue 的轻量着色器阻塞 10–14s 进而拖死主线程。 */
+extern "C" void nx_nir_prune_fs_outputs(struct nir_shader *nir, uint32_t active_rt_mask)
+{
+    if (!nir || nir->info.stage != MESA_SHADER_FRAGMENT || !active_rt_mask)
+        return;
+    const uint32_t all_mask = (1u << NX_MAX_COLOR_TARGETS) - 1u;
+    const uint32_t keep = (active_rt_mask | 1u) & all_mask;
+    if (keep == all_mask)
+        return;
+    bool changed = false;
+    nir_foreach_function_impl(impl, nir) {
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr_safe(instr, block) {
+                if (instr->type != nir_instr_type_intrinsic)
+                    continue;
+                nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+                if (intrin->intrinsic != nir_intrinsic_store_output)
+                    continue;
+                const unsigned loc = nir_intrinsic_io_semantics(intrin).location;
+                if (loc < FRAG_RESULT_DATA0 || loc >= FRAG_RESULT_DATA0 + NX_MAX_COLOR_TARGETS)
+                    continue;
+                const unsigned slot = loc - FRAG_RESULT_DATA0;
+                if (!(keep & (1u << slot))) {
+                    nir_instr_remove(instr);
+                    changed = true;
+                }
+            }
+        }
+    }
+    if (changed) {
+        nir_foreach_shader_out_variable_safe(var, nir) {
+            if (var->data.location >= FRAG_RESULT_DATA0 &&
+                var->data.location < (int)(FRAG_RESULT_DATA0 + NX_MAX_COLOR_TARGETS)) {
+                const unsigned slot = (unsigned)(var->data.location - FRAG_RESULT_DATA0);
+                if (!(keep & (1u << slot)))
+                    exec_node_remove(&var->node);
+            }
+        }
+        nir->info.outputs_written = 0;
+        nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+    }
+}
+
 extern "C" int nx_compile(nx_air_stage stage, const nx_devinfo *dev, struct nir_shader *nir,
                           nx_shader_bin *out, char *err, size_t errlen)
 {

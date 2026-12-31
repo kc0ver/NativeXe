@@ -19,6 +19,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <utility>
+#include <vector>
 
 namespace {
 
@@ -255,17 +257,11 @@ static bool nx_cb_needs_sync_completion(NXCommandBuffer *cb)
 {
     if (!cb || !cb->_encoders.count)
         return false;
+    if (nx_cb_writes_iosurface_for_commit(cb))
+        return true;
     for (id enc in cb->_encoders) {
-        if (![enc isKindOfClass:[NXRenderCommandEncoder class]])
+        if ([enc isKindOfClass:[NXEventOp class]])
             return true;
-        NXRenderCommandEncoder *re = (NXRenderCommandEncoder *)enc;
-        if ((re->_colorTexture && re->_colorTexture->_surface) ||
-            (re->_colorTexture1 && re->_colorTexture1->_surface))
-            return true;
-        for (NSUInteger ci = 2; ci < NX_MAX_COLOR_TARGETS; ci++) {
-            if (re->_colorTextureExtra[ci] && re->_colorTextureExtra[ci]->_surface)
-                return true;
-        }
     }
     return false;
 }
@@ -275,6 +271,7 @@ static void nx_cb_track_inflight(NXCommandBuffer *cb)
     if (!cb || !cb->_encoders.count)
         return;
     NSMutableArray *list = [NSMutableArray new];
+    NSMutableArray *wbufs = nil;
     auto add_res = [&](id res) {
         if (!res)
             return;
@@ -295,6 +292,18 @@ static void nx_cb_track_inflight(NXCommandBuffer *cb)
                 [list addObject:b];
                 __atomic_fetch_add(&b->_inFlightUses, 1, __ATOMIC_RELEASE);
             }
+        } else if ([list indexOfObjectIdenticalTo:res] == NSNotFound) {
+            [list addObject:res];
+        }
+    };
+    auto add_write_buf = [&](NXBuffer *b) {
+        if (!b)
+            return;
+        if (!wbufs)
+            wbufs = [NSMutableArray new];
+        if ([wbufs indexOfObjectIdenticalTo:b] == NSNotFound) {
+            [wbufs addObject:b];
+            __atomic_fetch_add(&b->_inFlightGpuWrites, 1, __ATOMIC_RELEASE);
         }
     };
     for (id enc in cb->_encoders) {
@@ -306,22 +315,30 @@ static void nx_cb_track_inflight(NXCommandBuffer *cb)
                 add_res(re->_colorTextureExtra[ci]);
             add_res(re->_depthTexture);
             add_res(re->_stencilTexture);
+            add_res(re->_resolveTexture);
             for (unsigned i = 0; i < re->_numDraws; i++) {
                 const nx_mtl_draw &dr = re->_draws[i];
+                add_res(dr.pipeline);
                 if (dr.indexed)
                     add_res(dr.indexBuffer);
+                if (dr.indirectBuffer)
+                    add_res(dr.indirectBuffer);
                 for (unsigned s = 0; s < NX_MAX_RENDER_BUFFERS; s++) {
                     add_res(dr.vertexBuffers[s].buffer);
                     add_res(dr.fragmentBuffers[s].buffer);
                 }
-                for (unsigned s = 0; s < NX_MAX_RENDER_TEXTURES; s++)
+                for (unsigned s = 0; s < NX_MAX_RENDER_TEXTURES; s++) {
+                    add_res(dr.vertexTextures[s]);
                     add_res(dr.fragmentTextures[s]);
+                }
             }
         } else if ([enc isKindOfClass:[NXComputeCommandEncoder class]]) {
             NXComputeCommandEncoder *ce = (NXComputeCommandEncoder *)enc;
             for (NXComputeDispatch *d in ce->_dispatches) {
-                for (unsigned s = 0; s < 32; s++)
+                for (unsigned s = 0; s < 32; s++) {
                     add_res(d->_buffers[s]);
+                    add_write_buf(d->_buffers[s]);
+                }
                 for (unsigned s = 0; s < NX_MAX_COMPUTE_TEXTURES; s++)
                     add_res(d->_textures[s]);
             }
@@ -329,15 +346,27 @@ static void nx_cb_track_inflight(NXCommandBuffer *cb)
             NXBlitCommandEncoder *be = (NXBlitCommandEncoder *)enc;
             for (id r in be->_trackedResources)
                 add_res(r);
+            for (NXBuffer *b in be->_trackedWriteBuffers)
+                add_write_buf(b);
         }
     }
     if (list.count)
         cb->_inFlightResources = list;
+    if (wbufs.count)
+        cb->_inFlightWriteBuffers = wbufs;
 }
 
 static void nx_cb_release_inflight(NXCommandBuffer *cb)
 {
-    if (!cb || !cb->_inFlightResources.count)
+    if (!cb)
+        return;
+    if (cb->_inFlightWriteBuffers.count) {
+        NSMutableArray *wbufs = cb->_inFlightWriteBuffers;
+        cb->_inFlightWriteBuffers = nil;
+        for (NXBuffer *b in wbufs)
+            __atomic_fetch_sub(&b->_inFlightGpuWrites, 1, __ATOMIC_RELEASE);
+    }
+    if (!cb->_inFlightResources.count)
         return;
     NSMutableArray *list = cb->_inFlightResources;
     cb->_inFlightResources = nil;
@@ -389,6 +418,11 @@ static void nx_cb_release_inflight(NXCommandBuffer *cb)
 
 - (void)dealloc
 {
+    if (_argBufEntries) {
+        auto *vec = static_cast<std::vector<nx_argbuf_entry> *>(_argBufEntries);
+        delete vec;
+        _argBufEntries = NULL;
+    }
     if (_bo && _device && _device->_dev)
         nx_bo_free(_device->_dev, _bo);
     _bo = NULL;
@@ -401,6 +435,64 @@ static void nx_cb_release_inflight(NXCommandBuffer *cb)
         _hostLen = 0;
         d(p, l);
     }
+}
+
+- (void)nx_setArgBufEntryAtOffset:(NSUInteger)argOffset
+                             slot:(NSUInteger)slot
+                             kind:(nx_argbuf_entry_kind)kind
+                         resource:(id)resource
+                     bufferOffset:(NSUInteger)bufOffset
+{
+    os_unfair_lock_lock(&_argBufLock);
+    auto *vec = static_cast<std::vector<nx_argbuf_entry> *>(_argBufEntries);
+    if (!vec) {
+        if (!resource) {
+            os_unfair_lock_unlock(&_argBufLock);
+            return;
+        }
+        vec = new std::vector<nx_argbuf_entry>();
+        _argBufEntries = vec;
+    }
+    for (auto it = vec->begin(); it != vec->end(); ++it) {
+        if (it->argOffset == argOffset && it->slotIndex == slot && it->kind == kind) {
+            if (!resource) {
+                vec->erase(it);
+                __atomic_store_n(&_hasArgBufEntries, !vec->empty(), __ATOMIC_RELEASE);
+            } else {
+                it->resource = resource;
+                it->bufferOffset = bufOffset;
+            }
+            os_unfair_lock_unlock(&_argBufLock);
+            return;
+        }
+    }
+    if (resource) {
+        nx_argbuf_entry e{};
+        e.argOffset = argOffset;
+        e.slotIndex = slot;
+        e.kind = kind;
+        e.resource = resource;
+        e.bufferOffset = bufOffset;
+        vec->push_back(std::move(e));
+        __atomic_store_n(&_hasArgBufEntries, YES, __ATOMIC_RELEASE);
+    }
+    os_unfair_lock_unlock(&_argBufLock);
+}
+
+- (void)nx_snapshotArgBufEntriesAtOffset:(NSUInteger)argOffset into:(void *)outVec
+{
+    if (!__atomic_load_n(&_hasArgBufEntries, __ATOMIC_ACQUIRE) || !outVec)
+        return;
+    auto *dst = static_cast<std::vector<nx_argbuf_entry> *>(outVec);
+    os_unfair_lock_lock(&_argBufLock);
+    auto *vec = static_cast<std::vector<nx_argbuf_entry> *>(_argBufEntries);
+    if (vec) {
+        for (const auto &e : *vec) {
+            if (e.argOffset == argOffset)
+                dst->push_back(e);
+        }
+    }
+    os_unfair_lock_unlock(&_argBufLock);
 }
 
 - (void)nx_syncFromHost:(const char *)reason
@@ -646,7 +738,13 @@ static void nx_cb_release_inflight(NXCommandBuffer *cb)
                    (unsigned long)index, (unsigned long)length);
         return;
     }
-    memcpy(_bytesData[index], bytes, length);
+    if (length <= NX_COMPUTE_INLINE_BYTES) {
+        if (length > 0)
+            memcpy(_bytesInline[index], bytes, length);
+        _bytesOverflow[index] = nil;
+    } else {
+        _bytesOverflow[index] = [NSData dataWithBytes:bytes length:length];
+    }
     _bytesLen[index] = (uint32_t)length;
     _hasBytes[index] = YES;
     _buffers[index] = nil;
@@ -671,7 +769,15 @@ static void nx_cb_release_inflight(NXCommandBuffer *cb)
     for (unsigned i = 0; i < NX_MAX_RENDER_SAMPLERS; i++)
         d->_samplers[i] = _samplers[i];
     memcpy(d->_offsets, _offsets, sizeof(_offsets));
-    memcpy(d->_bytesData, _bytesData, sizeof(_bytesData));
+    for (unsigned i = 0; i < 8; i++) {
+        if (_hasBytes[i] && _bytesLen[i] > 0) {
+            if (_bytesLen[i] <= NX_COMPUTE_INLINE_BYTES) {
+                memcpy(d->_bytesInline[i], _bytesInline[i], _bytesLen[i]);
+            } else {
+                d->_bytesOverflow[i] = _bytesOverflow[i];
+            }
+        }
+    }
     memcpy(d->_bytesLen, _bytesLen, sizeof(_bytesLen));
     memcpy(d->_local_size, _local_size, sizeof(_local_size));
     memcpy(d->_num_groups, _num_groups, sizeof(_num_groups));
@@ -735,28 +841,365 @@ static void nx_cb_release_inflight(NXCommandBuffer *cb)
         nx_log_msg("compute encoder without dispatch (no-op)");
         return 0;
     }
-    for (NXComputeDispatch *d in _dispatches) {
-        _pipeline = d->_pipeline;
-        for (int i = 0; i < 32; i++) {
-            _buffers[i] = d->_buffers[i];
-            _hasBytes[i] = d->_hasBytes[i];
-        }
-        for (unsigned i = 0; i < NX_MAX_COMPUTE_TEXTURES; i++)
-            _textures[i] = d->_textures[i];
-        for (unsigned i = 0; i < NX_MAX_RENDER_SAMPLERS; i++)
-            _samplers[i] = d->_samplers[i];
-        memcpy(_offsets, d->_offsets, sizeof(_offsets));
-        memcpy(_bytesData, d->_bytesData, sizeof(_bytesData));
-        memcpy(_bytesLen, d->_bytesLen, sizeof(_bytesLen));
-        memcpy(_local_size, d->_local_size, sizeof(_local_size));
-        memcpy(_num_groups, d->_num_groups, sizeof(_num_groups));
-        memcpy(_tgMemBytes, d->_tgMemBytes, sizeof(_tgMemBytes));
-        _haveDispatch = YES;
-        int ret = [self nx_executeOneWithError:err];
-        if (ret != 0)
-            return ret;
+    {
+        static uint64_t s_comp_enc = 0, s_comp_disp = 0, s_comp_max = 0;
+        const uint64_t cnt = (uint64_t)_dispatches.count;
+        const uint64_t enc = __atomic_add_fetch(&s_comp_enc, 1, __ATOMIC_RELAXED);
+        const uint64_t tot = __atomic_add_fetch(&s_comp_disp, cnt, __ATOMIC_RELAXED);
+        if (cnt > s_comp_max)
+            s_comp_max = cnt;
+        if (enc == 200 || (enc > 0 && (enc % 1000) == 0))
+            nx_oslog_msg("compute-enc-stat: enc=%llu disp=%llu max_per_enc=%llu",
+                         (unsigned long long)enc, (unsigned long long)tot, (unsigned long long)s_comp_max);
     }
-    return 0;
+    /* 将同 encoder 内连续的无纹理/采样器（buffer-only，如 GL fixIndexBuffer）dispatch
+     * 合并到单次 EXECBUFFER2 + 单次 timeline_wait 中，消除每帧数十次 ioctl 与 ring 拥塞。 */
+    constexpr size_t kMaxBatchBos = 256;
+    constexpr size_t kTableCap = 32768u;
+    constexpr size_t kBytesCap = 65536u;
+    nx_bo *bos[kMaxBatchBos];
+    size_t n_bos = 0;
+    NXDevice *batchDev = nil;
+    uint32_t batchSlot = 0;
+    bool batchOpen = false;
+    size_t tableOff = 0;
+    size_t bytesOff = 0;
+    uint64_t lastCodeAddr = 0;
+
+    auto add_batch_bo = [&](nx_bo *bo) -> bool {
+        for (size_t j = 0; j < n_bos; j++) {
+            if (bos[j] == bo)
+                return true;
+        }
+        if (n_bos + 1 >= kMaxBatchBos)
+            return false;
+        bos[n_bos++] = bo;
+        return true;
+    };
+
+    auto abort_batch = [&]() {
+        if (batchOpen && batchDev) {
+            dispatch_semaphore_signal(batchDev->_computeSlotFree[batchSlot]);
+            batchOpen = false;
+        }
+    };
+
+    auto flush_batch = [&]() -> int {
+        if (!batchOpen)
+            return 0;
+        nx_cmd_buf *cb = batchDev->_computeCmdBuf;
+        int fret = 0;
+        if (((nx_cmd_len(cb) + 1) & 1))
+            fret = nx_cmd_noop(cb, 1);
+        if (fret == 0)
+            fret = nx_cmd_batch_end(cb);
+        if (fret != 0) {
+            abort_batch();
+            nx_fail(err, [NSString stringWithFormat:@"NativeXe: batched compute emit failed (%d)", fret]);
+            return fret;
+        }
+        const size_t n_dw = nx_cmd_len(cb);
+        const size_t batch_bytes = n_dw * sizeof(uint32_t);
+        if (![batchDev nx_ensureComputeScratchSlot:batchSlot
+                                         needState:NO
+                                         needTable:NO
+                                         needBytes:NO
+                                        batchBytes:batch_bytes
+                                             error:err]) {
+            abort_batch();
+            return -ENOMEM;
+        }
+        nx_bo *batchBO = batchDev->_computeBatchBO[batchSlot];
+        bos[n_bos++] = batchBO;
+        nx_submit sub{};
+        sub.cmd = nx_cmd_data(cb);
+        sub.cmd_dwords = n_dw;
+        sub.bos = bos;
+        sub.n_bos = n_bos;
+        sub.ring = NX_RING_RENDER;
+        char berr[256] = {};
+        if (batchDev->_waitQueue) {
+            uint32_t handle = 0;
+            uint64_t tl_seq = 0;
+            if (batchDev->_renderTimeline) {
+                tl_seq = ++batchDev->_renderTimelineSeq;
+                sub.signal_timeline = batchDev->_renderTimeline;
+                sub.signal_value = tl_seq;
+            }
+            __sync_synchronize();
+            fret = nx_submit_async(batchDev->_dev, &sub, &handle, berr, sizeof(berr));
+            if (fret != 0) {
+                abort_batch();
+                nx_fail(err, [NSString stringWithFormat:@"NativeXe: batched compute submit failed: %s", berr]);
+                return fret;
+            }
+            NXDevice *wdev = batchDev;
+            const uint32_t wslot = batchSlot;
+            const size_t w_dw = n_dw;
+            const size_t w_bos = n_bos;
+            batchOpen = false;
+            dispatch_async(wdev->_waitQueue, ^{
+                char werr[128] = {};
+                uint64_t wus = 0;
+                int wr = (tl_seq && wdev->_renderTimeline)
+                    ? nx_timeline_wait(wdev->_dev, wdev->_renderTimeline, tl_seq, 5000000000ull, &wus, werr, sizeof(werr))
+                    : nx_wait_handle(wdev->_dev, handle, &wus, werr, sizeof(werr));
+                if (wr != 0) {
+                    nx_oslog_msg("hang-compute-dump(batched): seq=%llu dw=%zu bos=%zu err=%s",
+                                 (unsigned long long)tl_seq, w_dw, w_bos, werr);
+                }
+                dispatch_semaphore_signal(wdev->_computeSlotFree[wslot]);
+            });
+            return 0;
+        }
+        __sync_synchronize();
+        fret = nx_submit_exec(batchDev->_dev, &sub, berr, sizeof(berr));
+        abort_batch();
+        if (fret != 0) {
+            nx_fail(err, [NSString stringWithFormat:@"NativeXe: batched compute submit failed: %s", berr]);
+            return fret;
+        }
+        return 0;
+    };
+
+    for (NXComputeDispatch *d in _dispatches) {
+        NXComputePipelineState *pipe = d->_pipeline;
+        NXDevice *dev = pipe ? pipe->_device : nil;
+        if (!pipe || !dev || !dev->_dev) {
+            abort_batch();
+            nx_fail(err, @"NativeXe: compute encoder without pipeline or backend device");
+            return -EINVAL;
+        }
+        int ret = [pipe nx_ensureCompiledForLocalSize:d->_local_size error:err];
+        if (ret != 0) {
+            abort_batch();
+            return ret;
+        }
+        const nx_shader_bin bin = pipe->_bin;
+        nx_bo *code_bo = pipe->_code_bo;
+        const BOOL needState = (bin.surface_count || bin.sampler_used_mask) ? YES : NO;
+        if (needState) {
+            ret = flush_batch();
+            if (ret != 0)
+                return ret;
+            _pipeline = pipe;
+            for (int i = 0; i < 32; i++) {
+                _buffers[i] = d->_buffers[i];
+                _hasBytes[i] = d->_hasBytes[i];
+            }
+            for (unsigned i = 0; i < NX_MAX_COMPUTE_TEXTURES; i++)
+                _textures[i] = d->_textures[i];
+            for (unsigned i = 0; i < NX_MAX_RENDER_SAMPLERS; i++)
+                _samplers[i] = d->_samplers[i];
+            memcpy(_offsets, d->_offsets, sizeof(_offsets));
+            for (unsigned i = 0; i < 8; i++) {
+                if (d->_hasBytes[i] && d->_bytesLen[i] > 0) {
+                    if (d->_bytesLen[i] <= NX_COMPUTE_INLINE_BYTES) {
+                        memcpy(_bytesInline[i], d->_bytesInline[i], d->_bytesLen[i]);
+                        _bytesOverflow[i] = nil;
+                    } else {
+                        _bytesOverflow[i] = d->_bytesOverflow[i];
+                    }
+                } else {
+                    _bytesOverflow[i] = nil;
+                }
+            }
+            memcpy(_bytesLen, d->_bytesLen, sizeof(_bytesLen));
+            memcpy(_local_size, d->_local_size, sizeof(_local_size));
+            memcpy(_num_groups, d->_num_groups, sizeof(_num_groups));
+            memcpy(_tgMemBytes, d->_tgMemBytes, sizeof(_tgMemBytes));
+            _haveDispatch = YES;
+            ret = [self nx_executeOneWithError:err];
+            if (ret != 0)
+                return ret;
+            continue;
+        }
+
+        const BOOL needTable = bin.uses_buffer_table ? YES : NO;
+        const unsigned maxBytesCheck = needTable ? 8u : 4u;
+        size_t dispBytesNeed = 0;
+        for (unsigned i = 0; i < maxBytesCheck; i++) {
+            if (d->_hasBytes[i]) {
+                const size_t sz = d->_bytesLen[i] ? ((size_t)d->_bytesLen[i] + 63u) & ~(size_t)63u : 64u;
+                dispBytesNeed += sz;
+            }
+        }
+        const size_t dispTableNeed = needTable ? 256u : 0u;
+        if (batchOpen && (batchDev != dev ||
+                          tableOff + dispTableNeed > kTableCap ||
+                          bytesOff + dispBytesNeed > kBytesCap ||
+                          n_bos + 36 >= kMaxBatchBos)) {
+            ret = flush_batch();
+            if (ret != 0)
+                return ret;
+        }
+        if (!batchOpen) {
+            batchDev = dev;
+            batchSlot = dev->_computeNextSlot++ % NX_COMPUTE_SCRATCH_SLOTS;
+            dispatch_semaphore_wait(dev->_computeSlotFree[batchSlot], DISPATCH_TIME_FOREVER);
+            batchOpen = true;
+            n_bos = 0;
+            tableOff = 0;
+            bytesOff = 0;
+            lastCodeAddr = 0;
+            if (![dev nx_ensureComputeScratchSlot:batchSlot
+                                        needState:NO
+                                        needTable:needTable
+                                        needBytes:(dispBytesNeed > 0)
+                                       batchBytes:0
+                                            error:err]) {
+                abort_batch();
+                return -ENOMEM;
+            }
+            nx_cmd_reset(dev->_computeCmdBuf);
+        } else if (needTable || dispBytesNeed > 0) {
+            if (![dev nx_ensureComputeScratchSlot:batchSlot
+                                        needState:NO
+                                        needTable:needTable
+                                        needBytes:(dispBytesNeed > 0)
+                                       batchBytes:0
+                                            error:err]) {
+                abort_batch();
+                return -ENOMEM;
+            }
+        }
+
+        nx_cmd_compute cs{};
+        cs.code_addr = nx_bo_gpu_addr(code_bo);
+        cs.code_size = bin.size;
+        cs.simd = bin.simd;
+        cs.threads = bin.threads;
+        cs.right_mask = bin.right_mask;
+        for (int dim = 0; dim < 3; dim++) {
+            cs.local_size[dim] = d->_local_size[dim] ? d->_local_size[dim] : 1u;
+            cs.num_groups[dim] = d->_num_groups[dim] ? d->_num_groups[dim] : 1u;
+        }
+        cs.max_threads = bin.max_threads;
+        cs.generate_local_id = bin.generate_local_id;
+        cs.walk_order = bin.walk_order;
+        cs.mocs = dev->_defaultMocs ? dev->_defaultMocs : nx_mocs_default(&dev->_devinfo);
+        uint32_t dyn_slm = 0;
+        for (unsigned i = 0; i < 32; i++)
+            dyn_slm += d->_tgMemBytes[i];
+        cs.slm_bytes = bin.slm_size > dyn_slm ? bin.slm_size : dyn_slm;
+        cs.uses_barrier = bin.uses_barrier;
+
+        if (!add_batch_bo(code_bo)) {
+            abort_batch();
+            nx_fail(err, @"NativeXe: too many BOs in compute batch");
+            return -ENOMEM;
+        }
+
+        auto stage_bytes = [&](unsigned i, nx_bo **out_bo, uint64_t *out_off) -> int {
+            if (i >= 8)
+                return -EINVAL;
+            const size_t sz = d->_bytesLen[i] ? ((size_t)d->_bytesLen[i] + 63u) & ~(size_t)63u : 64u;
+            uint8_t *dst = (uint8_t *)dev->_computeBytesMap[batchSlot] + bytesOff;
+            if (d->_bytesLen[i]) {
+                const void *src = (d->_bytesLen[i] <= NX_COMPUTE_INLINE_BYTES)
+                                      ? (const void *)d->_bytesInline[i]
+                                      : d->_bytesOverflow[i].bytes;
+                if (src)
+                    memcpy(dst, src, d->_bytesLen[i]);
+            }
+            *out_bo = dev->_computeBytesBO[batchSlot];
+            *out_off = (uint64_t)bytesOff;
+            bytesOff += sz;
+            return 0;
+        };
+
+        if (needTable) {
+            uint64_t *table = (uint64_t *)((uint8_t *)dev->_computeTableMap[batchSlot] + tableOff);
+            memset(table, 0, 256);
+            for (unsigned i = 0; i < 32; i++) {
+                nx_bo *src_bo = NULL;
+                uint64_t src_off = 0;
+                if (d->_hasBytes[i]) {
+                    if (stage_bytes(i, &src_bo, &src_off) != 0) {
+                        abort_batch();
+                        nx_fail(err, [NSString stringWithFormat:@"NativeXe: compute setBytes index %u out of range", i]);
+                        return -ENOTSUP;
+                    }
+                } else if (d->_buffers[i]) {
+                    src_bo = d->_buffers[i]->_bo;
+                    src_off = d->_offsets[i];
+                }
+                if (!src_bo)
+                    continue;
+                table[i] = nx_bo_gpu_addr(src_bo) + src_off;
+                if (!add_batch_bo(src_bo)) {
+                    abort_batch();
+                    nx_fail(err, @"NativeXe: too many BOs in compute batch");
+                    return -ENOMEM;
+                }
+            }
+            const uint64_t tva = nx_bo_gpu_addr(dev->_computeTableBO[batchSlot]) + (uint64_t)tableOff;
+            tableOff += 256u;
+            cs.inline_data[0] = (uint32_t)tva;
+            cs.inline_data[1] = (uint32_t)(tva >> 32);
+            if (bin.uses_num_workgroups) {
+                cs.inline_data[2] = cs.num_groups[0];
+                cs.inline_data[3] = cs.num_groups[1];
+                cs.inline_data[4] = cs.num_groups[2];
+                cs.inline_dwords = 5;
+            } else {
+                cs.inline_dwords = 2;
+            }
+            if (!add_batch_bo(dev->_computeTableBO[batchSlot])) {
+                abort_batch();
+                nx_fail(err, @"NativeXe: too many BOs in compute batch");
+                return -ENOMEM;
+            }
+        } else {
+            for (unsigned i = 0; i < 8; i++) {
+                nx_bo *src_bo = NULL;
+                uint64_t src_off = 0;
+                if (d->_hasBytes[i]) {
+                    if (i >= 4) {
+                        abort_batch();
+                        nx_fail(err, [NSString stringWithFormat:@"NativeXe: M1 inline data supports 4 buffers (got setBytes index %u)", i]);
+                        return -ENOTSUP;
+                    }
+                    if (stage_bytes(i, &src_bo, &src_off) != 0) {
+                        abort_batch();
+                        return -EINVAL;
+                    }
+                } else if (d->_buffers[i]) {
+                    if (i >= 4) {
+                        abort_batch();
+                        nx_fail(err, [NSString stringWithFormat:@"NativeXe: M1 inline data supports 4 buffers (got index %u)", i]);
+                        return -ENOTSUP;
+                    }
+                    src_bo = d->_buffers[i]->_bo;
+                    src_off = d->_offsets[i];
+                }
+                if (!src_bo)
+                    continue;
+                const uint64_t va = nx_bo_gpu_addr(src_bo) + src_off;
+                cs.inline_data[2 * i] = (uint32_t)va;
+                cs.inline_data[2 * i + 1] = (uint32_t)(va >> 32);
+                if (2 * (i + 1) > cs.inline_dwords)
+                    cs.inline_dwords = 2 * (i + 1);
+                if (!add_batch_bo(src_bo)) {
+                    abort_batch();
+                    nx_fail(err, @"NativeXe: too many BOs in compute batch");
+                    return -ENOMEM;
+                }
+            }
+        }
+
+        if (lastCodeAddr == cs.code_addr)
+            ret = nx_cmd_emit_compute_next(dev->_computeCmdBuf, &cs);
+        else
+            ret = nx_cmd_emit_compute(dev->_computeCmdBuf, &cs);
+        if (ret != 0) {
+            abort_batch();
+            nx_fail(err, [NSString stringWithFormat:@"NativeXe: command emit failed (%d)", ret]);
+            return ret;
+        }
+        lastCodeAddr = cs.code_addr;
+    }
+    return flush_batch();
 }
 
 - (int)nx_executeOneWithError:(NSError **)err
@@ -786,11 +1229,23 @@ static void nx_cb_release_inflight(NXCommandBuffer *cb)
             break;
         }
     }
-    if (![dev nx_ensureComputeScratchNeedState:needState
-                                     needTable:needTable
-                                     needBytes:needBytes
-                                    batchBytes:0
-                                         error:err])
+    const uint32_t slot = dev->_computeNextSlot++ % NX_COMPUTE_SCRATCH_SLOTS;
+    dispatch_semaphore_wait(dev->_computeSlotFree[slot], DISPATCH_TIME_FOREVER);
+    struct NXComputeSlotGuard {
+        dispatch_semaphore_t sem;
+        bool armed;
+        ~NXComputeSlotGuard() {
+            if (armed && sem)
+                dispatch_semaphore_signal(sem);
+        }
+    } slotGuard{ dev->_computeSlotFree[slot], true };
+
+    if (![dev nx_ensureComputeScratchSlot:slot
+                                needState:needState
+                                needTable:needTable
+                                needBytes:needBytes
+                               batchBytes:0
+                                    error:err])
         return -ENOMEM;
 
     nx_cmd_buf *cb = dev->_computeCmdBuf;
@@ -809,7 +1264,7 @@ static void nx_cb_release_inflight(NXCommandBuffer *cb)
     cs.max_threads = bin.max_threads;
     cs.generate_local_id = bin.generate_local_id;
     cs.walk_order = bin.walk_order;
-    cs.mocs = nx_mocs_default(&dev->_devinfo);
+    cs.mocs = dev->_defaultMocs ? dev->_defaultMocs : nx_mocs_default(&dev->_devinfo);
     uint32_t dyn_slm = 0;
     for (unsigned i = 0; i < 32; i++)
         dyn_slm += _tgMemBytes[i];
@@ -896,30 +1351,35 @@ static void nx_cb_release_inflight(NXCommandBuffer *cb)
                 return -EINVAL;
             }
         }
-        cs.state_map = (uint8_t *)dev->_computeStateMap;
-        cs.state_addr = nx_bo_gpu_addr(dev->_computeStateBO);
+        cs.state_map = (uint8_t *)dev->_computeStateMap[slot];
+        cs.state_addr = nx_bo_gpu_addr(dev->_computeStateBO[slot]);
         cs.pci_device = dev->_devinfo.pci_device;
         cs.textures = tex_targets;
         cs.texture_bti = bin.texture_bti;
         cs.samplers = sampler_cfg;
-        if (add_compute_bo(dev->_computeStateBO) != 0)
+        if (add_compute_bo(dev->_computeStateBO[slot]) != 0)
             return -ENOMEM;
     }
 
     auto stage_inline_bytes = [&](unsigned i, nx_bo **out_bo, uint64_t *out_off) -> int {
         if (i >= 8)
             return -EINVAL;
-        uint8_t *dst = (uint8_t *)dev->_computeBytesMap + (size_t)i * 4096u;
-        if (_bytesLen[i])
-            memcpy(dst, _bytesData[i], _bytesLen[i]);
-        *out_bo = dev->_computeBytesBO;
+        uint8_t *dst = (uint8_t *)dev->_computeBytesMap[slot] + (size_t)i * 4096u;
+        if (_bytesLen[i]) {
+            const void *src = (_bytesLen[i] <= NX_COMPUTE_INLINE_BYTES)
+                                  ? (const void *)_bytesInline[i]
+                                  : _bytesOverflow[i].bytes;
+            if (src)
+                memcpy(dst, src, _bytesLen[i]);
+        }
+        *out_bo = dev->_computeBytesBO[slot];
         *out_off = (uint64_t)i * 4096ull;
         return 0;
     };
 
     if (needTable) {
         /* buffer 槽 >= 4：InlineData[0..1] 指向 32 项的 GPU VA 指针表。 */
-        uint64_t *table = (uint64_t *)dev->_computeTableMap;
+        uint64_t *table = (uint64_t *)dev->_computeTableMap[slot];
         memset(table, 0, 8 * 32);
         for (unsigned i = 0; i < 32; i++) {
             nx_bo *src_bo = NULL;
@@ -941,7 +1401,7 @@ static void nx_cb_release_inflight(NXCommandBuffer *cb)
                 return -ENOMEM;
         }
         __sync_synchronize();
-        const uint64_t tva = nx_bo_gpu_addr(dev->_computeTableBO);
+        const uint64_t tva = nx_bo_gpu_addr(dev->_computeTableBO[slot]);
         cs.inline_data[0] = (uint32_t)tva;
         cs.inline_data[1] = (uint32_t)(tva >> 32);
         if (bin.uses_num_workgroups) {
@@ -952,7 +1412,7 @@ static void nx_cb_release_inflight(NXCommandBuffer *cb)
         } else {
             cs.inline_dwords = 2;
         }
-        if (add_compute_bo(dev->_computeTableBO) != 0)
+        if (add_compute_bo(dev->_computeTableBO[slot]) != 0)
             return -ENOMEM;
     } else {
         for (unsigned i = 0; i < 8; i++) {
@@ -1001,13 +1461,14 @@ static void nx_cb_release_inflight(NXCommandBuffer *cb)
 
     const size_t n_dw = nx_cmd_len(cb);
     const size_t batch_bytes = n_dw * sizeof(uint32_t);
-    if (![dev nx_ensureComputeScratchNeedState:NO
-                                     needTable:NO
-                                     needBytes:NO
-                                    batchBytes:batch_bytes
-                                         error:err])
+    if (![dev nx_ensureComputeScratchSlot:slot
+                                needState:NO
+                                needTable:NO
+                                needBytes:NO
+                               batchBytes:batch_bytes
+                                    error:err])
         return -ENOMEM;
-    nx_bo *batch = dev->_computeBatchBO;
+    nx_bo *batch = dev->_computeBatchBO[slot];
     bos[n_bos++] = batch;   // i915 约定：batch 必须是对象表最后一项
 
     nx_submit sub{};
@@ -1035,6 +1496,37 @@ static void nx_cb_release_inflight(NXCommandBuffer *cb)
     }
 
     char berr[256] = {};
+    if (dev->_waitQueue) {
+        uint32_t handle = 0;
+        uint64_t tl_seq = 0;
+        if (dev->_renderTimeline) {
+            tl_seq = ++dev->_renderTimelineSeq;
+            sub.signal_timeline = dev->_renderTimeline;
+            sub.signal_value = tl_seq;
+        }
+        __sync_synchronize();
+        ret = nx_submit_async(dev->_dev, &sub, &handle, berr, sizeof(berr));
+        if (ret != 0) {
+            nx_fail(err, [NSString stringWithFormat:@"NativeXe: submit failed: %s", berr]);
+            return ret;
+        }
+        slotGuard.armed = false;
+        dispatch_async(dev->_waitQueue, ^{
+            char werr[128] = {};
+            uint64_t wus = 0;
+            int wr = (tl_seq && dev->_renderTimeline)
+                ? nx_timeline_wait(dev->_dev, dev->_renderTimeline, tl_seq, 5000000000ull, &wus, werr, sizeof(werr))
+                : nx_wait_handle(dev->_dev, handle, &wus, werr, sizeof(werr));
+            if (wr != 0) {
+                nx_oslog_msg("hang-compute-dump(single): seq=%llu err=%s",
+                             (unsigned long long)tl_seq, werr);
+            }
+            dispatch_semaphore_signal(dev->_computeSlotFree[slot]);
+        });
+        nx_log_msg("submit: async compute slot=%u tl=%llu", slot, (unsigned long long)tl_seq);
+        return 0;
+    }
+
     ret = nx_submit_exec(dev->_dev, &sub, berr, sizeof(berr));
     if (ret != 0) {
         nx_fail(err, [NSString stringWithFormat:@"NativeXe: submit failed: %s", berr]);
@@ -1182,6 +1674,14 @@ static void nx_cb_release_inflight(NXCommandBuffer *cb)
         return nil;
     } else {
         color = (NXTexture *)tex;
+        if (color->_textureType == MTLTextureType2DArray || color->_textureType == MTLTextureTypeCube) {
+            id<MTLTexture> sliceView = [color newTextureViewWithPixelFormat:color->_pixelFormat
+                                                                textureType:MTLTextureType2D
+                                                                     levels:NSMakeRange(0, color.mipmapLevelCount)
+                                                                     slices:NSMakeRange(ca.slice, 1)];
+            if ([sliceView isKindOfClass:[NXTexture class]])
+                color = (NXTexture *)sliceView;
+        }
     }
     NXTexture *color1 = nil;
     NXTexture *depth = nil;
@@ -1266,15 +1766,15 @@ static void nx_cb_release_inflight(NXCommandBuffer *cb)
                                          depth->_pixelFormat == MTLPixelFormatDepth24Unorm_Stencil8);
     const bool stencilCombined = stencil && (stencil->_pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ||
                                              stencil->_pixelFormat == MTLPixelFormatDepth24Unorm_Stencil8);
-    if ((depthCombined || stencilCombined) && depth != stencil)
+    if ((depthCombined || stencilCombined) && depth && stencil && depth != stencil)
         return fail_msg(@"NativeXe: combined depth/stencil format requires the same texture on both attachments");
     const MTLLoadAction depthLoad = da ? da.loadAction : MTLLoadActionDontCare;
     const MTLLoadAction stencilLoad = sa ? sa.loadAction : MTLLoadActionDontCare;
     if (depthLoad > MTLLoadActionClear || stencilLoad > MTLLoadActionClear)
         return fail_msg(@"NativeXe: unsupported depth/stencil load action");
-    if (da && da.storeAction != MTLStoreActionDontCare && da.storeAction != MTLStoreActionStore)
+    if (da && depth && da.storeAction > MTLStoreActionCustomSampleDepthStore)
         return fail_msg(@"NativeXe: unsupported depth store action");
-    if (sa && sa.storeAction != MTLStoreActionDontCare && sa.storeAction != MTLStoreActionStore)
+    if (sa && stencil && sa.storeAction > MTLStoreActionCustomSampleDepthStore)
         return fail_msg(@"NativeXe: unsupported stencil store action");
 
     NXRenderCommandEncoder *e = [NXRenderCommandEncoder new];
@@ -1282,7 +1782,7 @@ static void nx_cb_release_inflight(NXCommandBuffer *cb)
     e->_colorTexture = color;
     e->_noColorAttachment = noColorAttachment;
     e->_colorLevel = noColorAttachment ? 0 : ca.level;
-    e->_colorSlice = noColorAttachment ? 0 : ca.slice;
+    e->_colorSlice = (noColorAttachment || color->_parentTexture != nil) ? 0 : ca.slice;
     e->_colorDepthPlane = noColorAttachment ? 0 : ca.depthPlane;
     if (!noColorAttachment &&
         (ca.storeAction == MTLStoreActionMultisampleResolve ||
@@ -1439,6 +1939,7 @@ static void nx_cb_release_inflight(NXCommandBuffer *cb)
 }
 
 - (void)commitAndContinue { [self commit]; }
+- (void)commitAndHold { [self commit]; }
 
 - (BOOL)commitAndWaitUntilSubmitted
 {
@@ -1500,6 +2001,16 @@ static void nx_cb_release_inflight(NXCommandBuffer *cb)
         nx_vram_tag_publish(self);
     if (!earlyScheduled)
         notifyScheduled();
+
+    /* _encoders 在 nx_executeEncoders + nx_vram_tag_publish 后不再被读取；
+     * 离线到并发后台队列释放，避免串行 _waitQueue 为大量 encoder/draw/dispatch 的 dealloc 买单。 */
+    NSMutableArray *deadEncoders = _encoders;
+    _encoders = nil;
+    if (deadEncoders.count > 0) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            (void)deadEncoders;
+        });
+    }
 
     dispatch_block_t finish = ^{
         int finalRet = ret;
@@ -1563,6 +2074,8 @@ static void nx_cb_release_inflight(NXCommandBuffer *cb)
     NSError *err = nil;
     nx_render_batch renderBatch = {};
     bool haveRenderBatch = false;
+    bool cbSubmittedGpu = false;
+    bool cbSubmittedComputeOrBlt = false;
     auto flushRenderBatchSync = [&]() -> int {
         if (!haveRenderBatch)
             return 0;
@@ -1629,13 +2142,64 @@ static void nx_cb_release_inflight(NXCommandBuffer *cb)
                 break;
             }
         }
+        /* Compute 与 Render 共用同一条 i915 NX_RING_RENDER (RCS0) 环且按上下文 FIFO 执行；
+         * Blit 走 GPU BLT (BCS0) 时也由 i915 dma_resv 自动跨环同步，仅在 CPU 回退真正碰到在途资源时才 drain：
+         * 因此遇到 Compute 或 Blit encoder 时均将挂起的 render batch 异步提交并移交 _waitQueue，
+         * 彻底消除 render/compute/blit 交错时的同步 GEM_WAIT 与 GPU 管线气泡。 */
+        if (([enc isKindOfClass:[NXComputeCommandEncoder class]] ||
+             [enc isKindOfClass:[NXBlitCommandEncoder class]]) &&
+            _device && _device->_waitQueue) {
+            if (haveRenderBatch) {
+                if (renderBatch.pending) {
+                    nx_render_async_wait midWait = {};
+                    int fr = nx_render_batch_flush_async(&renderBatch, &midWait, &err);
+                    nx_render_batch_end(&renderBatch);
+                    haveRenderBatch = false;
+                    if (fr != 0) {
+                        if (outErr)
+                            *outErr = err ?: nx_make_error([NSString stringWithFormat:@"NativeXe: submit failed (%d)", fr]);
+                        return fr;
+                    }
+                    cbSubmittedGpu = true;
+                    dispatch_async(_device->_waitQueue, ^{
+                        nx_render_async_wait_complete(&midWait, NULL);
+                    });
+                } else {
+                    nx_render_batch_end(&renderBatch);
+                    haveRenderBatch = false;
+                }
+            }
+            if ([enc isKindOfClass:[NXComputeCommandEncoder class]]) {
+                ret = [(NXComputeCommandEncoder *)enc nx_executeWithError:&err];
+                if (ret == 0) {
+                    cbSubmittedGpu = true;
+                    cbSubmittedComputeOrBlt = true;
+                }
+            } else {
+                NXBlitCommandEncoder *be = (NXBlitCommandEncoder *)enc;
+                be->_priorGpuWork = cbSubmittedGpu ? YES : NO;
+                be->_priorComputeOrBlt = cbSubmittedComputeOrBlt ? YES : NO;
+                be->_drainedGpu = NO;
+                ret = [be nx_executeWithError:&err];
+                if (ret == 0) {
+                    cbSubmittedGpu = be->_priorGpuWork ? true : false;
+                    cbSubmittedComputeOrBlt = be->_priorComputeOrBlt ? true : false;
+                }
+            }
+            if (ret != 0) {
+                if (outErr)
+                    *outErr = err ?: nx_make_error([NSString stringWithFormat:@"NativeXe: submit failed (%d)", ret]);
+                return ret;
+            }
+            continue;
+        }
         ret = flushRenderBatchSync();
         if (ret != 0) {
             if (outErr)
                 *outErr = err ?: nx_make_error([NSString stringWithFormat:@"NativeXe: submit failed (%d)", ret]);
             return ret;
         }
-        /* CPU blit / compute / event 前排空更早异步提交的 render batch，保证跨命令缓冲顺序。 */
+        /* CPU blit / event（以及无 _waitQueue 回退时的 compute）前排空更早异步提交的 batch。 */
         [_device nx_drainWaitQueue];
         if ([enc isKindOfClass:[NXComputeCommandEncoder class]])
             ret = [(NXComputeCommandEncoder *)enc nx_executeWithError:&err];
