@@ -1,0 +1,176 @@
+{
+  "device" : "Intel Arc 130T (NativeXe)",
+  "iters" : 20,
+  "metrics" : {
+    "blend_4x_2880x1800_t4" : {
+      "aux_rate" : 80.105424239365945,
+      "aux_unit" : "GB\/s",
+      "lower_is_better" : true,
+      "max" : 3430.9160000000002,
+      "mean" : 2176.7910999999999,
+      "p50" : 2070.8710000000001,
+      "p95" : 3147.598,
+      "samples" : 20,
+      "unit" : "us"
+    },
+    "blur_4pass_2880x1800_t4" : {
+      "aux_rate" : 34.89108000436643,
+      "aux_unit" : "GB\/s",
+      "lower_is_better" : true,
+      "max" : 7718.125,
+      "mean" : 4946.4999500000013,
+      "p50" : 4754.4530000000004,
+      "p95" : 6877.9859999999999,
+      "samples" : 20,
+      "unit" : "us"
+    },
+    "compute_fill_16mb" : {
+      "aux_rate" : 19.110144181373744,
+      "aux_unit" : "GB\/s",
+      "lower_is_better" : true,
+      "max" : 3016.7269999999999,
+      "mean" : 1166.9067500000001,
+      "p50" : 877.92200000000003,
+      "p95" : 2309.77,
+      "samples" : 20,
+      "unit" : "us"
+    },
+    "copy_blt_2880x1800_l2t" : {
+      "aux_rate" : 24.187043671634292,
+      "aux_unit" : "GB\/s",
+      "lower_is_better" : true,
+      "max" : 2796.0050000000001,
+      "mean" : 1844.0985499999999,
+      "p50" : 1714.6369999999999,
+      "p95" : 2251.6550000000002,
+      "samples" : 20,
+      "unit" : "us"
+    },
+    "copy_ps_2880x1800_l2t" : {
+      "aux_rate" : 37.146445058695186,
+      "aux_unit" : "GB\/s",
+      "lower_is_better" : true,
+      "max" : 3020.645,
+      "mean" : 1224.06575,
+      "p50" : 1116.4459999999999,
+      "p95" : 1425.6120000000001,
+      "samples" : 20,
+      "unit" : "us"
+    },
+    "draw_batch_256" : {
+      "aux_rate" : 32.233235664111049,
+      "aux_unit" : "kdraws\/s",
+      "lower_is_better" : true,
+      "max" : 20008.171999999999,
+      "mean" : 9136.8169499999985,
+      "p50" : 7942.1130000000003,
+      "p95" : 15670.324000000001,
+      "samples" : 20,
+      "unit" : "us"
+    },
+    "fill_2880x1800_lin" : {
+      "aux_rate" : 9.8859464234718768,
+      "aux_unit" : "GB\/s",
+      "lower_is_better" : true,
+      "max" : 4339.0839999999998,
+      "mean" : 2247.5587999999998,
+      "p50" : 2097.5230000000001,
+      "p95" : 2590.9690000000001,
+      "samples" : 20,
+      "unit" : "us"
+    },
+    "fill_2880x1800_t4" : {
+      "aux_rate" : 20.986048771107747,
+      "aux_unit" : "GB\/s",
+      "lower_is_better" : true,
+      "max" : 4693.8370000000004,
+      "mean" : 1527.7837999999999,
+      "p50" : 988.08500000000004,
+      "p95" : 2628.7669999999998,
+      "samples" : 20,
+      "unit" : "us"
+    },
+    "r8_512_upload_and_blend" : {
+      "lower_is_better" : true,
+      "max" : 2027.171,
+      "mean" : 502.26419999999996,
+      "p50" : 411.93200000000002,
+      "p95" : 751.95699999999999,
+      "samples" : 20,
+      "unit" : "us"
+    },
+    "selfread_8x_2880x1800_t4" : {
+      "aux_rate" : 38.125097747158541,
+      "aux_unit" : "GB\/s",
+      "lower_is_better" : true,
+      "max" : 11783.843000000001,
+      "mean" : 8666.7239000000009,
+      "p50" : 8702.2990000000009,
+      "p95" : 10493.028,
+      "samples" : 20,
+      "unit" : "us"
+    },
+    "shader_lib_compile" : {
+      "lower_is_better" : true,
+      "max" : 0.96392699999999998,
+      "mean" : 0.96392699999999998,
+      "p50" : 0.96392699999999998,
+      "p95" : 0.96392699999999998,
+      "samples" : 1,
+      "unit" : "ms"
+    },
+    "submit_async_16cb" : {
+      "lower_is_better" : true,
+      "max" : 53023.866999999998,
+      "mean" : 7249.3638499999997,
+      "p50" : 1314.432,
+      "p95" : 25994.579000000002,
+      "samples" : 20,
+      "unit" : "us"
+    },
+    "submit_empty_rt" : {
+      "lower_is_better" : true,
+      "max" : 274.411,
+      "mean" : 192.63405,
+      "p50" : 186.381,
+      "p95" : 273.17899999999997,
+      "samples" : 20,
+      "unit" : "us"
+    },
+    "upload_2880x1800_lin" : {
+      "aux_rate" : 8.9959666521043307,
+      "aux_unit" : "GB\/s",
+      "lower_is_better" : true,
+      "max" : 2959.2460000000001,
+      "mean" : 2439.7377499999998,
+      "p50" : 2305.0329999999999,
+      "p95" : 2941.0390000000002,
+      "samples" : 20,
+      "unit" : "us"
+    },
+    "upload_2880x1800_t4" : {
+      "aux_rate" : 19.360314156949631,
+      "aux_unit" : "GB\/s",
+      "lower_is_better" : true,
+      "max" : 2613.527,
+      "mean" : 1160.4067500000001,
+      "p50" : 1071.057,
+      "p95" : 1284.682,
+      "samples" : 20,
+      "unit" : "us"
+    }
+  },
+  "plugin_path" : "\/Users\/xiake\/Desktop\/nativexe\/out\/metal\/NXMTLDriver",
+  "plugin_sha256" : "243232da29c2161845396c79c2d0fc5fa317c627c212d51380d1685528dcfa90",
+  "schema" : "nativexe-perf-v1",
+  "sysctl" : {
+    "debug.nvaccel_iop_fail" : 0,
+    "debug.nvaccel_iop_late" : 0,
+    "debug.nvaccel_iop_ok" : 14231,
+    "debug.nvaccel_iop_zc_flips" : 14231,
+    "debug.nvaccel_iop_zcflip" : 1,
+    "debug.xegfx_stage" : 7
+  },
+  "timestamp" : "2027-01-02T19:20:31+0800",
+  "warmup" : 5
+}

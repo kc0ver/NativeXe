@@ -1028,6 +1028,80 @@ xg_vm_alloc_obj(vm_object_t object, vm_pindex_t pindex, int req, struct pctrie_i
 {
 	vm_page_t m;
 
+	/*
+	 * Batch-carve swap/shmem runs (up to 64 pages / 256 KiB, fallback 16 -> 1) so
+	 * populating a multi-MiB GEM object does not allocate one IOBufferMemoryDescriptor
+	 * per 4 KiB page inside EXECBUFFER2.
+	 */
+	if (object->type == OBJT_SWAP && (req & VM_ALLOC_NOFREE) == 0 &&
+	    object->size > pindex + 1) {
+		u_long max_chunk = (u_long)MIN(object->size - pindex, (vm_pindex_t)64);
+		u_long chunk = 1;
+		struct xg_vm_run *r = NULL;
+
+		for (u_long k = 1; k < max_chunk; k++) {
+			if (vm_radix_lookup(&object->rtree, pindex + k) != NULL) {
+				max_chunk = k;
+				break;
+			}
+		}
+		if (max_chunk >= 64) {
+			r = xg_vm_run_alloc(64, 0, ~(vm_paddr_t)0, PAGE_SIZE, 0,
+			    object->memattr, XG_RUN_PAGES, NULL);
+			if (r != NULL)
+				chunk = 64;
+		}
+		if (r == NULL && max_chunk >= 16) {
+			r = xg_vm_run_alloc(16, 0, ~(vm_paddr_t)0, PAGE_SIZE, 0,
+			    object->memattr, XG_RUN_PAGES, NULL);
+			if (r != NULL)
+				chunk = 16;
+		}
+		if (r == NULL && max_chunk >= 4) {
+			r = xg_vm_run_alloc(max_chunk, 0, ~(vm_paddr_t)0, PAGE_SIZE, 0,
+			    object->memattr, XG_RUN_PAGES, NULL);
+			if (r != NULL)
+				chunk = max_chunk;
+		}
+		if (r != NULL) {
+			u_long i;
+
+			memset(r->kva, 0, ptoa(chunk));
+			if (object->memattr != VM_MEMATTR_DEFAULT &&
+			    object->memattr != VM_MEMATTR_WRITE_BACK)
+				xg_vm_x_flush(r->kva, ptoa(chunk));
+			for (i = 0; i < chunk; i++) {
+				r->pages[i].flags |= PG_ZERO;
+				r->pages[i].md.pat_mode = object->memattr;
+			}
+			m = &r->pages[0];
+			m->busy_lock = VPB_CURTHREAD_EXCLUSIVE;
+			if (xg_vm_insert(m, object, pindex) != 0) {
+				m->busy_lock = VPB_UNBUSIED;
+				for (i = 0; i < chunk; i++)
+					xg_vm_page_release(&r->pages[i]);
+				if (pages != NULL)
+					pctrie_iter_reset(pages);
+				return (NULL);
+			}
+			for (i = 1; i < chunk; i++) {
+				vm_page_t sm = &r->pages[i];
+
+				sm->valid = VM_PAGE_BITS_ALL;
+				sm->busy_lock = VPB_UNBUSIED;
+				if (xg_vm_insert(sm, object, pindex + i) != 0)
+					xg_vm_page_release(sm);
+			}
+			if (pages != NULL)
+				pctrie_iter_reset(pages);
+			if ((req & VM_ALLOC_WIRED) != 0)
+				xg_vm_wire(m);
+			if ((req & VM_ALLOC_SBUSY) != 0)
+				m->busy_lock = VPB_SHARERS_WORD(1);
+			return (m);
+		}
+	}
+
 	m = vm_page_alloc_noobj_contig_domain(0, req & (VM_ALLOC_ZERO | VM_ALLOC_NOFREE), 1, 0,
 	    ~(vm_paddr_t)0, PAGE_SIZE, 0, object->memattr);
 	if (m == NULL) {

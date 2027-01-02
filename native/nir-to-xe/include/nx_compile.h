@@ -149,6 +149,9 @@ int nx_build_m0_fill_shader(const nx_devinfo *dev, struct nir_shader **out,
                             char *err, size_t errlen);
 void nx_nir_destroy(struct nir_shader *nir);
 
+/* 查询当前启用的着色器磁盘缓存目录（遵守 NX_NO_SHADER_CACHE / NX_DUMP / NX_SHADER_CACHE_DIR）。 */
+bool nx_compile_cache_dir(char *out, size_t outlen);
+
 /* 取 Xe-LPG 默认 MOCS（ISL isl_mocs(..., 0, false)），给 SBA/COMPUTE_WALKER 用。 */
 uint32_t nx_mocs_default(const nx_devinfo *dev);
 

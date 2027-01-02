@@ -1,0 +1,176 @@
+{
+  "device" : "Intel Arc 130T (NativeXe)",
+  "iters" : 20,
+  "metrics" : {
+    "blend_4x_2880x1800_t4" : {
+      "aux_rate" : 78.901294902436419,
+      "aux_unit" : "GB\/s",
+      "lower_is_better" : true,
+      "max" : 2668.6669999999999,
+      "mean" : 2060.6095500000001,
+      "p50" : 2102.4749999999999,
+      "p95" : 2416.6770000000001,
+      "samples" : 20,
+      "unit" : "us"
+    },
+    "blur_4pass_2880x1800_t4" : {
+      "aux_rate" : 42.973471611365305,
+      "aux_unit" : "GB\/s",
+      "lower_is_better" : true,
+      "max" : 4806.9849999999997,
+      "mean" : 3927.3695499999994,
+      "p50" : 3860.2420000000002,
+      "p95" : 4569.9189999999999,
+      "samples" : 20,
+      "unit" : "us"
+    },
+    "compute_fill_16mb" : {
+      "aux_rate" : 18.74790168569146,
+      "aux_unit" : "GB\/s",
+      "lower_is_better" : true,
+      "max" : 2858.5070000000001,
+      "mean" : 1111.2556500000001,
+      "p50" : 894.88499999999999,
+      "p95" : 1977.47,
+      "samples" : 20,
+      "unit" : "us"
+    },
+    "copy_blt_2880x1800_l2t" : {
+      "aux_rate" : 26.436907636563923,
+      "aux_unit" : "GB\/s",
+      "lower_is_better" : true,
+      "max" : 2536.623,
+      "mean" : 1705.1339499999999,
+      "p50" : 1568.7159999999999,
+      "p95" : 2361.3510000000001,
+      "samples" : 20,
+      "unit" : "us"
+    },
+    "copy_ps_2880x1800_l2t" : {
+      "aux_rate" : 43.45584629506218,
+      "aux_unit" : "GB\/s",
+      "lower_is_better" : true,
+      "max" : 1344.0730000000001,
+      "mean" : 1005.5868499999999,
+      "p50" : 954.34799999999996,
+      "p95" : 1287.4580000000001,
+      "samples" : 20,
+      "unit" : "us"
+    },
+    "draw_batch_256" : {
+      "aux_rate" : 21.998180681713311,
+      "aux_unit" : "kdraws\/s",
+      "lower_is_better" : true,
+      "max" : 27118.718000000001,
+      "mean" : 12346.667449999999,
+      "p50" : 11637.325999999999,
+      "p95" : 18184.799999999999,
+      "samples" : 20,
+      "unit" : "us"
+    },
+    "fill_2880x1800_lin" : {
+      "aux_rate" : 9.5485043853771963,
+      "aux_unit" : "GB\/s",
+      "lower_is_better" : true,
+      "max" : 2477.1660000000002,
+      "mean" : 2177.7344000000003,
+      "p50" : 2171.6489999999999,
+      "p95" : 2454.8139999999999,
+      "samples" : 20,
+      "unit" : "us"
+    },
+    "fill_2880x1800_t4" : {
+      "aux_rate" : 19.974973485187835,
+      "aux_unit" : "GB\/s",
+      "lower_is_better" : true,
+      "max" : 1310.319,
+      "mean" : 1059.2245499999999,
+      "p50" : 1038.0989999999999,
+      "p95" : 1190.894,
+      "samples" : 20,
+      "unit" : "us"
+    },
+    "r8_512_upload_and_blend" : {
+      "lower_is_better" : true,
+      "max" : 1429.2840000000001,
+      "mean" : 537.48059999999998,
+      "p50" : 477.791,
+      "p95" : 944.14200000000005,
+      "samples" : 20,
+      "unit" : "us"
+    },
+    "selfread_8x_2880x1800_t4" : {
+      "aux_rate" : 46.597261967043892,
+      "aux_unit" : "GB\/s",
+      "lower_is_better" : true,
+      "max" : 14625.107,
+      "mean" : 8377.7279499999986,
+      "p50" : 7120.0749999999998,
+      "p95" : 13425.823,
+      "samples" : 20,
+      "unit" : "us"
+    },
+    "shader_lib_compile" : {
+      "lower_is_better" : true,
+      "max" : 4.60358,
+      "mean" : 4.60358,
+      "p50" : 4.60358,
+      "p95" : 4.60358,
+      "samples" : 1,
+      "unit" : "ms"
+    },
+    "submit_async_16cb" : {
+      "lower_is_better" : true,
+      "max" : 48349.214999999997,
+      "mean" : 6242.6272499999995,
+      "p50" : 1815.3499999999999,
+      "p95" : 36401.339,
+      "samples" : 20,
+      "unit" : "us"
+    },
+    "submit_empty_rt" : {
+      "lower_is_better" : true,
+      "max" : 678.45399999999995,
+      "mean" : 277.10485,
+      "p50" : 226.51499999999999,
+      "p95" : 494.64800000000002,
+      "samples" : 20,
+      "unit" : "us"
+    },
+    "upload_2880x1800_lin" : {
+      "aux_rate" : 11.977590538073155,
+      "aux_unit" : "GB\/s",
+      "lower_is_better" : true,
+      "max" : 1791.0450000000001,
+      "mean" : 1730.1641500000001,
+      "p50" : 1731.2329999999999,
+      "p95" : 1765.384,
+      "samples" : 20,
+      "unit" : "us"
+    },
+    "upload_2880x1800_t4" : {
+      "aux_rate" : 12.953450411635618,
+      "aux_unit" : "GB\/s",
+      "lower_is_better" : true,
+      "max" : 1767.2280000000001,
+      "mean" : 1604.29465,
+      "p50" : 1600.809,
+      "p95" : 1750.126,
+      "samples" : 20,
+      "unit" : "us"
+    }
+  },
+  "plugin_path" : "system",
+  "plugin_sha256" : "98144814539ef26b9e6ce9944ac97688b7ceef2e85f404ce32ae2c93a48a89a6",
+  "schema" : "nativexe-perf-v1",
+  "sysctl" : {
+    "debug.nvaccel_iop_fail" : 0,
+    "debug.nvaccel_iop_late" : 0,
+    "debug.nvaccel_iop_ok" : 3282,
+    "debug.nvaccel_iop_zc_flips" : 3282,
+    "debug.nvaccel_iop_zcflip" : 1,
+    "debug.xegfx_stage" : 7
+  },
+  "timestamp" : "2027-01-02T19:34:39+0800",
+  "warmup" : 5
+}

@@ -315,7 +315,11 @@ static void nx_cb_track_inflight(NXCommandBuffer *cb)
                 add_res(re->_colorTextureExtra[ci]);
             add_res(re->_depthTexture);
             add_res(re->_stencilTexture);
+            add_res(re->_depthResolveTexture);
+            add_res(re->_stencilResolveTexture);
             add_res(re->_resolveTexture);
+            for (NSUInteger ci = 1; ci < NX_MAX_COLOR_TARGETS; ci++)
+                add_res(re->_resolveTextureExtra[ci]);
             for (unsigned i = 0; i < re->_numDraws; i++) {
                 const nx_mtl_draw &dr = re->_draws[i];
                 add_res(dr.pipeline);
@@ -1795,15 +1799,53 @@ static void nx_cb_release_inflight(NXCommandBuffer *cb)
     }
     e->_colorTexture1 = color1;
     e->_colorLevel1 = color1 ? ca1.level : 0;
+    if (color1 &&
+        (ca1.storeAction == MTLStoreActionMultisampleResolve ||
+         ca1.storeAction == MTLStoreActionStoreAndMultisampleResolve) &&
+        [ca1.resolveTexture isKindOfClass:[NXTexture class]] &&
+        ca1.resolveTexture.device == _device) {
+        e->_resolveTextureExtra[1] = (NXTexture *)ca1.resolveTexture;
+        e->_resolveLevelExtra[1] = ca1.resolveLevel;
+        e->_resolveSliceExtra[1] = ca1.resolveSlice;
+    }
     for (NSUInteger ci = 2; ci < NX_MAX_COLOR_TARGETS; ci++) {
         e->_colorTextureExtra[ci] = colorExtra[ci];
         e->_colorLevelExtra[ci] = colorExtra[ci] ? caExtra[ci].level : 0;
         e->_loadActionExtra[ci] = colorExtra[ci] ? caExtra[ci].loadAction : MTLLoadActionDontCare;
         e->_storeActionExtra[ci] = colorExtra[ci] ? caExtra[ci].storeAction : MTLStoreActionDontCare;
         e->_clearColorExtra[ci] = colorExtra[ci] ? caExtra[ci].clearColor : MTLClearColorMake(0, 0, 0, 0);
+        if (colorExtra[ci] &&
+            (caExtra[ci].storeAction == MTLStoreActionMultisampleResolve ||
+             caExtra[ci].storeAction == MTLStoreActionStoreAndMultisampleResolve) &&
+            [caExtra[ci].resolveTexture isKindOfClass:[NXTexture class]] &&
+            caExtra[ci].resolveTexture.device == _device) {
+            e->_resolveTextureExtra[ci] = (NXTexture *)caExtra[ci].resolveTexture;
+            e->_resolveLevelExtra[ci] = caExtra[ci].resolveLevel;
+            e->_resolveSliceExtra[ci] = caExtra[ci].resolveSlice;
+        }
     }
     e->_depthTexture = depth;
     e->_stencilTexture = stencil;
+    if (da && depth &&
+        (da.storeAction == MTLStoreActionMultisampleResolve ||
+         da.storeAction == MTLStoreActionStoreAndMultisampleResolve) &&
+        [da.resolveTexture isKindOfClass:[NXTexture class]] &&
+        da.resolveTexture.device == _device) {
+        e->_depthResolveTexture = (NXTexture *)da.resolveTexture;
+        e->_depthResolveLevel = da.resolveLevel;
+        e->_depthResolveSlice = da.resolveSlice;
+        e->_depthResolveFilter = (NSUInteger)da.depthResolveFilter;
+    }
+    if (sa && stencil &&
+        (sa.storeAction == MTLStoreActionMultisampleResolve ||
+         sa.storeAction == MTLStoreActionStoreAndMultisampleResolve) &&
+        [sa.resolveTexture isKindOfClass:[NXTexture class]] &&
+        sa.resolveTexture.device == _device) {
+        e->_stencilResolveTexture = (NXTexture *)sa.resolveTexture;
+        e->_stencilResolveLevel = sa.resolveLevel;
+        e->_stencilResolveSlice = sa.resolveSlice;
+        e->_stencilResolveFilter = (NSUInteger)sa.stencilResolveFilter;
+    }
     e->_loadAction = noColorAttachment ? MTLLoadActionDontCare : ca.loadAction;
     e->_storeAction = noColorAttachment ? MTLStoreActionDontCare : ca.storeAction;
     e->_loadAction1 = color1 ? ca1.loadAction : MTLLoadActionDontCare;

@@ -54,7 +54,7 @@
 ### 2.3 `native/nir-to-xe` —— NIR → Xe-LPG ISA
 
 - 封装 Mesa 26.2.5 `intel/compiler`（`brw_preprocess_nir`、`brw_compile_cs/vs/fs`），目标芯片锁定 `0x7D51`（graphics 12.70，实际 URB 从 GuC HWCONFIG 读取为 `480 KiB`）。
-- **编译隔离与缓存**：在 4 槽并发的 `fork()` 子进程池内执行 Mesa 编译（防止 Mesa 内部 trap 杀死宿主进程），缓存键含芯片指纹、版本签名（`NXSC-v5|mesa-26.2.5`）与 AIR/配置哈希。
+- **编译隔离与缓存**：在 4 槽并发的 `fork()` 子进程池内执行 Mesa 编译（防止 Mesa 内部 trap 杀死宿主进程），缓存分三层：L1 进程内 `g_nx_stage_cache`、L1.5 跨进程阶段磁盘缓存 `NXST-v1`（`<cache_dir>/stage/*.nxs`，通过 `nx_compile_cache_dir()` 复用缓存目录，在 `AIR -> NIR` 之前直接命中并恢复 `nx_shader_bin` / `inline_samplers` / `varying_names` / 自读分析掩码）、L2 编译产物缓存 `NXSC-v5`（键含芯片指纹、版本签名 `NXSC-v5|mesa-26.2.5` 与 `nir_serialize` SHA-256）。`NXLibrary` 对 `.metallib` 按 `NSDataReadingMappedIfSafe` 映射并仅哈希一次 `_dataHash`（避免对 153 MiB `QuartzCore/default.metallib` 逐函数重复复制与 SHA-256）。
 
 ### 2.4 `native/xe-cmd` —— genxml 命令流与 ISL 布局
 
@@ -99,3 +99,13 @@
 | `NX_TEST_PLUGIN=<path>` | 进程内 `dlopen` 测试指定 `NXMTLDriver`，绕过系统 bundle 与白名单 |
 | `NX_TEST_METALLIB=<path>` | 测试时跳过 MSL 源码编译，直接加载 `.metallib` |
 | `/Library/XeGfx/nodirectselfread` / `nolazysnap` / `nocoalesce` / `nosurfpin` / `noshmstage` / `noshmseed` / `noshmzero` / `notriplebuf` / `nonocopyup` / `vfstall` | 无需重启 `WindowServer` 的 1 秒热关/热开调试开关（`nodirectselfread` 关闭 1:1 零拷贝原位自读退回 `copyPs`、`nocoalesce` 关闭前瞻快照合并、`noshmzero` 关闭无 tag 大表面零拷贝晋升、`nonocopyup` 关闭 NoCopy `GEM_USERPTR`、`vfstall` 恢复每 draw VF stall） |
+
+## 6. 电源管理与休眠/唤醒层级
+
+- **电源树顺序**：`GFX0@2 (IOPCIDevice)` → `XeGfxResident`（0=Off, 1=On）→ `NMXAccel`（0=Off, 1=On），与 `XeGfxIntelFramebuffer`（继承 `IONDRVFramebuffer`，已接入 `IOPower`）并行挂于 `GFX0@2` 下。`IOPCIFamily` 仍负责 `GFX0@2` 的 PCI 配置保存/恢复与 D0↔D3 切换。
+- **`XeGfx.kext`（`XeGfxResident` + `xg_fd` + `xg_i915`）**：注册 `IOPMPowerState`（不置 `kIOPMPreventSystemSleep`），休眠时经 `xg_fd_pm_suspend()` 阻塞新 DRM `ioctl`/`rw`（不阻塞在途等待与 `close`），执行无显示版 `xg_i915_suspend()`（`i915_gem_suspend` → `intel_irq_suspend` → 保存 bootfb GGTT PTE → `i915_ggtt_suspend` → `i915_gem_suspend_late` / `gtawake` 安全跳过 → `intel_uncore_suspend`）；唤醒时逆序执行 `xg_i915_resume()`（`intel_gt_resume_early` → `intel_pcode_init` → `i915_ggtt_enable_hw` / `i915_ggtt_resume` → 恢复 bootfb PTE → `setup_private_pat` → `intel_irq_resume` → `i915_gem_resume`）并 `xg_fd_pm_resume()`。状态通过只读 `debug.xegfx_pm` 查询。
+- **`XeGfxAccel.kext`（`NMXAccel`）**：优先 `joinPMtree` 挂到 `XeGfxResident` 下（确保先睡后醒）；休眠时停用 `fTempTimer` / `gXeBoost*` / `gXeTraceCall`，排空 `nvXeAsync*` 队列并还原/释放 `gZcHeld[]` 零拷贝翻页槽；唤醒后恢复定时器。状态通过只读 `debug.nmxaccel_pm` 查询。
+- **`XeGfxIntelFB.kext`（`XeGfxIntelFramebuffer`）**：
+  - 覆写虚函数 `registerPowerDriver()`，清除 `IONDRVFramebuffer`/`IOFramebuffer` 在低功耗状态 `0`/`1`（原始能力位 `orig=10/10/8010`）上附带的 `kIOPMPreventSystemSleep`（`0x10`），修正为 `0/0/8010`，避免息屏后 `.Display_boot` 长期触发 `kPMChildPreventSystemSleep` 阻塞整机休眠（启动参数 `-xeintelfbkeeppm` 可回退原始表）。
+  - 监听 `kIOFBNotifyEvent_PowerOnOff` 并提供 `debug.xifb_pm`（只读状态）、`debug.xifb_pm_sleep`（默认 `0`；设 `1` 时在 `DidPowerOff` 后经独立 `thread_call_t` 主动降至 state `0` 并在 `WillPowerOn` 恢复 state `1`）与 `debug.xifb_pm_blank`（默认 `1`；息屏关断 `PLANE_CTL_1_A` bit 31 并将 DPCD `0x734..0x736` 亮度写 `0` 实现 OLED 纯黑，唤醒时原样恢复 `PLANE_CTL_1_A`/`PLANE_SURF_1_A` 与亮度，亮屏手动滑块仍保留 1 nit 下限；设 `0` 可关闭）。
+  - 覆写 `setPowerState()` 与 `setAttribute(kIOPowerAttribute)` 日志，休眠前隐藏硬件光标并复位 `fCurDdb`，唤醒后核对 `XIFB_P1_BUF` 并重刷 DBUF/PTE/光标寄存器。

@@ -58,6 +58,17 @@ bool nx_blt_tiling_ok(const nx_cmd_blt_surface *s, uint32_t bpp)
     return true;
 }
 
+/* 对齐 Mesa 26.2.5 isl_gfx12.c isl_gfx125_choose_image_alignment_el()：
+ *   - Linear 表面必须 HALIGN_128；
+ *   - Tile4 64/128bpp（bpp >= 8）必须 HALIGN_64；
+ *   - Tile4 8/16/32bpp 必须 HALIGN_32（HALIGN_16 仅限 D16/S8/24·48·96bpp）。 */
+uint32_t nx_blt_halign(const nx_cmd_blt_surface *s, uint32_t bpp)
+{
+    if (!s->tiled)
+        return HALIGN_128;
+    return bpp >= 8u ? HALIGN_64 : HALIGN_32;
+}
+
 } // namespace
 
 extern "C" int nx_cmd_blt_copy(nx_cmd_buf *c, const nx_cmd_blt_copy_params *p)
@@ -106,7 +117,7 @@ extern "C" int nx_cmd_blt_copy(nx_cmd_buf *c, const nx_cmd_blt_copy_params *p)
     blt.DestinationSurfaceHeight = p->dst.height - 1u;
     blt.DestinationSurfaceDepth = 0;
     blt.DestinationSurfaceQPitch = dst_qpitch;
-    blt.DestinationHorizontalAlign = HALIGN_16;
+    blt.DestinationHorizontalAlign = nx_blt_halign(&p->dst, p->bpp);
     blt.DestinationVerticalAlign = VALIGN_4;
     blt.DestinationMipTailStartLOD = 15;
 
@@ -122,7 +133,7 @@ extern "C" int nx_cmd_blt_copy(nx_cmd_buf *c, const nx_cmd_blt_copy_params *p)
     blt.SourceSurfaceHeight = p->src.height - 1u;
     blt.SourceSurfaceDepth = 0;
     blt.SourceSurfaceQPitch = src_qpitch;
-    blt.SourceHorizontalAlign = HALIGN_16;
+    blt.SourceHorizontalAlign = nx_blt_halign(&p->src, p->bpp);
     blt.SourceVerticalAlign = VALIGN_4;
     blt.SourceMipTailStartLOD = 15;
 

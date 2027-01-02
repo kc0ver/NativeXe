@@ -13,6 +13,8 @@
 #include <string.h>
 
 #include <algorithm>
+#include <atomic>
+#include <mutex>
 
 #include "compiler/shader_enums.h"
 #include "dev/intel_device_info.h"
@@ -90,22 +92,44 @@ struct NxRenderDev {
     const struct intel_l3_config *l3;
 };
 
-/* 返回静态缓存引用：isl_device.info 指向 cache.info，不能按值拷贝（否则悬空）。 */
+/* 返回静态缓存引用：isl_device.info 指向 entry->info，不能按值拷贝（否则悬空）。
+ * 必须线程安全：Spotlight / IconServices 等会从多条 worker 线程并发调用
+ * newTextureWithDescriptor: -> nx_cmd_tile4_layout()；无锁 memset 静态 cache
+ * 会导致 intel_device_info_update_pixel_pipes 除零 SIGFPE。 */
 const NxRenderDev &nx_render_dev(uint32_t pci_device)
 {
-    static NxRenderDev cache{};
-    if (cache.ok && cache.pci_device == (uint16_t)pci_device)
-        return cache;
+    const uint16_t id = (uint16_t)pci_device;
+    static std::atomic<const NxRenderDev *> s_primary{nullptr};
+    const NxRenderDev *fast = s_primary.load(std::memory_order_acquire);
+    if (fast && fast->pci_device == id)
+        return *fast;
 
-    memset(&cache, 0, sizeof(cache));
-    cache.pci_device = (uint16_t)pci_device;
-    if (!intel_get_device_info_from_pci_id(cache.pci_device, &cache.info))
-        return cache;
-    isl_device_init(&cache.isl, &cache.info);
-    cache.l3 = intel_get_l3_config(&cache.info,
-                                   intel_get_default_l3_weights(&cache.info, false, false));
-    cache.ok = true;
-    return cache;
+    static std::mutex s_mu;
+    static NxRenderDev s_bad{};
+    static NxRenderDev *s_devs[4] = {};
+    static size_t s_count = 0;
+    std::lock_guard<std::mutex> lock(s_mu);
+    for (size_t i = 0; i < s_count; i++) {
+        if (s_devs[i]->pci_device == id) {
+            if (s_devs[i]->ok && !s_primary.load(std::memory_order_relaxed))
+                s_primary.store(s_devs[i], std::memory_order_release);
+            return *s_devs[i];
+        }
+    }
+    if (s_count >= sizeof(s_devs) / sizeof(s_devs[0]))
+        return s_bad;
+    NxRenderDev *entry = new NxRenderDev{};
+    entry->pci_device = id;
+    if (intel_get_device_info_from_pci_id(entry->pci_device, &entry->info)) {
+        isl_device_init(&entry->isl, &entry->info);
+        entry->l3 = intel_get_l3_config(&entry->info,
+                                        intel_get_default_l3_weights(&entry->info, false, false));
+        entry->ok = true;
+    }
+    s_devs[s_count++] = entry;
+    if (entry->ok && !s_primary.load(std::memory_order_relaxed))
+        s_primary.store(entry, std::memory_order_release);
+    return *entry;
 }
 
 /* 深度/模板 surface（GFX12.5 要求 Tile4/64；这里固定 Tile4，ISL 给出 1 MiB 对齐）。 */
@@ -174,10 +198,12 @@ bool nx_init_ds_surfs(const NxRenderDev &dev, uint32_t format, uint32_t width, u
     };
     NxDsSurfs result{};
     if (has_depth &&
-        !init_one(&result.depth, depth_fmt, ISL_SURF_USAGE_DEPTH_BIT))
+        !init_one(&result.depth, depth_fmt,
+                  ISL_SURF_USAGE_DEPTH_BIT | ISL_SURF_USAGE_TEXTURE_BIT))
         return false;
     if (has_stencil &&
-        !init_one(&result.stencil, ISL_FORMAT_R8_UINT, ISL_SURF_USAGE_STENCIL_BIT))
+        !init_one(&result.stencil, ISL_FORMAT_R8_UINT,
+                  ISL_SURF_USAGE_STENCIL_BIT | ISL_SURF_USAGE_TEXTURE_BIT))
         return false;
     result.has_depth = has_depth;
     result.has_stencil = has_stencil;
@@ -185,9 +211,10 @@ bool nx_init_ds_surfs(const NxRenderDev &dev, uint32_t format, uint32_t width, u
     return true;
 }
 
-extern "C" int nx_cmd_depth_surface_size_msaa(uint32_t pci_device, uint32_t format,
-                                              uint32_t width, uint32_t height, uint32_t samples,
-                                              size_t *depth_size, size_t *stencil_size)
+extern "C" int nx_cmd_depth_layout_msaa(uint32_t pci_device, uint32_t format,
+                                        uint32_t width, uint32_t height, uint32_t samples,
+                                        size_t *depth_size, uint32_t *depth_pitch,
+                                        size_t *stencil_size, uint32_t *stencil_pitch)
 {
     if (!pci_device || !format || !depth_size || !stencil_size)
         return -EINVAL;
@@ -199,7 +226,19 @@ extern "C" int nx_cmd_depth_surface_size_msaa(uint32_t pci_device, uint32_t form
         return -EINVAL;
     *depth_size = surfs.has_depth ? surfs.depth.size_B : 0;
     *stencil_size = surfs.has_stencil ? surfs.stencil.size_B : 0;
+    if (depth_pitch)
+        *depth_pitch = surfs.has_depth ? surfs.depth.row_pitch_B : 0;
+    if (stencil_pitch)
+        *stencil_pitch = surfs.has_stencil ? surfs.stencil.row_pitch_B : 0;
     return 0;
+}
+
+extern "C" int nx_cmd_depth_surface_size_msaa(uint32_t pci_device, uint32_t format,
+                                              uint32_t width, uint32_t height, uint32_t samples,
+                                              size_t *depth_size, size_t *stencil_size)
+{
+    return nx_cmd_depth_layout_msaa(pci_device, format, width, height, samples,
+                                    depth_size, nullptr, stencil_size, nullptr);
 }
 
 enum isl_format nx_render_isl_format(uint32_t format);
@@ -362,6 +401,7 @@ enum isl_format nx_render_isl_format(uint32_t format)
     case NX_CMD_FMT_RGBA16_SINT: return ISL_FORMAT_R16G16B16A16_SINT;
     case NX_CMD_FMT_RGBA32_UINT: return ISL_FORMAT_R32G32B32A32_UINT;
     case NX_CMD_FMT_RGBA32_SINT: return ISL_FORMAT_R32G32B32A32_SINT;
+    case NX_CMD_FMT_R24_UNORM_X8: return ISL_FORMAT_R24_UNORM_X8_TYPELESS;
     default: return ISL_FORMAT_UNSUPPORTED;
     }
 }
@@ -608,6 +648,7 @@ bool nx_fill_surface_state(const NxRenderDev &dev, uint8_t *state,
         case NX_CMD_FMT_RG16_SINT: case NX_CMD_FMT_RG32_UINT: case NX_CMD_FMT_RG32_SINT:
         case NX_CMD_FMT_RGBA8_SINT: case NX_CMD_FMT_RGBA16_SINT:
         case NX_CMD_FMT_RGBA32_UINT: case NX_CMD_FMT_RGBA32_SINT:
+        case NX_CMD_FMT_R24_UNORM_X8:
             return false;
         default:
             break;
@@ -642,7 +683,10 @@ bool nx_fill_surface_state(const NxRenderDev &dev, uint8_t *state,
     /* ISL 的 GFX9_1D 布局自行计算行距（128B 对齐），SurfacePitch 被忽略。 */
     if (!is_1d && rt->pitch)
         init.row_pitch_B = rt->pitch;
-    init.usage = usage | (rt->is_cube ? ISL_SURF_USAGE_CUBE_BIT : 0);
+    init.usage = usage | (rt->is_cube ? ISL_SURF_USAGE_CUBE_BIT : 0u) |
+                 ((rt->is_depth || rt->format == NX_CMD_FMT_R24_UNORM_X8)
+                      ? ISL_SURF_USAGE_DEPTH_BIT : 0u) |
+                 (rt->is_stencil ? ISL_SURF_USAGE_STENCIL_BIT : 0u);
     init.tiling_flags = (samples > 1u) ? ISL_TILING_64_BIT
                       : (rt->tiled ? ISL_TILING_4_BIT : ISL_TILING_LINEAR_BIT);
 
@@ -820,8 +864,10 @@ int nx_fill_sampler_states(uint8_t *state, uint32_t slice_off,
         s.TCZAddressControlMode = hw_modes[2];
         s.UAddressMinFilterRoundingEnable = cfg.min_linear != 0;
         s.VAddressMinFilterRoundingEnable = cfg.min_linear != 0;
+        s.RAddressMinFilterRoundingEnable = cfg.min_linear != 0;
         s.UAddressMagFilterRoundingEnable = cfg.mag_linear != 0;
         s.VAddressMagFilterRoundingEnable = cfg.mag_linear != 0;
+        s.RAddressMagFilterRoundingEnable = cfg.mag_linear != 0;
         if (border) {
             const uint32_t border_off = kOffBorderColors + 64 * slot;
             float border_rgba[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
@@ -1321,6 +1367,42 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
                            GFX125_3DSTATE_VF_TOPOLOGY_pack);
         if (ret) return ret;
 
+        if (d->batch_flags & NX_CMD_DRAW_REUSE_STATE_SCISSOR) {
+            uint8_t *state = static_cast<uint8_t *>(d->state->map);
+            const bool use_pool = d->state->pool_gpu_addr != 0;
+            const uint32_t pool_size = use_pool ? d->state->pool_size : NX_CMD_STATE_MEM_SIZE;
+            const uint32_t slice_off = use_pool ? d->state->pool_offset : 0;
+            if (!state || (use_pool && (slice_off + NX_CMD_RENDER_SLICE_STRIDE > pool_size)))
+                return -EINVAL;
+            uint32_t sx = d->x, sy = d->y, sw = d->width, sh = d->height;
+            if (d->have_scissor) {
+                if (!d->scissor_width || !d->scissor_height ||
+                    d->scissor_x >= d->rt.width || d->scissor_y >= d->rt.height)
+                    return nx_render_einval(__LINE__, "scissor_oob");
+                sx = d->scissor_x;
+                sy = d->scissor_y;
+                sw = d->scissor_width;
+                sh = d->scissor_height;
+                if (sw > d->rt.width - sx) sw = d->rt.width - sx;
+                if (sh > d->rt.height - sy) sh = d->rt.height - sy;
+                if (!sw || !sh)
+                    return nx_render_einval(__LINE__, "scissor_empty");
+            }
+            struct GFX125_SCISSOR_RECT sc{};
+            sc.ScissorRectangleXMin = sx;
+            sc.ScissorRectangleYMin = sy;
+            sc.ScissorRectangleXMax = sx + sw - 1;
+            sc.ScissorRectangleYMax = sy + sh - 1;
+            GFX125_SCISSOR_RECT_pack(nullptr, state + kOffScissor, &sc);
+            struct GFX125_3DSTATE_SCISSOR_STATE_POINTERS ssp = {
+                GFX125_3DSTATE_SCISSOR_STATE_POINTERS_header
+            };
+            ssp.ScissorRectPointer = slice_off + kOffScissor;
+            ret = nx_pack_emit(c, GFX125_3DSTATE_SCISSOR_STATE_POINTERS_length, ssp,
+                               GFX125_3DSTATE_SCISSOR_STATE_POINTERS_pack);
+            if (ret) return ret;
+        }
+
         return nx_emit_draw_prim_and_flush(c, d);
     }
     const nx_cmd_depth_stencil &ds = d->ds;
@@ -1570,26 +1652,58 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
     const bool config_uses_dual_src = config.enabled &&
         (is_dual_src(config.src_rgb) || is_dual_src(config.dst_rgb) ||
          is_dual_src(config.src_alpha) || is_dual_src(config.dst_alpha));
-    if (config.enabled && (!config_uses_dual_src || d->pipe.ps.dual_src_blend)) {
-        entry.ColorBufferBlendEnable = true;
-        entry.ColorBlendFunction = ops[config.rgb_op];
-        entry.AlphaBlendFunction = ops[config.alpha_op];
-        /* The hardware applies factors even for MIN/MAX, which use unfactored operands. */
-        if (config.rgb_op >= NX_BLEND_MIN) {
-            entry.DestinationBlendFactor = BLENDFACTOR_ONE;
+    bool independent_alpha_blend = false;
+    auto fill_blend_entry = [&](const nx_cmd_blend &cfg, struct GFX125_BLEND_STATE_ENTRY &ent,
+                                bool is_rt0) {
+        ent.WriteDisableRed = cfg.disable_mask & 1;
+        ent.WriteDisableGreen = cfg.disable_mask & 2;
+        ent.WriteDisableBlue = cfg.disable_mask & 4;
+        ent.WriteDisableAlpha = cfg.disable_mask & 8;
+        ent.PreBlendColorClampEnable = true;
+        ent.PostBlendColorClampEnable = true;
+        ent.ColorClampRange = COLORCLAMP_RTFORMAT;
+        ent.SourceBlendFactor = BLENDFACTOR_ONE;
+        ent.DestinationBlendFactor = BLENDFACTOR_ZERO;
+        ent.SourceAlphaBlendFactor = BLENDFACTOR_ONE;
+        ent.DestinationAlphaBlendFactor = BLENDFACTOR_ZERO;
+        if (!cfg.enabled)
+            return;
+        const bool uses_dual_src =
+            is_dual_src(cfg.src_rgb) || is_dual_src(cfg.dst_rgb) ||
+            is_dual_src(cfg.src_alpha) || is_dual_src(cfg.dst_alpha);
+        const bool dual_src_ok = is_rt0 && d->pipe.ps.dual_src_blend != 0;
+        ent.ColorBlendFunction = ops[cfg.rgb_op];
+        ent.AlphaBlendFunction = ops[cfg.alpha_op];
+        if (cfg.src_rgb != cfg.src_alpha || cfg.dst_rgb != cfg.dst_alpha ||
+            cfg.rgb_op != cfg.alpha_op)
+            independent_alpha_blend = true;
+        /* 对齐 Mesa ANV genX_gfx_state.c：无 dual-src FS 输出或非 RT0 槽禁止启用
+         * dual-source blending，并将 SRC1 因子钳回 ONE 防止硬件 hang。 */
+        if (!uses_dual_src || dual_src_ok)
+            ent.ColorBufferBlendEnable = true;
+        /* 硬件在 MIN/MAX 下仍会应用因子，必须将 SRC/DST 同时置为 ONE。 */
+        if (cfg.rgb_op >= NX_BLEND_MIN) {
+            ent.SourceBlendFactor = BLENDFACTOR_ONE;
+            ent.DestinationBlendFactor = BLENDFACTOR_ONE;
         } else {
-            entry.SourceBlendFactor = factors[config.src_rgb];
-            entry.DestinationBlendFactor = factors[config.dst_rgb];
+            ent.SourceBlendFactor = (!dual_src_ok && is_dual_src(cfg.src_rgb))
+                ? BLENDFACTOR_ONE : factors[cfg.src_rgb];
+            ent.DestinationBlendFactor = (!dual_src_ok && is_dual_src(cfg.dst_rgb))
+                ? BLENDFACTOR_ONE : factors[cfg.dst_rgb];
         }
-        if (config.alpha_op >= NX_BLEND_MIN) {
-            entry.DestinationAlphaBlendFactor = BLENDFACTOR_ONE;
+        if (cfg.alpha_op >= NX_BLEND_MIN) {
+            ent.SourceAlphaBlendFactor = BLENDFACTOR_ONE;
+            ent.DestinationAlphaBlendFactor = BLENDFACTOR_ONE;
         } else {
-            entry.SourceAlphaBlendFactor = factors[config.src_alpha];
-            entry.DestinationAlphaBlendFactor = factors[config.dst_alpha];
+            ent.SourceAlphaBlendFactor = (!dual_src_ok && is_dual_src(cfg.src_alpha))
+                ? BLENDFACTOR_ONE : factors[cfg.src_alpha];
+            ent.DestinationAlphaBlendFactor = (!dual_src_ok && is_dual_src(cfg.dst_alpha))
+                ? BLENDFACTOR_ONE : factors[cfg.dst_alpha];
         }
-    }
+    };
+    (void)config_uses_dual_src;
+    fill_blend_entry(config, entry, true);
     struct GFX125_BLEND_STATE blend{};
-    bool any_blend_enabled = config.enabled;
     struct GFX125_BLEND_STATE_ENTRY extra_entries[NX_MAX_COLOR_TARGETS]{};
     for (uint32_t ri = 1; ri < rt_count; ri++) {
         struct GFX125_BLEND_STATE_ENTRY &ent = extra_entries[ri];
@@ -1599,39 +1713,10 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
         ent.WriteDisableAlpha = 1;
         const nx_cmd_render_target &rt_i = rt_target(ri);
         const nx_cmd_blend &cfg = rt_blend(ri);
-        if (rt_is_bound(ri) && rt_i.addr) {
-            ent.WriteDisableRed = cfg.disable_mask & 1;
-            ent.WriteDisableGreen = cfg.disable_mask & 2;
-            ent.WriteDisableBlue = cfg.disable_mask & 4;
-            ent.WriteDisableAlpha = cfg.disable_mask & 8;
-            ent.PreBlendColorClampEnable = true;
-            ent.PostBlendColorClampEnable = true;
-            ent.ColorClampRange = COLORCLAMP_RTFORMAT;
-            ent.SourceBlendFactor = BLENDFACTOR_ONE;
-            ent.DestinationBlendFactor = BLENDFACTOR_ZERO;
-            ent.SourceAlphaBlendFactor = BLENDFACTOR_ONE;
-            ent.DestinationAlphaBlendFactor = BLENDFACTOR_ZERO;
-            if (cfg.enabled) {
-                any_blend_enabled = true;
-                ent.ColorBufferBlendEnable = true;
-                ent.ColorBlendFunction = ops[cfg.rgb_op];
-                ent.AlphaBlendFunction = ops[cfg.alpha_op];
-                if (cfg.rgb_op >= NX_BLEND_MIN) {
-                    ent.DestinationBlendFactor = BLENDFACTOR_ONE;
-                } else {
-                    ent.SourceBlendFactor = factors[cfg.src_rgb];
-                    ent.DestinationBlendFactor = factors[cfg.dst_rgb];
-                }
-                if (cfg.alpha_op >= NX_BLEND_MIN) {
-                    ent.DestinationAlphaBlendFactor = BLENDFACTOR_ONE;
-                } else {
-                    ent.SourceAlphaBlendFactor = factors[cfg.src_alpha];
-                    ent.DestinationAlphaBlendFactor = factors[cfg.dst_alpha];
-                }
-            }
-        }
+        if (rt_is_bound(ri) && rt_i.addr)
+            fill_blend_entry(cfg, ent, false);
     }
-    blend.IndependentAlphaBlendEnable = any_blend_enabled;
+    blend.IndependentAlphaBlendEnable = independent_alpha_blend;
     blend.AlphaToCoverageEnable = d->alpha_to_coverage != 0;
     blend.AlphaToOneEnable = d->alpha_to_one != 0;
     GFX125_BLEND_STATE_pack(nullptr, state + kOffBlend, &blend);
@@ -1887,7 +1972,7 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
         ret = nx_pack_emit(c, GFX125_3DSTATE_VS_length, vs, GFX125_3DSTATE_VS_pack);
         if (ret) return ret;
     }
-    /* 关闭 HS/TE/DS/STREAMOUT/GS。 */
+    /* 关闭 HS/TE/DS/GS；STREAMOUT 携带 RenderingDisable（含点/线图元剔除），批内状态切换时强制重发。 */
     if (!skip_ps) {
         struct GFX125_3DSTATE_HS hs = { GFX125_3DSTATE_HS_header };
         ret = nx_pack_emit(c, GFX125_3DSTATE_HS_length, hs, GFX125_3DSTATE_HS_pack);
@@ -1898,10 +1983,15 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
         struct GFX125_3DSTATE_DS ds = { GFX125_3DSTATE_DS_header };
         ret = nx_pack_emit(c, GFX125_3DSTATE_DS_length, ds, GFX125_3DSTATE_DS_pack);
         if (ret) return ret;
+    }
+    if (!skip_ps || (d->batch_flags & NX_CMD_DRAW_FORCE_STREAMOUT)) {
         struct GFX125_3DSTATE_STREAMOUT so = { GFX125_3DSTATE_STREAMOUT_header };
+        so.RenderingDisable = d->rasterization_disabled != 0;
         ret = nx_pack_emit(c, GFX125_3DSTATE_STREAMOUT_length, so,
                            GFX125_3DSTATE_STREAMOUT_pack);
         if (ret) return ret;
+    }
+    if (!skip_ps) {
         struct GFX125_3DSTATE_GS gs = { GFX125_3DSTATE_GS_header };
         ret = nx_pack_emit(c, GFX125_3DSTATE_GS_length, gs, GFX125_3DSTATE_GS_pack);
         if (ret) return ret;
@@ -1911,7 +2001,7 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
         clip.StatisticsEnable = true;
         clip.EarlyCullEnable = true;
         clip.GuardbandClipTestEnable = true;
-        clip.ViewportXYClipTestEnable = true;
+        clip.ViewportXYClipTestEnable = (d->fill_lines == 0);
         clip.VertexSubPixelPrecisionSelect = _8Bit;
         clip.ClipMode = CLIPMODE_NORMAL;
         clip.MinimumPointWidth = 0.125f;
@@ -1947,6 +2037,16 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
         r.ForceMultisampling = 0;
         r.ForcedSampleCount = FSC_NUMRASTSAMPLES_0;
         r.APIMode = 0;
+        const bool depth_clip_enable = (d->depth_clip_disable == 0);
+        r.ViewportZNearClipTestEnable = depth_clip_enable;
+        r.ViewportZFarClipTestEnable = depth_clip_enable;
+        const bool db_en = (d->depth_bias_enable != 0);
+        r.GlobalDepthOffsetEnableSolid = db_en;
+        r.GlobalDepthOffsetEnableWireframe = db_en;
+        r.GlobalDepthOffsetEnablePoint = db_en;
+        r.GlobalDepthOffsetConstant = db_en ? d->depth_bias : 0.0f;
+        r.GlobalDepthOffsetScale = db_en ? d->depth_bias_slope : 0.0f;
+        r.GlobalDepthOffsetClamp = db_en ? d->depth_bias_clamp : 0.0f;
         ret = nx_pack_emit(c, GFX125_3DSTATE_RASTER_length, r, GFX125_3DSTATE_RASTER_pack);
         if (ret) return ret;
     }
@@ -2071,6 +2171,7 @@ extern "C" int nx_cmd_render_draw(nx_cmd_buf *c, const nx_cmd_draw_3d *d)
         pb.HasWriteableRT = config.disable_mask != 0xf || extra_writeable;
         pb.ColorBufferBlendEnable = entry.ColorBufferBlendEnable || extra_blend;
         pb.IndependentAlphaBlendEnable = blend.IndependentAlphaBlendEnable;
+        pb.AlphaToCoverageEnable = blend.AlphaToCoverageEnable;
         pb.SourceBlendFactor = entry.SourceBlendFactor;
         pb.DestinationBlendFactor = entry.DestinationBlendFactor;
         pb.SourceAlphaBlendFactor = entry.SourceAlphaBlendFactor;

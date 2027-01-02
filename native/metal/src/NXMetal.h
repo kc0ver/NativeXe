@@ -102,6 +102,8 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt);
     NSMutableArray<NXTexture *> *_snapshotCache; /* 复用的 render-target 自采样快照（最多 32 张） */
     NXRenderPipelineState *_copyPipeline;        /* GPU targetSnapshot 拷贝管线（txf，按需编译） */
     NSMutableDictionary<NSNumber *, NXRenderPipelineState *> *_resolvePipelines; /* MSAA resolve 管线缓存 */
+    NSMutableDictionary<NSNumber *, NXRenderPipelineState *> *_dsResolvePipelines; /* D/S MSAA resolve 管线缓存 */
+    NSMutableDictionary<NSNumber *, NXTexture *> *_dsResolveDummyTextures; /* D/S MSAA resolve dummy RT 缓存 */
     os_unfair_lock _rtSurfCacheLock;             /* 通用 RenderTarget/Writable IOSurface 缓存（最多 32 项 / 192 MiB） */
     NSMutableArray *_rtSurfCache;
     size_t _rtSurfCacheBytes;
@@ -163,6 +165,15 @@ BOOL nx_mtl_format_renderable(MTLPixelFormat fmt);
 - (NXRenderPipelineState *)nx_resolvePipelineWithSampleCount:(NSUInteger)sampleCount
                                                  colorFormat:(MTLPixelFormat)colorFormat
                                                        error:(NSError **)err;
+- (NXRenderPipelineState *)nx_depthStencilResolvePipelineWithSampleCount:(NSUInteger)sampleCount
+                                                             depthFormat:(MTLPixelFormat)depthFormat
+                                                             depthFilter:(NSUInteger)depthFilter
+                                                           stencilFormat:(MTLPixelFormat)stencilFormat
+                                                           stencilFilter:(NSUInteger)stencilFilter
+                                                     sampleDepthForIndex:(BOOL)sampleDepthForIndex
+                                                                   error:(NSError **)err;
+- (NXTexture *)nx_dsResolveDummyTextureWithWidth:(NSUInteger)width
+                                          height:(NSUInteger)height;
 - (NXRenderPipelineState *)nx_clearPipelineWithColorFormat:(MTLPixelFormat)colorFormat
                                                 writeColor:(BOOL)writeColor
                                                      color:(MTLClearColor)color
@@ -237,7 +248,10 @@ struct nx_argbuf_entry {
     NSString *_sourcePath;
     id _appleTwin;
     BOOL _appleTwinTried;
+    uint8_t _dataHash[32];
+    BOOL _dataHashed;
 }
+- (const uint8_t *)nx_dataHash;
 @end
 
 // 入口点。持有所在 library 与入口索引。
@@ -304,6 +318,7 @@ struct nx_vram_tag {
     NXDevice *_device;
     nx_bo *_bo;
     nx_bo *_stencil_bo;
+    NSUInteger _stencilBytesPerRow;
     void *_cpu;
     IOSurfaceRef _surface;
     NSUInteger _surfacePlane;
@@ -435,7 +450,9 @@ void nx_tile4_copy_tiled_to_linear(uint8_t *dstLin, uint32_t dstPitch,
     BOOL _rasterizationDisabled;
     NSString *_label;
     uint64_t _fsSelfPixelTexMask; /* bit s=1: 槽 s 仅执行 txf(uint2(gl_FragCoord.xy), 0) 严格 1:1 自读 */
-    uint64_t _fsTxfOnlyTexMask;   /* bit s=1: 槽 s 仅使用 txf（无 sampler） */
+    uint64_t _fsTxfOnlyTexMask;
+    uint16_t _fsTexHi;
+    uint16_t _vsTexHi;   /* bit s=1: 槽 s 仅使用 txf（无 sampler） */
     BOOL _compiled;
 }
 - (int)nx_compileWithError:(NSError **)err;
@@ -465,6 +482,9 @@ typedef struct nx_mtl_draw {
     nx_mtl_buffer_binding fragmentBuffers[NX_MAX_RENDER_BUFFERS];
     NXTexture *vertexTextures[NX_MAX_RENDER_TEXTURES];
     NXSamplerState *vertexSamplers[NX_MAX_RENDER_SAMPLERS];
+    bool haveVertexSamplerLod[NX_MAX_RENDER_SAMPLERS];
+    float vertexSamplerLodMin[NX_MAX_RENDER_SAMPLERS];
+    float vertexSamplerLodMax[NX_MAX_RENDER_SAMPLERS];
     NXTexture *fragmentTextures[NX_MAX_RENDER_TEXTURES];
     NXSamplerState *fragmentSamplers[NX_MAX_RENDER_SAMPLERS];
     bool haveSamplerLod[NX_MAX_RENDER_SAMPLERS];
@@ -485,7 +505,16 @@ typedef struct nx_mtl_draw {
     uint8_t cullMode;
     uint8_t frontWinding;
     uint8_t triangleFillMode;
+    uint8_t depthClipMode;
+    BOOL depthBiasEnable;
+    float depthBias;
+    float depthBiasSlope;
+    float depthBiasClamp;
     float blendColor[4];
+    uint16_t vertexTexHi;
+    uint16_t fragTexHi;
+    uint8_t vertexBufHi;
+    uint8_t fragBufHi;
 } nx_mtl_draw;
 
 // render encoder：clear（loadAction=Clear）+ draw 收集，commit 时逐笔发 nx_cmd_render_draw。
@@ -498,16 +527,28 @@ typedef struct nx_mtl_draw {
     BOOL _noColorAttachment;
     NXTexture *_resolveTexture;
     NSUInteger _resolveLevel, _resolveSlice;
+    NXTexture *_resolveTextureExtra[NX_MAX_COLOR_TARGETS];
+    NSUInteger _resolveLevelExtra[NX_MAX_COLOR_TARGETS];
+    NSUInteger _resolveSliceExtra[NX_MAX_COLOR_TARGETS];
     NXTexture *_colorTexture1;
     NSUInteger _colorLevel1;
     NXTexture *_colorTextureExtra[NX_MAX_COLOR_TARGETS];
     NSUInteger _colorLevelExtra[NX_MAX_COLOR_TARGETS];
     NXTexture *_depthTexture;
     NXTexture *_stencilTexture;
+    NXTexture *_depthResolveTexture;
+    NSUInteger _depthResolveLevel, _depthResolveSlice;
+    NSUInteger _depthResolveFilter;
+    NXTexture *_stencilResolveTexture;
+    NSUInteger _stencilResolveLevel, _stencilResolveSlice;
+    NSUInteger _stencilResolveFilter;
     nx_mtl_buffer_binding _vertexBuffers[NX_MAX_RENDER_BUFFERS];
     nx_mtl_buffer_binding _fragmentBuffers[NX_MAX_RENDER_BUFFERS];
     NXTexture *_vertexTextures[NX_MAX_RENDER_TEXTURES];
     NXSamplerState *_vertexSamplers[NX_MAX_RENDER_SAMPLERS];
+    bool _haveVertexSamplerLod[NX_MAX_RENDER_SAMPLERS];
+    float _vertexSamplerLodMin[NX_MAX_RENDER_SAMPLERS];
+    float _vertexSamplerLodMax[NX_MAX_RENDER_SAMPLERS];
     NXTexture *_fragmentTextures[NX_MAX_RENDER_TEXTURES];
     NXSamplerState *_fragmentSamplers[NX_MAX_RENDER_SAMPLERS];
     bool _haveSamplerLod[NX_MAX_RENDER_SAMPLERS];
@@ -541,10 +582,21 @@ typedef struct nx_mtl_draw {
     MTLCullMode _cullMode;
     MTLWinding _frontWinding;
     MTLTriangleFillMode _triangleFillMode;
+    MTLDepthClipMode _depthClipMode;
+    BOOL _depthBiasEnable;
+    float _depthBias;
+    float _depthBiasSlope;
+    float _depthBiasClamp;
     float _blendColor[4];
     nx_mtl_draw *_draws;
     unsigned _drawsCap;
     unsigned _numDraws;
+    uint8_t _vertexBufHi;
+    uint8_t _fragBufHi;
+    uint16_t _vertexTexHi;
+    uint16_t _fragTexHi;
+    uint8_t _vertexSampHi;
+    uint8_t _fragSampHi;
     NXBuffer *_inlineBytesBuf;
     NSUInteger _inlineBytesOffset;
     NXTexture *_snapshotUsed;

@@ -812,6 +812,181 @@ static NSArray<NXArgument *> *nx_build_arguments_for_function(NXFunction *fn)
     return ps;
 }
 
+- (NXTexture *)nx_dsResolveDummyTextureWithWidth:(NSUInteger)width
+                                          height:(NSUInteger)height
+{
+    if (!width || !height)
+        return nil;
+    if (!_dsResolveDummyTextures)
+        _dsResolveDummyTextures = [NSMutableDictionary new];
+    NSNumber *key = @(((uint64_t)width << 32) | (uint64_t)height);
+    NXTexture *cached = _dsResolveDummyTextures[key];
+    if (cached)
+        return cached;
+    if (_dsResolveDummyTextures.count >= 4)
+        [_dsResolveDummyTextures removeAllObjects];
+    MTLTextureDescriptor *dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                  width:width
+                                                                                 height:height
+                                                                              mipmapped:NO];
+    dd.storageMode = MTLStorageModePrivate;
+    dd.usage = MTLTextureUsageRenderTarget;
+    NXTexture *tex = [[NXTexture alloc] initWithDevice:self descriptor:dd zeroFill:NO];
+    if (!tex)
+        return nil;
+    _dsResolveDummyTextures[key] = tex;
+    return tex;
+}
+
+- (NXRenderPipelineState *)nx_depthStencilResolvePipelineWithSampleCount:(NSUInteger)sampleCount
+                                                             depthFormat:(MTLPixelFormat)depthFormat
+                                                             depthFilter:(NSUInteger)depthFilter
+                                                           stencilFormat:(MTLPixelFormat)stencilFormat
+                                                           stencilFilter:(NSUInteger)stencilFilter
+                                                     sampleDepthForIndex:(BOOL)sampleDepthForIndex
+                                                                   error:(NSError **)err
+{
+    if (sampleCount != 2 && sampleCount != 4)
+        return nx_fail(err, @"NativeXe: unsupported D/S MSAA resolve sample count");
+    const bool doDepth = (depthFormat != MTLPixelFormatInvalid);
+    const bool doStencil = (stencilFormat != MTLPixelFormatInvalid);
+    if (!doDepth && !doStencil)
+        return nx_fail(err, @"NativeXe: D/S MSAA resolve has no attachment format");
+    if (depthFilter > MTLMultisampleDepthResolveFilterMax)
+        depthFilter = MTLMultisampleDepthResolveFilterSample0;
+    if (stencilFilter > MTLMultisampleStencilResolveFilterDepthResolvedSample)
+        stencilFilter = MTLMultisampleStencilResolveFilterSample0;
+    const bool needDepthTexForStencil = doStencil && !doDepth &&
+        stencilFilter == MTLMultisampleStencilResolveFilterDepthResolvedSample &&
+        sampleDepthForIndex && depthFilter != MTLMultisampleDepthResolveFilterSample0;
+    if (!_dsResolvePipelines)
+        _dsResolvePipelines = [NSMutableDictionary new];
+    const uint64_t k = ((uint64_t)(sampleCount & 0x7u) << 32) |
+                       ((uint64_t)(depthFormat & 0x3FFu) << 20) |
+                       ((uint64_t)(stencilFormat & 0x3FFu) << 10) |
+                       ((uint64_t)(depthFilter & 0x3u) << 4) |
+                       ((uint64_t)(stencilFilter & 0x3u) << 1) |
+                       (needDepthTexForStencil ? 1ull : 0ull);
+    NSNumber *key = @(k);
+    NXRenderPipelineState *cached = _dsResolvePipelines[key];
+    if (cached)
+        return cached;
+
+    NSString *src = nil;
+    if (doDepth && doStencil) {
+        const char *cmp = (depthFilter == MTLMultisampleDepthResolveFilterMin) ? "v < d"
+                        : (depthFilter == MTLMultisampleDepthResolveFilterMax) ? "v > d" : "false";
+        const char *pickStencil = (stencilFilter == MTLMultisampleStencilResolveFilterDepthResolvedSample &&
+                                   depthFilter != MTLMultisampleDepthResolveFilterSample0)
+                                ? "best" : "0u";
+        src = [NSString stringWithFormat:
+            @"#include <metal_stdlib>\n"
+             "using namespace metal;\n"
+             "struct NxDResV { float4 pos [[position]]; };\n"
+             "struct NxDResF { float depth [[depth(any)]]; uint stencil [[stencil]]; };\n"
+             "vertex NxDResV nx_dsres_vs(uint vid [[vertex_id]]) {\n"
+             "    float2 p = float2((vid == 1) ? 3.0 : -1.0, (vid == 2) ? 3.0 : -1.0);\n"
+             "    NxDResV o; o.pos = float4(p, 0.0, 1.0); return o;\n"
+             "}\n"
+             "fragment NxDResF nx_dsres_fs(NxDResV in [[stage_in]],\n"
+             "                             texture2d_ms<float> td [[texture(0)]],\n"
+             "                             texture2d_ms<uint> ts [[texture(1)]]) {\n"
+             "    uint2 coord = uint2(in.pos.xy);\n"
+             "    float d = td.read(coord, 0u).x;\n"
+             "    uint best = 0u;\n"
+             "    for (uint s = 1u; s < %luu; s++) {\n"
+             "        float v = td.read(coord, s).x;\n"
+             "        if (%s) { d = v; best = s; }\n"
+             "    }\n"
+             "    NxDResF o;\n"
+             "    o.depth = d;\n"
+             "    o.stencil = ts.read(coord, %s).x;\n"
+             "    return o;\n"
+             "}\n", (unsigned long)sampleCount, cmp, pickStencil];
+    } else if (doDepth) {
+        const char *cmp = (depthFilter == MTLMultisampleDepthResolveFilterMin) ? "v < d"
+                        : (depthFilter == MTLMultisampleDepthResolveFilterMax) ? "v > d" : "false";
+        src = [NSString stringWithFormat:
+            @"#include <metal_stdlib>\n"
+             "using namespace metal;\n"
+             "struct NxDResV { float4 pos [[position]]; };\n"
+             "struct NxDResF { float depth [[depth(any)]]; };\n"
+             "vertex NxDResV nx_dsres_vs(uint vid [[vertex_id]]) {\n"
+             "    float2 p = float2((vid == 1) ? 3.0 : -1.0, (vid == 2) ? 3.0 : -1.0);\n"
+             "    NxDResV o; o.pos = float4(p, 0.0, 1.0); return o;\n"
+             "}\n"
+             "fragment NxDResF nx_dsres_fs(NxDResV in [[stage_in]],\n"
+             "                             texture2d_ms<float> td [[texture(0)]]) {\n"
+             "    uint2 coord = uint2(in.pos.xy);\n"
+             "    float d = td.read(coord, 0u).x;\n"
+             "    for (uint s = 1u; s < %luu; s++) {\n"
+             "        float v = td.read(coord, s).x;\n"
+             "        if (%s) d = v;\n"
+             "    }\n"
+             "    NxDResF o; o.depth = d; return o;\n"
+             "}\n", (unsigned long)sampleCount, cmp];
+    } else if (needDepthTexForStencil) {
+        const char *cmp = (depthFilter == MTLMultisampleDepthResolveFilterMin) ? "v < d" : "v > d";
+        src = [NSString stringWithFormat:
+            @"#include <metal_stdlib>\n"
+             "using namespace metal;\n"
+             "struct NxDResV { float4 pos [[position]]; };\n"
+             "struct NxDResF { uint stencil [[stencil]]; };\n"
+             "vertex NxDResV nx_dsres_vs(uint vid [[vertex_id]]) {\n"
+             "    float2 p = float2((vid == 1) ? 3.0 : -1.0, (vid == 2) ? 3.0 : -1.0);\n"
+             "    NxDResV o; o.pos = float4(p, 0.0, 1.0); return o;\n"
+             "}\n"
+             "fragment NxDResF nx_dsres_fs(NxDResV in [[stage_in]],\n"
+             "                             texture2d_ms<uint> ts [[texture(0)]],\n"
+             "                             texture2d_ms<float> td [[texture(1)]]) {\n"
+             "    uint2 coord = uint2(in.pos.xy);\n"
+             "    float d = td.read(coord, 0u).x;\n"
+             "    uint best = 0u;\n"
+             "    for (uint s = 1u; s < %luu; s++) {\n"
+             "        float v = td.read(coord, s).x;\n"
+             "        if (%s) { d = v; best = s; }\n"
+             "    }\n"
+             "    NxDResF o; o.stencil = ts.read(coord, best).x; return o;\n"
+             "}\n", (unsigned long)sampleCount, cmp];
+    } else {
+        src = @"#include <metal_stdlib>\n"
+               "using namespace metal;\n"
+               "struct NxDResV { float4 pos [[position]]; };\n"
+               "struct NxDResF { uint stencil [[stencil]]; };\n"
+               "vertex NxDResV nx_dsres_vs(uint vid [[vertex_id]]) {\n"
+               "    float2 p = float2((vid == 1) ? 3.0 : -1.0, (vid == 2) ? 3.0 : -1.0);\n"
+               "    NxDResV o; o.pos = float4(p, 0.0, 1.0); return o;\n"
+               "}\n"
+               "fragment NxDResF nx_dsres_fs(NxDResV in [[stage_in]],\n"
+               "                             texture2d_ms<uint> ts [[texture(0)]]) {\n"
+               "    uint2 coord = uint2(in.pos.xy);\n"
+               "    NxDResF o; o.stencil = ts.read(coord, 0u).x; return o;\n"
+               "}\n";
+    }
+    NSError *e = nil;
+    id<MTLLibrary> lib = [self newLibraryWithSource:src options:nil error:&e];
+    if (!lib)
+        return nx_fail(err, [NSString stringWithFormat:@"NativeXe: D/S MSAA resolve shader compile failed: %@",
+                             e ? e.localizedDescription : @"?"]);
+    id<MTLFunction> vf = [lib newFunctionWithName:@"nx_dsres_vs"];
+    id<MTLFunction> ff = [lib newFunctionWithName:@"nx_dsres_fs"];
+    if (![vf isKindOfClass:[NXFunction class]] || ![ff isKindOfClass:[NXFunction class]])
+        return nx_fail(err, @"NativeXe: D/S MSAA resolve library missing entry points");
+    MTLRenderPipelineDescriptor *desc = [MTLRenderPipelineDescriptor new];
+    desc.vertexFunction = vf;
+    desc.fragmentFunction = ff;
+    desc.colorAttachments[0].pixelFormat = MTLPixelFormatInvalid;
+    desc.depthAttachmentPixelFormat = doDepth ? depthFormat : MTLPixelFormatInvalid;
+    desc.stencilAttachmentPixelFormat = doStencil ? stencilFormat : MTLPixelFormatInvalid;
+    id<MTLRenderPipelineState> state = [self newRenderPipelineStateWithDescriptor:desc error:err];
+    if (!state)
+        return nil;
+    NXRenderPipelineState *ps = (NXRenderPipelineState *)state;
+    ps->_label = [NSString stringWithFormat:@"NativeXe D/S MSAA x%lu resolve", (unsigned long)sampleCount];
+    _dsResolvePipelines[key] = ps;
+    return ps;
+}
+
 - (NSString *)name { return @"Intel Arc 130T (NativeXe)"; }
 - (NSString *)vendorName { return @"Intel"; }
 - (NSUInteger)gpuCoreCount { return _devinfo.xe_cores ? (NSUInteger)_devinfo.xe_cores : 8; }
@@ -1084,8 +1259,9 @@ static NxVmRangeKind nx_classify_vm_range(void *pointer, size_t pageSize)
 
 - (id<MTLLibrary>)newLibraryWithURL:(NSURL *)url error:(NSError **)err
 {
-    NSData *bytes = url.isFileURL ? [NSData dataWithContentsOfURL:url]
-                                  : [NSData dataWithContentsOfFile:url.path];
+    NSData *bytes = url.isFileURL
+        ? [NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:NULL]
+        : [NSData dataWithContentsOfFile:url.path options:NSDataReadingMappedIfSafe error:NULL];
     if (!bytes)
         return nx_fail(err, [NSString stringWithFormat:@"NativeXe: cannot read %@", url]);
     return [self nx_newLibraryWithData:bytes sourcePath:(url.isFileURL ? url.path : nil) error:err];
@@ -1093,7 +1269,7 @@ static NxVmRangeKind nx_classify_vm_range(void *pointer, size_t pageSize)
 
 - (id<MTLLibrary>)newLibraryWithFile:(NSString *)filepath error:(NSError **)err
 {
-    NSData *bytes = [NSData dataWithContentsOfFile:filepath];
+    NSData *bytes = [NSData dataWithContentsOfFile:filepath options:NSDataReadingMappedIfSafe error:NULL];
     if (!bytes)
         return nx_fail(err, [NSString stringWithFormat:@"NativeXe: cannot read %@", filepath]);
     return [self nx_newLibraryWithData:bytes sourcePath:filepath error:err];
@@ -3074,6 +3250,28 @@ static int nx_function_set_constants(NXFunction *fn, MTLFunctionConstantValues *
 - (MTLLibraryType)type { return MTLLibraryTypeExecutable; }
 - (MTLLanguageVersion)languageVersion { return MTLLanguageVersion2_4; }
 
+- (const uint8_t *)nx_dataHash
+{
+    @synchronized (self) {
+        if (!_dataHashed) {
+            CC_SHA256_CTX ctx;
+            CC_SHA256_Init(&ctx);
+            const uint8_t *p = (const uint8_t *)_data.bytes;
+            size_t rem = (size_t)_data.length;
+            constexpr size_t kChunk = 64u << 20;
+            while (rem > 0) {
+                const size_t n = rem > kChunk ? kChunk : rem;
+                CC_SHA256_Update(&ctx, p, (CC_LONG)n);
+                p += n;
+                rem -= n;
+            }
+            CC_SHA256_Final(_dataHash, &ctx);
+            _dataHashed = YES;
+        }
+    }
+    return _dataHash;
+}
+
 - (NSArray<NSString *> *)functionNames
 {
     size_t n = nx_air_function_count(_module);
@@ -3217,13 +3415,20 @@ static int nx_function_set_constants(NXFunction *fn, MTLFunctionConstantValues *
 {
     @synchronized (self) {
         if (!_bcHashed) {
-            NSMutableData *d = [NSMutableData data];
-            [d appendData:[(_name ?: @"") dataUsingEncoding:NSUTF8StringEncoding]];
-            if (_library && _library->_data.length)
-                [d appendData:_library->_data];
+            CC_SHA256_CTX ctx;
+            CC_SHA256_Init(&ctx);
+            if (_name.length) {
+                NSData *nd = [_name dataUsingEncoding:NSUTF8StringEncoding];
+                if (nd.length)
+                    CC_SHA256_Update(&ctx, nd.bytes, (CC_LONG)nd.length);
+            }
+            if (_library) {
+                const uint8_t *libHash = [_library nx_dataHash];
+                CC_SHA256_Update(&ctx, libHash, 32);
+            }
             if (_funcConstants.length)
-                [d appendData:_funcConstants];
-            CC_SHA256(d.bytes, (CC_LONG)d.length, _bcHash);
+                CC_SHA256_Update(&ctx, _funcConstants.bytes, (CC_LONG)_funcConstants.length);
+            CC_SHA256_Final(_bcHash, &ctx);
             _bcHashed = YES;
         }
     }

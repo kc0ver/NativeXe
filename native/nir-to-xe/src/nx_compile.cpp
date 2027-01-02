@@ -19,6 +19,7 @@
 #include <mutex>
 #include <new>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -293,7 +294,7 @@ int nx_lower_render_resources(nir_shader *nir, nx_shader_bin *out, char *err, si
                                        tex->op == nir_texop_texture_samples ||
                                        tex->op == nir_texop_query_levels;
                     if (!dimension || !op_ok ||
-                        tex->is_shadow || tex->is_sparse ||
+                        tex->is_sparse ||
                         tex->texture_index >= NX_MAX_RENDER_TEXTURES ||
                         tex->sampler_index >= NX_AIR_INLINE_SAMPLER_BASE + NX_AIR_MAX_INLINE_SAMPLERS ||
                         nir_tex_instr_src_index(tex, nir_tex_src_texture_offset) >= 0 ||
@@ -1448,6 +1449,27 @@ extern "C" void nx_nir_prune_fs_outputs(struct nir_shader *nir, uint32_t active_
     }
 }
 
+#ifdef __APPLE__
+static int nx_compile_body(nx_air_stage stage, const nx_devinfo *dev, struct nir_shader *nir,
+                           nx_shader_bin *out, char *err, size_t errlen);
+
+struct NxCompileThreadArgs {
+    nx_air_stage stage;
+    const nx_devinfo *dev;
+    struct nir_shader *nir;
+    nx_shader_bin *out;
+    char *err;
+    size_t errlen;
+    int ret;
+};
+
+static void *nx_compile_thread_entry(void *arg)
+{
+    NxCompileThreadArgs *a = (NxCompileThreadArgs *)arg;
+    a->ret = nx_compile_body(a->stage, a->dev, a->nir, a->out, a->err, a->errlen);
+    return NULL;
+}
+
 extern "C" int nx_compile(nx_air_stage stage, const nx_devinfo *dev, struct nir_shader *nir,
                           nx_shader_bin *out, char *err, size_t errlen)
 {
@@ -1457,23 +1479,63 @@ extern "C" int nx_compile(nx_air_stage stage, const nx_devinfo *dev, struct nir_
         return -EINVAL;
     }
     memset(out, 0, sizeof(*out));
-#ifdef __APPLE__
     uint8_t cache_key[32] = {};
     char cache_path[640] = {};
     const bool use_cache = nx_cache_enabled() &&
                            nx_cache_compute_key(stage, dev, nir, cache_key, cache_path, sizeof(cache_path));
     if (use_cache && nx_cache_load(cache_path, cache_key, out))
         return 0;
+
+    // libdispatch worker queues on macOS default to 512 KB stacks; Mesa's brw_compile_fs
+    // (run_fs / brw_allocate_registers / gather_inst_dependencies) exceeds 512 KB both
+    // in-process AND in a fork() child that inherits the caller's thread stack.
+    // Hop onto an 8 MiB pthread BEFORE fork() or in-process compilation.
+    constexpr size_t kMinStackBytes = 4u * 1024u * 1024u;
+    constexpr size_t kCompileStackBytes = 8u * 1024u * 1024u;
+    int r = -EFAULT;
+    if (pthread_get_stacksize_np(pthread_self()) < kMinStackBytes) {
+        NxCompileThreadArgs args{stage, dev, nir, out, err, errlen, -EFAULT};
+        pthread_attr_t attr;
+        bool ran = false;
+        if (pthread_attr_init(&attr) == 0) {
+            (void)pthread_attr_setstacksize(&attr, kCompileStackBytes);
+            pthread_t tid;
+            if (pthread_create(&tid, &attr, nx_compile_thread_entry, &args) == 0) {
+                pthread_attr_destroy(&attr);
+                pthread_join(tid, NULL);
+                r = args.ret;
+                ran = true;
+            } else {
+                pthread_attr_destroy(&attr);
+            }
+        }
+        if (!ran)
+            r = nx_compile_body(stage, dev, nir, out, err, errlen);
+    } else {
+        r = nx_compile_body(stage, dev, nir, out, err, errlen);
+    }
+    if (r == 0 && use_cache)
+        nx_cache_store(cache_path, cache_key, out);
+    return r;
+}
+
+static int nx_compile_body(nx_air_stage stage, const nx_devinfo *dev, struct nir_shader *nir,
+                           nx_shader_bin *out, char *err, size_t errlen)
+{
+#else
+extern "C" int nx_compile(nx_air_stage stage, const nx_devinfo *dev, struct nir_shader *nir,
+                          nx_shader_bin *out, char *err, size_t errlen)
+{
+    if (!dev || !nir || !out) {
+        if (err && errlen)
+            snprintf(err, errlen, "nx_compile: bad argument");
+        return -EINVAL;
+    }
+    memset(out, 0, sizeof(*out));
 #endif
     static std::atomic<bool> s_fork_blocked{false};
-    if (getenv("NX_COMPILE_INPROCESS") || s_fork_blocked.load(std::memory_order_relaxed)) {
-        const int r = nx_compile_inprocess(stage, dev, nir, out, err, errlen);
-#ifdef __APPLE__
-        if (r == 0 && use_cache)
-            nx_cache_store(cache_path, cache_key, out);
-#endif
-        return r;
-    }
+    if (getenv("NX_COMPILE_INPROCESS") || s_fork_blocked.load(std::memory_order_relaxed))
+        return nx_compile_inprocess(stage, dev, nir, out, err, errlen);
 
     NxCompileSlot slot;
 
@@ -1497,14 +1559,8 @@ extern "C" int nx_compile(nx_air_stage stage, const nx_devinfo *dev, struct nir_
             }
         }
     }
-    if (fork_failed) {
-        const int r = nx_compile_inprocess(stage, dev, nir, out, err, errlen);
-#ifdef __APPLE__
-        if (r == 0 && use_cache)
-            nx_cache_store(cache_path, cache_key, out);
-#endif
-        return r;
-    }
+    if (fork_failed)
+        return nx_compile_inprocess(stage, dev, nir, out, err, errlen);
     if (pid == 0) {
         close(fds[0]);
         alarm(120);
@@ -1567,10 +1623,6 @@ extern "C" int nx_compile(nx_air_stage stage, const nx_devinfo *dev, struct nir_
     bin.code = code;
     bin.size = (size_t)code_size;
     *out = bin;
-#ifdef __APPLE__
-    if (use_cache)
-        nx_cache_store(cache_path, cache_key, out);
-#endif
     return 0;
 }
 
@@ -1681,4 +1733,17 @@ extern "C" void nx_nir_analyze_fs_tex(struct nir_shader *nir,
     }
     if (out_self_pixel_mask) *out_self_pixel_mask = self_ok & seen;
     if (out_txf_only_mask) *out_txf_only_mask = txf_only & seen;
+}
+
+extern "C" bool nx_compile_cache_dir(char *out, size_t outlen)
+{
+#if defined(__APPLE__)
+    if (!out || outlen == 0 || !nx_cache_enabled())
+        return false;
+    return nx_cache_dir(out, outlen);
+#else
+    (void)out;
+    (void)outlen;
+    return false;
+#endif
 }

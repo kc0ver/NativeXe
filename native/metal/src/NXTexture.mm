@@ -640,10 +640,12 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
     if (nx_texture_depth_format(desc.pixelFormat)) {
         const uint32_t dfmt = nx_texture_cmd_depth_format(desc.pixelFormat);
         size_t depth_size = 0, stencil_size = 0;
-        if (!dfmt || nx_cmd_depth_surface_size_msaa(dev->_devinfo.pci_device, dfmt,
-                                                    (uint32_t)width, (uint32_t)height,
-                                                    (uint32_t)samples,
-                                                    &depth_size, &stencil_size) != 0) {
+        uint32_t depth_pitch = 0, stencil_pitch = 0;
+        if (!dfmt || nx_cmd_depth_layout_msaa(dev->_devinfo.pci_device, dfmt,
+                                              (uint32_t)width, (uint32_t)height,
+                                              (uint32_t)samples,
+                                              &depth_size, &depth_pitch,
+                                              &stencil_size, &stencil_pitch) != 0) {
             nx_log_msg("depth texture %lux%lu format %lu: surface size query failed",
                        (unsigned long)width, (unsigned long)height,
                        (unsigned long)desc.pixelFormat);
@@ -692,11 +694,13 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
             }
         }
         _stencil_bo = stencil_bo;
-        nx_texture_common_init(self, dev, desc, width, height, 0, NULL, depth_bo);
+        _stencilBytesPerRow = stencil_pitch;
+        nx_texture_common_init(self, dev, desc, width, height, depth_pitch, NULL, depth_bo);
+        _tiled = YES;
         if (!depth_bo)
             self->_allocSize = nx_bo_size(stencil_bo);
         _mipmapLevels = 1;
-        _levels[0] = {0, (uint32_t)width, (uint32_t)height, 0};
+        _levels[0] = {0, (uint32_t)width, (uint32_t)height, depth_pitch};
         return self;
     }
 
@@ -1623,6 +1627,7 @@ static nx_bo *nx_shm_alloc_bo(NXDevice *dev, size_t size, bool *reused, char *er
     v->_device = _device;
     v->_bo = _bo;
     v->_stencil_bo = _stencil_bo;
+    v->_stencilBytesPerRow = _stencilBytesPerRow;
     v->_cpu = _cpu;
     v->_surface = _surface ? (IOSurfaceRef)CFRetain(_surface) : NULL;
     v->_surfacePlane = _surfacePlane;
@@ -1737,10 +1742,64 @@ static inline size_t nx_tile4_byte_offset(uint32_t xb, uint32_t y, uint32_t pitc
     return (tile_idx << 12) | in_tile;
 }
 
-void nx_tile4_copy_linear_to_tiled(uint8_t *dstTiled, uint32_t dstPitch,
-                                   const uint8_t *srcLin, uint32_t srcPitch,
-                                   uint32_t dstXByte, uint32_t dstY,
-                                   uint32_t wBytes, uint32_t h)
+static inline void nx_tile4_swizzle_full_tile_l2t(uint8_t *dstTile,
+                                                  const uint8_t *srcTile,
+                                                  uint32_t srcPitch)
+{
+    uint8_t *td = dstTile;
+    for (uint32_t y3 = 0; y3 < 4u; y3++) {
+        for (uint32_t x6 = 0; x6 < 2u; x6++) {
+            for (uint32_t y2 = 0; y2 < 2u; y2++) {
+                const uint32_t baseY = (y3 << 3) | (y2 << 2);
+                const uint32_t baseX = (x6 << 6);
+                for (uint32_t x4 = 0; x4 < 4u; x4++) {
+                    const uint8_t *sr = srcTile + (size_t)baseY * srcPitch + baseX + (x4 << 4);
+                    const __m128i v0 = _mm_loadu_si128((const __m128i *)(sr));
+                    const __m128i v1 = _mm_loadu_si128((const __m128i *)(sr + (size_t)srcPitch));
+                    const __m128i v2 = _mm_loadu_si128((const __m128i *)(sr + (size_t)srcPitch * 2u));
+                    const __m128i v3 = _mm_loadu_si128((const __m128i *)(sr + (size_t)srcPitch * 3u));
+                    _mm_storeu_si128((__m128i *)(td), v0);
+                    _mm_storeu_si128((__m128i *)(td + 16u), v1);
+                    _mm_storeu_si128((__m128i *)(td + 32u), v2);
+                    _mm_storeu_si128((__m128i *)(td + 48u), v3);
+                    td += 64u;
+                }
+            }
+        }
+    }
+}
+
+static inline void nx_tile4_deswizzle_full_tile_t2l(uint8_t *dstTile,
+                                                    uint32_t dstPitch,
+                                                    const uint8_t *srcTile)
+{
+    const uint8_t *ts = srcTile;
+    for (uint32_t y3 = 0; y3 < 4u; y3++) {
+        for (uint32_t x6 = 0; x6 < 2u; x6++) {
+            for (uint32_t y2 = 0; y2 < 2u; y2++) {
+                const uint32_t baseY = (y3 << 3) | (y2 << 2);
+                const uint32_t baseX = (x6 << 6);
+                for (uint32_t x4 = 0; x4 < 4u; x4++) {
+                    uint8_t *dr = dstTile + (size_t)baseY * dstPitch + baseX + (x4 << 4);
+                    const __m128i v0 = _mm_loadu_si128((const __m128i *)(ts));
+                    const __m128i v1 = _mm_loadu_si128((const __m128i *)(ts + 16u));
+                    const __m128i v2 = _mm_loadu_si128((const __m128i *)(ts + 32u));
+                    const __m128i v3 = _mm_loadu_si128((const __m128i *)(ts + 48u));
+                    _mm_storeu_si128((__m128i *)(dr), v0);
+                    _mm_storeu_si128((__m128i *)(dr + (size_t)dstPitch), v1);
+                    _mm_storeu_si128((__m128i *)(dr + (size_t)dstPitch * 2u), v2);
+                    _mm_storeu_si128((__m128i *)(dr + (size_t)dstPitch * 3u), v3);
+                    ts += 64u;
+                }
+            }
+        }
+    }
+}
+
+static void nx_tile4_copy_l2t_scalar(uint8_t *dstTiled, uint32_t dstPitch,
+                                     const uint8_t *srcLin, uint32_t srcPitch,
+                                     uint32_t dstXByte, uint32_t dstY,
+                                     uint32_t wBytes, uint32_t h)
 {
     for (uint32_t row = 0; row < h; row++) {
         const uint8_t *sp = srcLin + (size_t)row * srcPitch;
@@ -1757,10 +1816,10 @@ void nx_tile4_copy_linear_to_tiled(uint8_t *dstTiled, uint32_t dstPitch,
     }
 }
 
-void nx_tile4_copy_tiled_to_linear(uint8_t *dstLin, uint32_t dstPitch,
-                                   const uint8_t *srcTiled, uint32_t srcPitch,
-                                   uint32_t srcXByte, uint32_t srcY,
-                                   uint32_t wBytes, uint32_t h)
+static void nx_tile4_copy_t2l_scalar(uint8_t *dstLin, uint32_t dstPitch,
+                                     const uint8_t *srcTiled, uint32_t srcPitch,
+                                     uint32_t srcXByte, uint32_t srcY,
+                                     uint32_t wBytes, uint32_t h)
 {
     for (uint32_t row = 0; row < h; row++) {
         uint8_t *dp = dstLin + (size_t)row * dstPitch;
@@ -1775,6 +1834,90 @@ void nx_tile4_copy_tiled_to_linear(uint8_t *dstLin, uint32_t dstPitch,
             x += chunk;
         }
     }
+}
+
+void nx_tile4_copy_linear_to_tiled(uint8_t *dstTiled, uint32_t dstPitch,
+                                   const uint8_t *srcLin, uint32_t srcPitch,
+                                   uint32_t dstXByte, uint32_t dstY,
+                                   uint32_t wBytes, uint32_t h)
+{
+    const uint32_t xEnd = dstXByte + wBytes;
+    const uint32_t yEnd = dstY + h;
+    const uint32_t ax0 = (dstXByte + 127u) & ~127u;
+    const uint32_t ax1 = xEnd & ~127u;
+    const uint32_t ay0 = (dstY + 31u) & ~31u;
+    const uint32_t ay1 = yEnd & ~31u;
+    if (ax0 >= ax1 || ay0 >= ay1) {
+        nx_tile4_copy_l2t_scalar(dstTiled, dstPitch, srcLin, srcPitch, dstXByte, dstY, wBytes, h);
+        return;
+    }
+    if (ay0 > dstY)
+        nx_tile4_copy_l2t_scalar(dstTiled, dstPitch, srcLin, srcPitch,
+                                 dstXByte, dstY, wBytes, ay0 - dstY);
+    if (ax0 > dstXByte)
+        nx_tile4_copy_l2t_scalar(dstTiled, dstPitch,
+                                 srcLin + (size_t)(ay0 - dstY) * srcPitch, srcPitch,
+                                 dstXByte, ay0, ax0 - dstXByte, ay1 - ay0);
+    const size_t tilesPerRow = dstPitch >> 7;
+    for (uint32_t ty = ay0; ty < ay1; ty += 32u) {
+        const size_t tileRowBase = (size_t)(ty >> 5) * tilesPerRow;
+        const uint8_t *srcRow = srcLin + (size_t)(ty - dstY) * srcPitch;
+        for (uint32_t tx = ax0; tx < ax1; tx += 128u) {
+            uint8_t *dt = dstTiled + ((tileRowBase + (tx >> 7)) << 12);
+            const uint8_t *st = srcRow + (tx - dstXByte);
+            nx_tile4_swizzle_full_tile_l2t(dt, st, srcPitch);
+        }
+    }
+    if (xEnd > ax1)
+        nx_tile4_copy_l2t_scalar(dstTiled, dstPitch,
+                                 srcLin + (size_t)(ay0 - dstY) * srcPitch + (ax1 - dstXByte), srcPitch,
+                                 ax1, ay0, xEnd - ax1, ay1 - ay0);
+    if (yEnd > ay1)
+        nx_tile4_copy_l2t_scalar(dstTiled, dstPitch,
+                                 srcLin + (size_t)(ay1 - dstY) * srcPitch, srcPitch,
+                                 dstXByte, ay1, wBytes, yEnd - ay1);
+}
+
+void nx_tile4_copy_tiled_to_linear(uint8_t *dstLin, uint32_t dstPitch,
+                                   const uint8_t *srcTiled, uint32_t srcPitch,
+                                   uint32_t srcXByte, uint32_t srcY,
+                                   uint32_t wBytes, uint32_t h)
+{
+    const uint32_t xEnd = srcXByte + wBytes;
+    const uint32_t yEnd = srcY + h;
+    const uint32_t ax0 = (srcXByte + 127u) & ~127u;
+    const uint32_t ax1 = xEnd & ~127u;
+    const uint32_t ay0 = (srcY + 31u) & ~31u;
+    const uint32_t ay1 = yEnd & ~31u;
+    if (ax0 >= ax1 || ay0 >= ay1) {
+        nx_tile4_copy_t2l_scalar(dstLin, dstPitch, srcTiled, srcPitch, srcXByte, srcY, wBytes, h);
+        return;
+    }
+    if (ay0 > srcY)
+        nx_tile4_copy_t2l_scalar(dstLin, dstPitch, srcTiled, srcPitch,
+                                 srcXByte, srcY, wBytes, ay0 - srcY);
+    if (ax0 > srcXByte)
+        nx_tile4_copy_t2l_scalar(dstLin + (size_t)(ay0 - srcY) * dstPitch, dstPitch,
+                                 srcTiled, srcPitch,
+                                 srcXByte, ay0, ax0 - srcXByte, ay1 - ay0);
+    const size_t tilesPerRow = srcPitch >> 7;
+    for (uint32_t ty = ay0; ty < ay1; ty += 32u) {
+        const size_t tileRowBase = (size_t)(ty >> 5) * tilesPerRow;
+        uint8_t *dstRow = dstLin + (size_t)(ty - srcY) * dstPitch;
+        for (uint32_t tx = ax0; tx < ax1; tx += 128u) {
+            const uint8_t *st = srcTiled + ((tileRowBase + (tx >> 7)) << 12);
+            uint8_t *dt = dstRow + (tx - srcXByte);
+            nx_tile4_deswizzle_full_tile_t2l(dt, dstPitch, st);
+        }
+    }
+    if (xEnd > ax1)
+        nx_tile4_copy_t2l_scalar(dstLin + (size_t)(ay0 - srcY) * dstPitch + (ax1 - srcXByte), dstPitch,
+                                 srcTiled, srcPitch,
+                                 ax1, ay0, xEnd - ax1, ay1 - ay0);
+    if (yEnd > ay1)
+        nx_tile4_copy_t2l_scalar(dstLin + (size_t)(ay1 - srcY) * dstPitch, dstPitch,
+                                 srcTiled, srcPitch,
+                                 srcXByte, ay1, wBytes, yEnd - ay1);
 }
 
 - (void)getBytes:(void *)pixelBytes bytesPerRow:(NSUInteger)bytesPerRow

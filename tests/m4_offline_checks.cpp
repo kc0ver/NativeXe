@@ -11,6 +11,8 @@
 #include <string.h>
 
 #include <algorithm>
+#include <atomic>
+#include <thread>
 #include <vector>
 
 struct NxTestGenUserData { int unused; };
@@ -47,9 +49,13 @@ struct CmdWalk {
     uint32_t te = 0;
     uint32_t ds = 0;
     uint32_t streamout = 0;
+    uint32_t streamout_disabled = 0;
     uint32_t gs = 0;
     uint32_t clip = 0;
     uint32_t clip_nonpersp = 0;
+    uint32_t clip_xy_test = 0;
+    uint32_t ps_blend = 0;
+    uint32_t ps_blend_a2c = 0;
     uint32_t sf = 0;
     uint32_t raster = 0;
     uint32_t raster_dw[GFX125_3DSTATE_RASTER_length] = {};
@@ -125,6 +131,7 @@ CmdWalk walk_cmd(const nx_cmd_buf *c, bool expect_blt)
     static const uint32_t h_so = hdr_of(NX_HDR_DW0(GFX125_3DSTATE_STREAMOUT));
     static const uint32_t h_gs = hdr_of(NX_HDR_DW0(GFX125_3DSTATE_GS));
     static const uint32_t h_clip = hdr_of(NX_HDR_DW0(GFX125_3DSTATE_CLIP));
+    static const uint32_t h_ps_blend = hdr_of(NX_HDR_DW0(GFX125_3DSTATE_PS_BLEND));
     static const uint32_t h_sf = hdr_of(NX_HDR_DW0(GFX125_3DSTATE_SF));
     static const uint32_t h_raster = hdr_of(NX_HDR_DW0(GFX125_3DSTATE_RASTER));
     static const uint32_t h_vf = hdr_of(NX_HDR_DW0(GFX125_3DSTATE_VF));
@@ -160,6 +167,17 @@ CmdWalk walk_cmd(const nx_cmd_buf *c, bool expect_blt)
     static const BitLoc pc_untyped = find_pc_bit([](auto &p) { p.UntypedDataPortCacheFlushEnable = true; });
 
     /* Extract exact bit positions via genxml packer (no hand-coded bit positions). */
+    static const struct { uint32_t dw, mask; } so_disable = []() {
+        struct GFX125_3DSTATE_STREAMOUT a = { GFX125_3DSTATE_STREAMOUT_header };
+        struct GFX125_3DSTATE_STREAMOUT b = a;
+        b.RenderingDisable = true;
+        uint32_t da[GFX125_3DSTATE_STREAMOUT_length]{}, db[GFX125_3DSTATE_STREAMOUT_length]{};
+        GFX125_3DSTATE_STREAMOUT_pack(nullptr, da, &a);
+        GFX125_3DSTATE_STREAMOUT_pack(nullptr, db, &b);
+        for (uint32_t k = 0; k < GFX125_3DSTATE_STREAMOUT_length; k++)
+            if (da[k] ^ db[k]) return decltype(so_disable){ k, da[k] ^ db[k] };
+        return decltype(so_disable){ 0u, 0u };
+    }();
     static const struct { uint32_t dw, mask; } clip_np = []() {
         struct GFX125_3DSTATE_CLIP a = { GFX125_3DSTATE_CLIP_header };
         struct GFX125_3DSTATE_CLIP b = a;
@@ -170,6 +188,28 @@ CmdWalk walk_cmd(const nx_cmd_buf *c, bool expect_blt)
         for (uint32_t k = 0; k < GFX125_3DSTATE_CLIP_length; k++)
             if (da[k] ^ db[k]) return decltype(clip_np){ k, da[k] ^ db[k] };
         return decltype(clip_np){ 0u, 0u };
+    }();
+    static const struct { uint32_t dw, mask; } clip_xy = []() {
+        struct GFX125_3DSTATE_CLIP a = { GFX125_3DSTATE_CLIP_header };
+        struct GFX125_3DSTATE_CLIP b = a;
+        b.ViewportXYClipTestEnable = true;
+        uint32_t da[GFX125_3DSTATE_CLIP_length]{}, db[GFX125_3DSTATE_CLIP_length]{};
+        GFX125_3DSTATE_CLIP_pack(nullptr, da, &a);
+        GFX125_3DSTATE_CLIP_pack(nullptr, db, &b);
+        for (uint32_t k = 0; k < GFX125_3DSTATE_CLIP_length; k++)
+            if (da[k] ^ db[k]) return decltype(clip_xy){ k, da[k] ^ db[k] };
+        return decltype(clip_xy){ 0u, 0u };
+    }();
+    static const struct { uint32_t dw, mask; } psb_a2c = []() {
+        struct GFX125_3DSTATE_PS_BLEND a = { GFX125_3DSTATE_PS_BLEND_header };
+        struct GFX125_3DSTATE_PS_BLEND b = a;
+        b.AlphaToCoverageEnable = true;
+        uint32_t da[GFX125_3DSTATE_PS_BLEND_length]{}, db[GFX125_3DSTATE_PS_BLEND_length]{};
+        GFX125_3DSTATE_PS_BLEND_pack(nullptr, da, &a);
+        GFX125_3DSTATE_PS_BLEND_pack(nullptr, db, &b);
+        for (uint32_t k = 0; k < GFX125_3DSTATE_PS_BLEND_length; k++)
+            if (da[k] ^ db[k]) return decltype(psb_a2c){ k, da[k] ^ db[k] };
+        return decltype(psb_a2c){ 0u, 0u };
     }();
     static const uint32_t vf_cut_mask = []() {
         struct GFX125_3DSTATE_VF a = { GFX125_3DSTATE_VF_header };
@@ -213,14 +253,22 @@ CmdWalk walk_cmd(const nx_cmd_buf *c, bool expect_blt)
             w.te++;
         else if (cmd_id == h_ds)
             w.ds++;
-        else if (cmd_id == h_so)
+        else if (cmd_id == h_so) {
             w.streamout++;
-        else if (cmd_id == h_gs)
+            if (so_disable.mask && len > so_disable.dw && (dw[i + so_disable.dw] & so_disable.mask))
+                w.streamout_disabled++;
+        } else if (cmd_id == h_gs)
             w.gs++;
         else if (cmd_id == h_clip) {
             w.clip++;
             if (clip_np.mask && len > clip_np.dw && (dw[i + clip_np.dw] & clip_np.mask))
                 w.clip_nonpersp++;
+            if (clip_xy.mask && len > clip_xy.dw && (dw[i + clip_xy.dw] & clip_xy.mask))
+                w.clip_xy_test++;
+        } else if (cmd_id == h_ps_blend) {
+            w.ps_blend++;
+            if (psb_a2c.mask && len > psb_a2c.dw && (dw[i + psb_a2c.dw] & psb_a2c.mask))
+                w.ps_blend_a2c++;
         } else if (cmd_id == h_sf)
             w.sf++;
         else if (cmd_id == h_raster) {
@@ -401,7 +449,7 @@ void test_render_invariants()
     d.blend1.enabled = 1;
     d.blend1.src_rgb = NX_BLEND_ONE;
     d.blend1.dst_rgb = NX_BLEND_INV_SRC_ALPHA;
-    d.blend1.src_alpha = NX_BLEND_ONE;
+    d.blend1.src_alpha = NX_BLEND_SRC_ALPHA;
     d.blend1.dst_alpha = NX_BLEND_INV_SRC_ALPHA;
     check(nx_cmd_render_draw(cb, &d) == 0, "2-RT MRT draw returns 0");
     const uint32_t *ps_bt = reinterpret_cast<const uint32_t *>(mem.data() + NX_CMD_OFF_BIND_TABLE);
@@ -513,6 +561,34 @@ void test_blt_invariants()
     CmdWalk w = walk_cmd(cb, true);
     check(!w.unknown && w.blt_copy == 1 && w.mi_flush_dw == 1 && w.bb_end == 1,
           "BLT batch emits XY_BLOCK_COPY_BLT + MI_FLUSH_DW + BB_END");
+    {
+        /* Verify GFX125 XY_BLOCK_COPY_BLT HALIGN matches isl_gfx125_choose_image_alignment_el */
+        const uint32_t *dw = nx_cmd_data(cb);
+        check((dw[18] & 3u) == HALIGN_32, "BLT Tile4 32bpp dst uses HALIGN_32");
+        check((dw[21] & 3u) == HALIGN_128, "BLT Linear 32bpp src uses HALIGN_128");
+    }
+    /* Tile4 8bpp (R8Unorm) -> HALIGN_32; Tile4 64bpp (RGBA16F) -> HALIGN_64 */
+    {
+        nx_cmd_reset(cb);
+        nx_cmd_blt_copy_params p8{};
+        p8.src = { 0x100000ull, 2048, 2048, 2048, 0 };
+        p8.dst = { 0x2000000ull, 2048, 2048, 2048, 1 };
+        p8.width = 64; p8.height = 64; p8.bpp = 1;
+        check(nx_cmd_blt_copy(cb, &p8) == 0, "BLT 8bpp Linear->Tile4 succeeds");
+        const uint32_t *dw8 = nx_cmd_data(cb);
+        check((dw8[18] & 3u) == HALIGN_32, "BLT Tile4 8bpp dst uses HALIGN_32");
+        check((dw8[21] & 3u) == HALIGN_128, "BLT Linear 8bpp src uses HALIGN_128");
+
+        nx_cmd_reset(cb);
+        nx_cmd_blt_copy_params p64{};
+        p64.src = { 0x100000ull, 64, 64, 512, 1 };
+        p64.dst = { 0x2000000ull, 64, 64, 512, 1 };
+        p64.width = 64; p64.height = 64; p64.bpp = 8;
+        check(nx_cmd_blt_copy(cb, &p64) == 0, "BLT 64bpp Tile4->Tile4 succeeds");
+        const uint32_t *dw64 = nx_cmd_data(cb);
+        check((dw64[18] & 3u) == HALIGN_64, "BLT Tile4 64bpp dst uses HALIGN_64");
+        check((dw64[21] & 3u) == HALIGN_64, "BLT Tile4 64bpp src uses HALIGN_64");
+    }
 
     /* Rejection tests incl. uint32 overflow */
     p.bpp = 3;
@@ -696,6 +772,8 @@ void test_track3_batch1()
     {
         struct GFX125_3DSTATE_RASTER exp = { GFX125_3DSTATE_RASTER_header };
         exp.ScissorRectangleEnable = true;
+        exp.ViewportZNearClipTestEnable = true;
+        exp.ViewportZFarClipTestEnable = true;
         exp.CullMode = CULLMODE_BACK;
         exp.FrontWinding = CounterClockwise;
         exp.FrontFaceFillMode = FILL_MODE_WIREFRAME;
@@ -727,6 +805,8 @@ void test_track3_batch1()
     {
         struct GFX125_3DSTATE_RASTER exp = { GFX125_3DSTATE_RASTER_header };
         exp.ScissorRectangleEnable = true;
+        exp.ViewportZNearClipTestEnable = true;
+        exp.ViewportZFarClipTestEnable = true;
         exp.CullMode = CULLMODE_BOTH;
         exp.FrontWinding = CounterClockwise;
         exp.FrontFaceFillMode = FILL_MODE_WIREFRAME;
@@ -795,15 +875,439 @@ void test_track3_batch1()
     printf("track3 batch1: ok\n");
 }
 
+void test_track3_batch2()
+{
+    std::vector<uint8_t> mem(2u << 20, 0);
+    nx_cmd_state_mem st{};
+    st.map = mem.data();
+    st.gpu_addr = 0x1000000ull;
+    st.pool_gpu_addr = 0x1000000ull;
+    st.pool_size = 2u << 20;
+    st.pool_offset = 0;
+    st.pci_device = 0x7d51;
+    st.urb_size_kb = 480;
+    st.instr_base = 0x500000ull;
+    st.instr_pages = 2;
+
+    nx_cmd_buf *cb = nx_cmd_create(512);
+    check(cb != nullptr, "T3-B2: nx_cmd_create");
+
+    /* 1) 3DSTATE_PS_BLEND.AlphaToCoverageEnable mirrors BLEND_STATE & CLIP.ViewportXYClipTestEnable tracks fill_lines */
+    nx_cmd_draw_3d d = make_base_draw(&st);
+    d.alpha_to_coverage = 1;
+    d.fill_lines = 1;
+    check(nx_cmd_render_draw(cb, &d) == 0, "T3-B2: a2c+wireframe draw returns 0");
+    CmdWalk w_wf = walk_cmd(cb, false);
+    check(w_wf.ps_blend == 1 && w_wf.ps_blend_a2c == 1,
+          "T3-B2: 3DSTATE_PS_BLEND sets AlphaToCoverageEnable");
+    check(w_wf.clip == 1 && w_wf.clip_xy_test == 0,
+          "T3-B2: 3DSTATE_CLIP disables ViewportXYClipTestEnable in wireframe mode");
+
+    nx_cmd_reset(cb);
+    d.alpha_to_coverage = 0;
+    d.fill_lines = 0;
+    check(nx_cmd_render_draw(cb, &d) == 0, "T3-B2: solid draw returns 0");
+    CmdWalk w_sol = walk_cmd(cb, false);
+    check(w_sol.ps_blend == 1 && w_sol.ps_blend_a2c == 0,
+          "T3-B2: 3DSTATE_PS_BLEND clears AlphaToCoverageEnable");
+    check(w_sol.clip == 1 && w_sol.clip_xy_test == 1,
+          "T3-B2: 3DSTATE_CLIP enables ViewportXYClipTestEnable in solid mode");
+
+    /* 2) SAMPLER_STATE sets U/V/R address filter rounding bits consistently for linear filtering */
+    nx_cmd_reset(cb);
+    d = make_base_draw(&st);
+    d.samplers[0].present = 1;
+    d.samplers[0].normalized = 1;
+    d.samplers[0].min_linear = 1;
+    d.samplers[0].mag_linear = 1;
+    d.samplers[0].max_anisotropy = 1;
+    d.samplers[0].lod_max = 14.0f;
+    check(nx_cmd_render_draw(cb, &d) == 0, "T3-B2: linear sampler draw returns 0");
+    {
+        struct GFX125_SAMPLER_STATE base{}, mod{};
+        mod.UAddressMinFilterRoundingEnable = true;
+        mod.VAddressMinFilterRoundingEnable = true;
+        mod.RAddressMinFilterRoundingEnable = true;
+        mod.UAddressMagFilterRoundingEnable = true;
+        mod.VAddressMagFilterRoundingEnable = true;
+        mod.RAddressMagFilterRoundingEnable = true;
+        uint32_t db[4]{}, dm[4]{};
+        GFX125_SAMPLER_STATE_pack(nullptr, db, &base);
+        GFX125_SAMPLER_STATE_pack(nullptr, dm, &mod);
+        const uint32_t *s0 = reinterpret_cast<const uint32_t *>(mem.data() + NX_CMD_OFF_SAMPLERS);
+        for (int dw = 0; dw < 4; dw++) {
+            const uint32_t m = db[dw] ^ dm[dw];
+            if (m)
+                check((s0[dw] & m) == (dm[dw] & m),
+                      "T3-B2: SAMPLER_STATE sets U/V/R min/mag rounding enables");
+        }
+    }
+
+    /* 3) BLEND_STATE: IndependentAlphaBlendEnable precision & RT1 dual-src guard & MIN/MAX factor clamp */
+    auto blend_hdr_bit = [](auto fn) -> uint32_t {
+        struct GFX125_BLEND_STATE a{}, b{};
+        fn(b);
+        uint32_t da = 0, db = 0;
+        GFX125_BLEND_STATE_pack(nullptr, &da, &a);
+        GFX125_BLEND_STATE_pack(nullptr, &db, &b);
+        return da ^ db;
+    };
+    const uint32_t indep_mask = blend_hdr_bit([](auto &x) { x.IndependentAlphaBlendEnable = true; });
+    auto blend_entry_diff = [](auto fn, uint32_t out_dw[2]) {
+        struct GFX125_BLEND_STATE_ENTRY a{}, b{};
+        fn(b);
+        uint32_t da[2]{}, db[2]{};
+        GFX125_BLEND_STATE_ENTRY_pack(nullptr, da, &a);
+        GFX125_BLEND_STATE_ENTRY_pack(nullptr, db, &b);
+        out_dw[0] = da[0] ^ db[0];
+        out_dw[1] = da[1] ^ db[1];
+    };
+    uint32_t cb_en_m[2]{};
+    blend_entry_diff([](auto &x) { x.ColorBufferBlendEnable = true; }, cb_en_m);
+
+    /* 3a) Identical RGB/Alpha blend equations -> IndependentAlphaBlendEnable == 0 */
+    nx_cmd_reset(cb);
+    d = make_base_draw(&st);
+    d.blend.enabled = 1;
+    d.blend.rgb_op = NX_BLEND_ADD;
+    d.blend.alpha_op = NX_BLEND_ADD;
+    d.blend.src_rgb = d.blend.src_alpha = NX_BLEND_SRC_ALPHA;
+    d.blend.dst_rgb = d.blend.dst_alpha = NX_BLEND_INV_SRC_ALPHA;
+    check(nx_cmd_render_draw(cb, &d) == 0, "T3-B2: unified blend draw returns 0");
+    {
+        const uint32_t hdr = *reinterpret_cast<const uint32_t *>(mem.data() + 0x0080u);
+        check(indep_mask != 0 && (hdr & indep_mask) == 0,
+              "T3-B2: IndependentAlphaBlendEnable=0 when RGB and Alpha equations match");
+    }
+
+    /* 3b) Distinct RGB/Alpha blend equations -> IndependentAlphaBlendEnable == 1 */
+    nx_cmd_reset(cb);
+    d.blend.src_alpha = NX_BLEND_ONE;
+    check(nx_cmd_render_draw(cb, &d) == 0, "T3-B2: independent blend draw returns 0");
+    {
+        const uint32_t hdr = *reinterpret_cast<const uint32_t *>(mem.data() + 0x0080u);
+        check((hdr & indep_mask) == indep_mask,
+              "T3-B2: IndependentAlphaBlendEnable=1 when RGB and Alpha equations differ");
+    }
+
+    /* 3c) RT1 with SRC1 dual-src factor must disable ColorBufferBlendEnable even if ps.dual_src_blend=1 */
+    nx_cmd_reset(cb);
+    d = make_base_draw(&st);
+    d.pipe.ps.color_target_count = 2;
+    d.pipe.ps.dual_src_blend = 1;
+    d.has_rt1 = 1;
+    d.rt1 = d.rt;
+    d.rt1.addr = 0x201000ull;
+    d.blend1.enabled = 1;
+    d.blend1.src_rgb = NX_BLEND_SRC1_COLOR;
+    d.blend1.dst_rgb = NX_BLEND_INV_SRC1_COLOR;
+    d.blend1.src_alpha = NX_BLEND_SRC1_ALPHA;
+    d.blend1.dst_alpha = NX_BLEND_INV_SRC1_ALPHA;
+    check(nx_cmd_render_draw(cb, &d) == 0, "T3-B2: RT1 dual-src guard draw returns 0");
+    {
+        const uint32_t *e1 = reinterpret_cast<const uint32_t *>(
+            mem.data() + 0x0080u + 4u + GFX125_BLEND_STATE_ENTRY_length * 4u);
+        check(((e1[0] & cb_en_m[0]) | (e1[1] & cb_en_m[1])) == 0,
+              "T3-B2: RT1 disables ColorBufferBlendEnable for SRC1 dual-source factors");
+    }
+
+    /* 3d) MIN/MAX forces BOTH Source and Destination factors to BLENDFACTOR_ONE */
+    nx_cmd_reset(cb);
+    d = make_base_draw(&st);
+    d.blend.enabled = 1;
+    d.blend.rgb_op = NX_BLEND_MIN;
+    d.blend.alpha_op = NX_BLEND_MAX;
+    d.blend.src_rgb = NX_BLEND_ZERO;
+    d.blend.dst_rgb = NX_BLEND_ZERO;
+    d.blend.src_alpha = NX_BLEND_ZERO;
+    d.blend.dst_alpha = NX_BLEND_ZERO;
+    check(nx_cmd_render_draw(cb, &d) == 0, "T3-B2: MIN/MAX blend draw returns 0");
+    {
+        struct GFX125_BLEND_STATE_ENTRY exp{};
+        exp.PreBlendColorClampEnable = true;
+        exp.PostBlendColorClampEnable = true;
+        exp.ColorClampRange = COLORCLAMP_RTFORMAT;
+        exp.ColorBufferBlendEnable = true;
+        exp.ColorBlendFunction = BLENDFUNCTION_MIN;
+        exp.AlphaBlendFunction = BLENDFUNCTION_MAX;
+        exp.SourceBlendFactor = BLENDFACTOR_ONE;
+        exp.DestinationBlendFactor = BLENDFACTOR_ONE;
+        exp.SourceAlphaBlendFactor = BLENDFACTOR_ONE;
+        exp.DestinationAlphaBlendFactor = BLENDFACTOR_ONE;
+        uint32_t exp_dw[2]{};
+        GFX125_BLEND_STATE_ENTRY_pack(nullptr, exp_dw, &exp);
+        const uint32_t *e0 = reinterpret_cast<const uint32_t *>(mem.data() + 0x0080u + 4u);
+        check(e0[0] == exp_dw[0] && e0[1] == exp_dw[1],
+              "T3-B2: MIN/MAX clamps both SRC and DST factors to BLENDFACTOR_ONE");
+    }
+
+    nx_cmd_destroy(cb);
+    printf("track3 batch2: ok\n");
+}
+
+void test_track3_batch3()
+{
+    std::vector<uint8_t> mem(2u << 20, 0);
+    nx_cmd_state_mem st{};
+    st.map = mem.data();
+    st.gpu_addr = 0x1000000ull;
+    st.pool_gpu_addr = 0x1000000ull;
+    st.pool_size = 2u << 20;
+    st.pool_offset = 0;
+    st.pci_device = 0x7d51;
+    st.urb_size_kb = 480;
+    st.instr_base = 0x500000ull;
+    st.instr_pages = 2;
+
+    nx_cmd_buf *cb = nx_cmd_create(512);
+    check(cb != nullptr, "T3-B3: nx_cmd_create");
+
+    /* 1) Depth bias + DepthClipModeClamp */
+    nx_cmd_draw_3d d = make_base_draw(&st);
+    d.depth_clip_disable = 1;
+    d.depth_bias_enable = 1;
+    d.depth_bias = 2.0f;
+    d.depth_bias_slope = 1.5f;
+    d.depth_bias_clamp = 0.25f;
+    check(nx_cmd_render_draw(cb, &d) == 0, "T3-B3: depth bias+clamp draw returns 0");
+    CmdWalk w_db = walk_cmd(cb, false);
+    {
+        struct GFX125_3DSTATE_RASTER exp = { GFX125_3DSTATE_RASTER_header };
+        exp.ScissorRectangleEnable = true;
+        exp.ViewportZNearClipTestEnable = false;
+        exp.ViewportZFarClipTestEnable = false;
+        exp.CullMode = CULLMODE_NONE;
+        exp.GlobalDepthOffsetEnableSolid = true;
+        exp.GlobalDepthOffsetEnableWireframe = true;
+        exp.GlobalDepthOffsetEnablePoint = true;
+        exp.GlobalDepthOffsetConstant = 2.0f;
+        exp.GlobalDepthOffsetScale = 1.5f;
+        exp.GlobalDepthOffsetClamp = 0.25f;
+        uint32_t exp_dw[GFX125_3DSTATE_RASTER_length]{};
+        GFX125_3DSTATE_RASTER_pack(nullptr, exp_dw, &exp);
+        check(memcmp(w_db.raster_dw, exp_dw, sizeof(exp_dw)) == 0,
+              "T3-B3: 3DSTATE_RASTER matches depth bias + DepthClipModeClamp");
+    }
+
+    /* 2) rasterization_disabled -> 3DSTATE_STREAMOUT.RenderingDisable (with FORCE_STREAMOUT mid-batch) */
+    nx_cmd_reset(cb);
+    d = make_base_draw(&st);
+    d.rasterization_disabled = 1;
+    d.batch_flags = NX_CMD_DRAW_NO_PIPELINE_SELECT | NX_CMD_DRAW_FORCE_STREAMOUT;
+    check(nx_cmd_render_draw(cb, &d) == 0, "T3-B3: force streamout disabled draw returns 0");
+    CmdWalk w_so1 = walk_cmd(cb, false);
+    check(w_so1.streamout == 1 && w_so1.streamout_disabled == 1,
+          "T3-B3: FORCE_STREAMOUT emits 3DSTATE_STREAMOUT with RenderingDisable=1");
+
+    nx_cmd_reset(cb);
+    d.rasterization_disabled = 0;
+    check(nx_cmd_render_draw(cb, &d) == 0, "T3-B3: force streamout re-enable draw returns 0");
+    CmdWalk w_so0 = walk_cmd(cb, false);
+    check(w_so0.streamout == 1 && w_so0.streamout_disabled == 0,
+          "T3-B3: FORCE_STREAMOUT resets 3DSTATE_STREAMOUT RenderingDisable=0");
+
+    nx_cmd_destroy(cb);
+    printf("track3 batch3: ok\n");
+}
+
+void test_track3_batch4()
+{
+    /* 1) nx_cmd_depth_layout_msaa returns non-zero size & pitch for 1x and 4x MSAA D/S formats */
+    const uint32_t dfmts[] = {
+        NX_CMD_DS_DEPTH32_FLOAT,
+        NX_CMD_DS_DEPTH16_UNORM,
+        NX_CMD_DS_STENCIL8,
+        NX_CMD_DS_DEPTH32_FLOAT_STENCIL8,
+        NX_CMD_DS_DEPTH24_UNORM_STENCIL8,
+    };
+    for (uint32_t fmt : dfmts) {
+        for (uint32_t samples : {1u, 4u}) {
+            size_t dsz = 0, ssz = 0;
+            uint32_t dp = 0, sp = 0;
+            check(nx_cmd_depth_layout_msaa(0x7d51, fmt, 64, 64, samples,
+                                           &dsz, &dp, &ssz, &sp) == 0,
+                  "T3-B4: nx_cmd_depth_layout_msaa succeeds");
+            const bool want_d = (fmt != NX_CMD_DS_STENCIL8);
+            const bool want_s = (fmt == NX_CMD_DS_STENCIL8 ||
+                                 fmt == NX_CMD_DS_DEPTH32_FLOAT_STENCIL8 ||
+                                 fmt == NX_CMD_DS_DEPTH24_UNORM_STENCIL8);
+            check((dsz > 0 && dp > 0) == want_d, "T3-B4: depth size/pitch matches format");
+            check((ssz > 0 && sp > 0) == want_s, "T3-B4: stencil size/pitch matches format");
+        }
+    }
+
+    std::vector<uint8_t> mem(2u << 20, 0);
+    nx_cmd_state_mem st{};
+    st.map = mem.data();
+    st.gpu_addr = 0x1000000ull;
+    st.pool_gpu_addr = 0x1000000ull;
+    st.pool_size = 2u << 20;
+    st.pool_offset = 0;
+    st.pci_device = 0x7d51;
+    st.urb_size_kb = 480;
+    st.instr_base = 0x500000ull;
+    st.instr_pages = 2;
+
+    nx_cmd_buf *cb = nx_cmd_create(512);
+    check(cb != nullptr, "T3-B4: nx_cmd_create");
+
+    /* 2) R24_UNORM_X8 must be rejected as a color render target */
+    nx_cmd_draw_3d d = make_base_draw(&st);
+    d.rt.format = NX_CMD_FMT_R24_UNORM_X8;
+    check(nx_cmd_render_draw(cb, &d) != 0, "T3-B4: R24_UNORM_X8 rejected as color RT");
+
+    /* 3) Shadow sampling: Tile4 D24S8 depth plane (R24_UNORM_X8) + ShadowFunction */
+    size_t dsz1 = 0, ssz1 = 0;
+    uint32_t dp1 = 0, sp1 = 0;
+    check(nx_cmd_depth_layout_msaa(0x7d51, NX_CMD_DS_DEPTH24_UNORM_STENCIL8, 64, 64, 1,
+                                   &dsz1, &dp1, &ssz1, &sp1) == 0,
+          "T3-B4: 1x D24S8 layout");
+    nx_cmd_reset(cb);
+    d = make_base_draw(&st);
+    d.sampled_textures[0].addr = 0x500000ull;
+    d.sampled_textures[0].width = 64;
+    d.sampled_textures[0].height = 64;
+    d.sampled_textures[0].pitch = dp1;
+    d.sampled_textures[0].format = NX_CMD_FMT_R24_UNORM_X8;
+    d.sampled_textures[0].levels = 1;
+    d.sampled_textures[0].tiled = 1;
+    d.sampled_textures[0].samples = 1;
+    d.sampled_textures[0].is_depth = 1;
+    d.texture_bti[0] = 2;
+    d.samplers[0].present = 1;
+    d.samplers[0].normalized = 1;
+    d.samplers[0].max_anisotropy = 1;
+    d.samplers[0].lod_max = 14.0f;
+    d.samplers[0].compare_func = NX_CMP_LEQUAL;
+    check(nx_cmd_render_draw(cb, &d) == 0,
+          "T3-B4: shadow draw sampling Tile4 R24_UNORM_X8 succeeds");
+    {
+        struct GFX125_SAMPLER_STATE base{}, mod{};
+        base.ShadowFunction = PREFILTEROP_ALWAYS;
+        mod.ShadowFunction = PREFILTEROP_LESS; /* inverted+negated for LEQUAL */
+        uint32_t db[4]{}, dm[4]{};
+        GFX125_SAMPLER_STATE_pack(nullptr, db, &base);
+        GFX125_SAMPLER_STATE_pack(nullptr, dm, &mod);
+        const uint32_t *s0 = reinterpret_cast<const uint32_t *>(mem.data() + NX_CMD_OFF_SAMPLERS);
+        for (int dw = 0; dw < 4; dw++) {
+            const uint32_t m = db[dw] ^ dm[dw];
+            if (m)
+                check((s0[dw] & m) == (dm[dw] & m),
+                      "T3-B4: SAMPLER_STATE.ShadowFunction matches PREFILTEROP_LESS for LEQUAL");
+        }
+    }
+
+    /* 4) Combined 4x MSAA D32FS8 resolve draw: sample Tile64 depth + stencil, write computed D/S */
+    size_t dsz4 = 0, ssz4 = 0;
+    uint32_t dp4 = 0, sp4 = 0;
+    check(nx_cmd_depth_layout_msaa(0x7d51, NX_CMD_DS_DEPTH32_FLOAT_STENCIL8, 64, 64, 4,
+                                   &dsz4, &dp4, &ssz4, &sp4) == 0,
+          "T3-B4: 4x D32FS8 layout");
+    size_t dsz1f = 0, ssz1f = 0;
+    uint32_t dp1f = 0, sp1f = 0;
+    check(nx_cmd_depth_layout_msaa(0x7d51, NX_CMD_DS_DEPTH32_FLOAT_STENCIL8, 64, 64, 1,
+                                   &dsz1f, &dp1f, &ssz1f, &sp1f) == 0,
+          "T3-B4: 1x D32FS8 layout");
+    nx_cmd_reset(cb);
+    d = make_base_draw(&st);
+    d.rt.width = 64;
+    d.rt.height = 64;
+    d.rt.pitch = 256;
+    d.width = 64;
+    d.height = 64;
+    d.blend.disable_mask = 0xf;
+    d.pipe.ps.computed_depth_mode = 1;
+    d.pipe.ps.computed_stencil = 1;
+    d.ds.format = NX_CMD_DS_DEPTH32_FLOAT_STENCIL8;
+    d.ds.has_depth = 1;
+    d.ds.has_stencil = 1;
+    d.ds.depth_addr = 0x600000ull;
+    d.ds.stencil_addr = 0x700000ull;
+    d.ds.width = 64;
+    d.ds.height = 64;
+    d.ds.samples = 1;
+    d.ds.depth_test = 1;
+    d.ds.depth_write = 1;
+    d.ds.depth_compare = NX_CMP_ALWAYS;
+    d.ds.stencil_test = 1;
+    d.ds.stencil_write = 1;
+    d.ds.front = { NX_CMP_ALWAYS, NX_STENCIL_KEEP, NX_STENCIL_KEEP, NX_STENCIL_REPLACE, 0xff, 0xff };
+    d.ds.back = d.ds.front;
+    d.sampled_textures[0].addr = 0x800000ull;
+    d.sampled_textures[0].width = 64;
+    d.sampled_textures[0].height = 64;
+    d.sampled_textures[0].pitch = dp4;
+    d.sampled_textures[0].format = NX_CMD_TEX_R32F;
+    d.sampled_textures[0].levels = 1;
+    d.sampled_textures[0].tiled = 1;
+    d.sampled_textures[0].samples = 4;
+    d.sampled_textures[0].is_depth = 1;
+    d.texture_bti[0] = 2;
+    d.sampled_textures[1].addr = 0x900000ull;
+    d.sampled_textures[1].width = 64;
+    d.sampled_textures[1].height = 64;
+    d.sampled_textures[1].pitch = sp4;
+    d.sampled_textures[1].format = NX_CMD_FMT_R8_UINT;
+    d.sampled_textures[1].levels = 1;
+    d.sampled_textures[1].tiled = 1;
+    d.sampled_textures[1].samples = 4;
+    d.sampled_textures[1].is_stencil = 1;
+    d.texture_bti[1] = 3;
+    check(nx_cmd_render_draw(cb, &d) == 0,
+          "T3-B4: combined 4x MSAA D32FS8 resolve draw succeeds");
+
+    nx_cmd_destroy(cb);
+    printf("track3 batch4: ok\n");
+}
+
 } // namespace
+
+void test_render_dev_thread_safety()
+{
+    constexpr int kThreads = 16;
+    std::atomic<int> ready{0};
+    std::atomic<bool> go{false};
+    std::atomic<int> failures{0};
+    std::vector<std::thread> workers;
+    workers.reserve(kThreads);
+    for (int i = 0; i < kThreads; i++) {
+        workers.emplace_back([&]() {
+            ready.fetch_add(1, std::memory_order_release);
+            while (!go.load(std::memory_order_acquire))
+                std::this_thread::yield();
+            for (int iter = 0; iter < 50; iter++) {
+                size_t sz = 0, dsz = 0, ssz = 0;
+                uint32_t pitch = 0, dp = 0, sp = 0;
+                if (nx_cmd_tile4_layout(0x7d51, NX_CMD_RT_BGRA8, 128, 128, &sz, &pitch) != 0 ||
+                    sz == 0 || pitch == 0)
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                if (nx_cmd_depth_layout_msaa(0x7d51, NX_CMD_DS_DEPTH24_UNORM_STENCIL8,
+                                             64, 64, 4, &dsz, &dp, &ssz, &sp) != 0 ||
+                    dsz == 0 || dp == 0 || ssz == 0 || sp == 0)
+                    failures.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    while (ready.load(std::memory_order_acquire) < kThreads)
+        std::this_thread::yield();
+    go.store(true, std::memory_order_release);
+    for (auto &t : workers)
+        t.join();
+    check(failures.load() == 0, "nx_render_dev concurrent cold-start layout queries");
+    printf("render_dev thread safety: ok\n");
+}
 
 int main()
 {
+    test_render_dev_thread_safety();
     test_render_invariants();
     test_blt_invariants();
     test_compute_invariants();
     test_dirty_runs();
     test_track3_batch1();
+    test_track3_batch2();
+    test_track3_batch3();
+    test_track3_batch4();
     if (g_fails) {
         fprintf(stderr, "m4_offline_checks: %d FAILURE(S)\n", g_fails);
         return 1;

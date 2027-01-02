@@ -127,11 +127,101 @@
       2. 已排除 8-RT / `SURFTYPE_NULL`（裁剪至 1-RT 后仍复现）、已排除 `Wa_14016712196` / `Wa_1606932921` / `Wa_14024015672` / SBA IC 失效 / `FlushLLC` 缺失；
       3. 开启 `/Library/XeGfx/nobatchopt`（`bf=0x0`，每笔 draw 全量发射状态 + 全量 stalling `PIPE_CONTROL`）后仍复现，且进度标记证实挂死可发生在**批中私有 Tile4 FBO 绘制（如 `draw[7]` 模糊 pass）**，也可发生在末尾 Linear IOSurface `texturedVertex2D/texturedFragment2DFloat` 绘制——排除了批内状态跳过优化与单一 `texturedVertex2D` / `IOSurface` 路径；
       4. 后续需转向底层排查：跨进程 `WindowServer` / `java` 并发争抢单 `RCS0` 时的硬件抢占/上下文切换、内核 `XeGfx.kext` GuC 提交/中断/SLPC 或 GT/Engine 级 ARL-H 硬件规避项（以及 `m3_depth_stencil` 子项 7 偶发编译子进程 `SIGBUS`）。
-  - [ ] **Safari**：右上液态玻璃工具栏下载按钮与闪烁问题虽然现象消失，但实际**回退到了软件渲染**（需排查为何未走硬件加速并恢复 NativeXe 硬件渲染且保持画面正常）；
-  - [ ] **终端（Terminal）与系统信息（System Information）**：原有渲染/显示 bug 仍存在；
+  - [ ] **Safari**：右上液态玻璃工具栏下载按钮与闪烁问题虽然现象消失，但实际**回退到了软件渲染**（2027-01-02 已实锤根因：见 §7.1，卡在 WebKit 沙盒 `file-map-executable` 路径白名单，非驱动代码或签名问题）；
+  - [ ] **终端（Terminal）与系统信息（System Information）**（含 OpenCore Configurator）：原有渲染/显示 bug 仍存在，且打开后冷启动卡 3.9–9.1 s（2027-01-02 已实测记录：见 §7.1）；
   - [ ] **Microsoft Edge**：已支持 GPU 渲染，但**性能仍待优化**（打开 B站、Apple 官网流畅，但登录态 `gemini.google.com` 仍会卡顿/卡死，待排查密集 `EXECBUFFER2` 与单 render 环抢占）；
-  - [ ] **Trae 客户端**：开启 GPU 渲染后打开界面**无文字**；
-  - [ ] **反重力（Antigravity）GPU 加速**：打开反重力 App 时，`Antigravity Helper` 未使用 GPU 加速（待排查原因）；
+  - [ ] **Trae 客户端**：开启 GPU 渲染后打开界面**无文字**（2027-01-02 已实测排除沙盒与 `shmSurfCache`，定位到 `2048×2048 R8Unorm Tile4` 字形图集路径：见 §7.1）；
+  - [x] **反重力（Antigravity）GPU 加速**（2027-01-02 实锤已启用，此前误判）：`ioreg -r -c NMXAccel -l` 确认 `pid 2695, Antigravity Help`（`--type=gpu-process`）已建立多个 `NMXAccel` 内核连接、`lsof` 确认已映射 `NXMTLDriver` 并打开 6.4 MB `libraries.data`、`/usr/bin/log` 有 `Metal Compiling Shader` 活动；此前误判是因为该进程未输出 `Df` 级 `os_log`（连 `CoreFoundation`/`TCC` 也仅剩 `A` Activity 事件）；
   - [ ] **反重力（Antigravity）等应用三色按钮**：窗口左上角三色按钮点击缩小后消失、部分窗口圆点内缺 `×`/`-`/`⤢` 符号；
-  - [ ] **Dock 右键菜单**：偶发性背景透明无高斯模糊。
+  - [ ] **Dock 右键菜单**：偶发性背景透明无高斯模糊；
+  - [ ] **App 面板（Spotlight + IconServices）**：弹出时图标不干脆、每次重启后第一次打开特别卡（2027-01-02 已抓取现场日志并修复 `Spotlight` 并发 `SIGFPE` 竞态：见 §7.1）。
 - **无关外部问题备忘**：`WeType`（微信输入法）闪退为 TFLite `ruy::CpuInfo::Initialize()` 在 Arrow Lake 上的 `SIGSEGV`，与 NativeXe 无关。
+
+### 7.1 主线 3 排查补记（2027-01-02 真机实测）
+- **驱动更新与离线验证（后续已于 §7.2 升级至 `5503e97a` / `XeGfx B274F89D` 并重启验证）**：
+  - 补齐 `docs/native/track3-spec-audit.md` 最后两项：`tex->is_shadow`（放行 `nx_compile.cpp`、`nx_inline_sampler()` 按 `air_to_nir_cabi.h` 映射 `compare_func`、新增 `NX_CMD_FMT_R24_UNORM_X8` 与 `nx_cmd_depth_layout_msaa()`）与 Depth/Stencil MSAA Resolve（`setDepthResolveTexture:` / `setStencilResolveTexture:`、`renderPassDescriptor` D/S resolve 与 `nx_depthStencilResolvePipelineWithSampleCount:`）；`out/m4_offline_checks` `track3 batch1~4` 全绿，已安装 `64d502cdc7eb04fc31db15f1ed53ccebcd9cd97e3c4792eb6bef22a810b84249`（备份 `/Library/XeGfx/backup-m1-plugin-20270102-174825`）并重启验证 `WindowServer` 正常出帧、无 `pso-fail`/D-S/shadow 报错（尚待针对性真机阴影/resolve 用例验证）。
+  - **修复 `nx_render_dev()` 无锁竞态崩溃**：重启瞬间 `Spotlight` 触发 `EXC_ARITHMETIC`（`SIGFPE`，`~/Library/Logs/DiagnosticReports/Spotlight-2027-01-02-175330.ips`），栈在 `nx_cmd_tile4_layout` → `intel_get_device_info_from_pci_id` → `intel_device_info_update_pixel_pipes +104`；根因是 `native/xe-cmd/src/nx_state_render.cpp` `nx_render_dev()` 对静态 `cache` 无锁 `memset` 清零。已核查 `nx_state_compute.cpp` / `nx_state_blt.cpp` / `nx_compile.cpp` 与 Mesa `intel_device_info.c` 无同类可变静态缓存，将 `nx_render_dev()` 改为 `std::atomic<const NxRenderDev *>`（acquire/release 快路径）+ `std::mutex` 堆分配条目，`m4_offline_checks` 新增 16 线程冷启动并发用例并连跑 20/20 PASS；先安装 `be71eafd2d28e65d384ceb9d2466030eecc7a19b3e23696026e175b6eb804afb`（备份 `/Library/XeGfx/backup-m1-plugin-20270102-180446`），随后又叠加 `XY_BLOCK_COPY_BLT` `HALIGN` 修复并安装 `e45539207ea17f9c1fb01092ee75563b19fc44851c0bc013625621cf0612ebde`（备份 `/Library/XeGfx/backup-m1-plugin-20270102-185952`），待下次重启对 `WindowServer` 及全进程生效。
+- **Safari `WebKit.GPU` / `WebContent` 无法走 GPU（已定性：系统沙盒路径白名单）**：
+  - Safari 主进程（PID `4504`）正常加载 `NXMTLDriver`（`allow-listed: device for Safari`、`shm-zero-promote`）；
+  - 但 `com.apple.WebKit.GPU`（PID `4516`、`2832`）和 `com.apple.WebKit.WebContent`（PID `4563`）均被内核拦截：`Sandbox: deny(1) file-map-executable /Library/GPUBundles/NXMTLDriver.bundle/Contents/MacOS/NXMTLDriver`；
+  - 核查 `com.apple.WebKit.GPUProcess.sb:211-215,348` 与 `com.apple.WebProcess.x86.sb:620-621`：`IOAccelerator` 的 `iokit-open-user-client` 已放行，但对 `/Library/GPUBundles` **仅授予 `file-read*`，未授予 `file-map-executable`**（后者仅放行 `/System/Library/Components`、`/System/Library/CoreServices`、`/System/Library/Extensions`、`/System/Library/Video/Plug-Ins`）。非签名问题，属部署路径与系统沙盒边界限制。
+  - 注：启动日志另见 `talagentd` `deny(1) file-read-data /Library/GPUBundles/NXMTLDriver.bundle` 及 `mediaanalysisd` `TARR_image_scale_bias (compute) unsupported image op`、`SecurityAgent` `no default.metallib`（均与 Safari 网页渲染独立）。
+- **Trae 无文字（Electron 39.2.7 / Skia）**：
+  - `Trae CN Helper (GPU)`（PID `9833`）正常跑在 `NXMTLDriver` 上，**零沙盒拒绝、零 `pso-fail`、零编译失败、零 `replaceRegion dropped`**（与 Safari 不是同一机制）；
+  - 日志特征：`tex-stat: 2048x2048 fmt=10 (R8Unorm) storage=1 usage=0x7 mip=1 tiled=1`，以及 `ps=main0`、`cfmt=80 (BGRA8Unorm)` 采样 `t0=10` 配合 `bl=1 rgb=1,5 a=1,5`（`ONE / ONE_MINUS_SRC_ALPHA`），并存在 `cfmt=10 rt_t=1 t0=10` 渲染路径。
+  - 热开关 `/Library/XeGfx/noshmstage` 对照测试无变化（已移除），排除 `shmSurfCache` WB staging；
+  - 热开关 `/Library/XeGfx/notile4` 对照测试（重开 Trae PID `15041`，日志确认 `2048x2048 fmt=10 ... tiled=0`）仍无文字与单色图标（已移除），排除 `Tile4` 布局本身；
+  - 截图证实矩形、圆角边框、彩色头像、绿/蓝圆点、加载圈均正常，缺失的是全部文字和单色图标；
+  - 新增真机探针 `tests/m4_r8_glyph_probe.m`（Arc 130T 实测 **PASS, fails=0**）：`R8Unorm` `Tile4` 与 `Linear` 的 `replaceRegion`（`diff=0/4096`）、`XY_BLOCK_COPY_BLT`（`diff=0/4096`）、`BGRA8Unorm`（`ONE/INV_SRC_ALPHA`）采样混合及直接渲染到 `R8Unorm` 再采样全部正常；
+  - 修复 `native/xe-cmd/src/nx_state_blt.cpp` 硬编码 `HALIGN_16`（对齐 Mesa `isl_gfx12.c` `isl_gfx125_choose_image_alignment_el()`：`Linear→HALIGN_128`、`Tile4 8/16/32bpp→HALIGN_32`、`Tile4 64/128bpp→HALIGN_64`），`m4_offline_checks` 新增 8/32/64bpp 断言全绿并安装 `e4553920...`；重开 Trae 仍无文字，排除 BLT `HALIGN` 导致缺字（该规格修复保留）。
+  - 对比同为 Electron/Chromium 的 **Antigravity**（`pid 2695, Antigravity Help` 已持有 `NMXAccel` 连接且文字正常）与 **Edge**（文字正常），后续应排查 Trae `main0` 实际特性差异（如非对齐子矩形拷贝、`UShort2`/instanced 顶点属性、inline/非归一化 sampler 等）。
+- **终端（Terminal）、系统信息（System Information）、OpenCore Configurator（OCC）**：
+  - 三个进程（PID `11355`、`11291`、`11442`）均正常加载 `NXMTLDriver`，零沙盒拒绝、零 `pso-fail`/报错；
+  - 启动卡顿时间戳实测（首帧 `pipe-stat` 延迟）：`System Information` **6.9 s**（`18:36:20.515 -> 18:36:27.406`，后续新 shader 至 `18:36:35.481`）、`Terminal` **3.9 s**（`18:36:41.042 -> 18:36:44.938`）、`OCC` **9.1 s**（`18:37:05.757 -> 18:37:14.901`，且出现 7 次 `slow-eb: 21–79 ms`）；
+  - 渲染特征与 Trae 上层不同：三者均走 macOS 26 原生 `cfmt=115 (RGBA16Float)` + `ps=buffer_image_blit_frag_lph`（`bl=1 rgb=1,5 a=1,5`）与 `ps=fixed_frag_lph_cpf spec=Xghc`（`System Info`/`OCC` 另命中 `ps=image_rect_blit_frag_lph` + `512×512 fmt=70 RGBA8Unorm linear`；`System Info` 命中 `cfmt=10 R8Unorm`；`OCC` 命中 `t3=30 RG8Unorm`）。是否与 Trae 在底层窄格式/混合上同源尚未定性；`/Library/XeGfx/noshmstage` 对照同样无变化（已移除）。
+- **App 面板（`18:42:30–18:42:32` 现场抓包）**：
+  - **每次弹出不干脆（`WindowServer[1722]`）**：由静默 `Tile4 px=0.5–0.7M, batch avg=1.7–2.0 ms, max=7–14 ms` 飙升至 `wait-top avg_wait=13.6 ms, Tile4 px=158.9M`（200 倍+）、`batch-stat d=49.7, bo=50.5, avg=13.0 ms (q=6.56 ms, exec=2.36 ms, wait=4.11 ms), max=146 / 210 ms`（`slow-eb: 20 ms, n_bos=112, batch=67 KB`），吻合全屏多层毛玻璃（Linear 扫描面 + 无 CCS 压缩）带宽/单环排队瓶颈。
+  - **重启后首次特别卡**：`iconservicesagent[1874]` 进程内 `stage-cache-stat: hits=1544 misses=256 entries=256`，`Spotlight[2072]` `hits=331 misses=69 entries=69`（虽磁盘缓存 `$DARWIN_USER_CACHE_DIR/org.nativexe.sc` 已有 2,337 个 `.bin` 可跳过 `NIR->Xe`，但每新进程首次仍需重走 `AIR->NIR` 前端与磁盘读取；另 `Spotlight` 在 `18:42:31` 触发 `TARR_vimage2espresso (compute) unsupported image op`）。
+
+### 7.2 性能评测机制与 6 项性能优化（2027-01-02 收工，已装机重启验证）
+- **当前运行版本**：`NXMTLDriver.bundle` SHA-256 `5503e97abea844b65cd03acc2f008ec3502883cda913b9a1832b332611c9334f`、`XeGfx.kext` UUID `B274F89D-F40A-332E-8B92-315FB9ACF7C6`（AuxKC `9768EC29-08DE-3AEE-C802-52B98F6397FB`）。
+- **新增评测机制**：
+  - `tests/m4_perf.m` + `tests/build_perf.sh`：15 项 GPU 微基准与 JSON `--compare` 回归（基线与复测见 `docs/native/perf/`）；
+  - `tools/nx/perf-report.py`：聚合 `sysctl`（`zcflip`/`fail`/`late`/`drop`）、`NMXAccel`、`WindowServer` CPU/RSS 及 `/usr/bin/log` 遥测（默认排除 `Trae CN Helper (GPU)`）。
+- **已验证优化收益**：
+  1. **渲染槽位按需复用**（`NXRender.mm` `nx_render_batch_begin()`）：优先复用已分配且空闲的槽位，避免轻/同步进程强制冷分配 16 × 4 MiB WC `_renderStateBO`；`submit_empty_rt` p50 **`27,193 µs` → `149–294 µs`（-99%）**。
+  2. **Tile4 块序 SSE 流式打包**（`NXTexture.mm`）：按 Tile4 精确内存顺序 + `_mm_loadu_si128`/`_mm_storeu_si128` 消除 WC 缓冲随机 16B `memcpy`；`upload_2880x1800_t4` p50 **`20,867 µs (0.99 GB/s)` → `1,007–1,769 µs (11.7–20.6 GB/s)`（12–21×）**、`r8_512_upload_and_blend` **`713.5 µs` → `331.8 µs`**。
+  3. **`NXLibrary._dataHash` 单次映射哈希 + `NSDataReadingMappedIfSafe`**（`NXMetal.h` / `NXDevice.mm`）：消除对 153 MB `QuartzCore/default.metallib` 逐函数重复堆拷贝与 SHA-256（`hash16_qc_fns` **`10.2–12.3 s` → `0.1 ms`**，`load_lib` 约 **2×** 加速并节省跨进程 153 MB 堆副本）。
+  4. **L1.5 跨进程阶段磁盘缓存 `NXST-v1`**（`nx_compile.h` / `nx_compile.cpp` / `NXRender.mm`）：复用 `nx_compile_cache_dir()` 存 `<dir>/stage/*.nxs`（1.5–1.8 KB/个），跳过冷进程 `AIR->NIR` + `nir_serialize` + `fork()`；重启真机命中 **`Spotlight 69/69 (100%)`**、**`WindowServer 130/131 (99.2%)`**、**`iconservicesagent 216/253 (85.4%)`**。
+  5. **`XeGfx.kext` `xg_vm_alloc_obj()` 批量分块分配**（`shim/src/fbsd/xg_vm.c`）：`OBJT_SWAP` 每次最多一次申请 `64` 页（256 KiB，退避 `16` → `max_chunk` → `1` 页），避免每 4 KiB 页建独立 `IOBufferMemoryDescriptor`；`fresh_4mb_tex` 首次 `EXECBUFFER2` **`12.2–20.4 ms` → `3.0–7.7 ms`（快 3.3×）**，`iconservicesagent` `slow-eb` **`17 → 2`（-88%）**、`Spotlight` `slow-eb` **`5 → 1`（-80%）**、`debug.xegfx_spin max_us` **`811 → 360 µs`**、`debug.xegfx_mem misses` **`81,876 → 22,328`**。
+  6. **`nx_addDraw` 高水位 + `memcpy` 扩容 + 7 处 256 槽循环收紧 + `NX_CMD_DRAW_REUSE_STATE_SCISSOR`**（`NXMetal.h` / `NXRender.mm` / `nx_cmd.h` / `nx_state_render.cpp`）：192-draw `api_enc` **`1,419 → 335 µs`（4.2×）**、257-draw 批命令流 **`28,486 DW (114 KB)` → `4,976 DW (19.4 KB)`（-82.5%）**、WC 状态写入 **`2,048 KiB → 10 KiB`（-99.5%）**、`draw_batch_256` **`11,637 µs (22.0 k/s)` → `5,494 µs (46.6 k/s)`**；真机控制中心/面板动画稳态 `enc=0.48–0.72 ms`、`exec=0.20–0.33 ms`、`batch max=16.7–19.6 ms`（原 `121–176 ms`），剩余 `93%` 为纯 GPU 像素/barrier 执行（`wait=4.1–4.3 ms`、`q=4.2–4.8 ms`、`dir=9.0`）。
+- **内核只读审计遗留项（挂账至后续批次，本轮未改）**：
+  - `xg_vm_alloc_obj()` 3 处边界加固（`pindex + 1` 回绕、`max_chunk >= 4 && max_chunk < 16`、`VM_ALLOC_WAITFAIL` 解锁休眠）；
+  - P0：`xg_vm.c` `xg_vm_phys_to_kva()`/`pmap_page_set_memattr()` NULL 与引用计数、`vm_fault_quick_hold_pages()` 无锁 `r->kind`；`linux_idr.c` `sched_pin()` 区间内持 `MTX_DEF`；`XeGfxAGDC/nvrm-agdc.cpp` `gAgdcFB[]` 无锁双释放；`XeGfxIntelFB/intelfb.cpp` `getDDCBlock()` `(int)(block*128)` 回绕与 `thread_call_cancel()` 未 wait；
+  - P1：`nvrm-accel.cpp` `'XGDR'` sel 3 `-1` 校验、`gZcLock` CAS、`xgFlipUnmap` 失败保护、`nvaccel_mmio_win_sysctl()` TOCTOU；`xg_i915_map.c` 溢出校验；`xg_fd.cpp` 失败重复释放；`linux_schedule.c` / `linux_xarray.c` / `xg_i915_exec.c` 竞态与边界。
+
+## 8. 电源管理与首次真休眠/唤醒实测（2026-12-31）
+- **根因定位**：
+  - 完成 `XeGfxResident` + `NMXAccel` `IOPower` 注册（`GFX0@2 -> XeGfxResident -> NMXAccel`，`CapabilityFlags = 0x8102`，不含 `kIOPMPreventSystemSleep`）后，`pmset sleepnow` 仍长期卡在 DarkWake：`PMRD: System sleep prevented by kPMChildPreventSystemSleep`。
+  - 扫描整棵 `IOPower` 树并逐秒采样确认：唯一持有 `kIOPMPreventSystemSleep`（`0x10`）的是 `.Display_boot`（`XeGfxIntelFramebuffer`）。进一步实测发现，即使将 `XeGfxIntelFramebuffer` 降至 `CurrentPowerState=0 / DevicePowerState=0 / DriverPowerState=0`，其 `CapabilityFlags` 仍为 `0x10`——`IONDRVFramebuffer`/`IOFramebuffer` 注册的三态表原始值即为 **`orig=10/10/8010`**。
+  - 修复：在 `XeGfxIntelFramebuffer` 中覆写虚函数 `registerPowerDriver()`，仅保留 state `2`（亮屏可用）的 `0x8010`，清除 state `0`/`1` 的 `0x10` → **`new=0/0/8010`**（`-xeintelfbkeeppm` 可回退）。
+- **真机验证结果（`--no-ws` 模式，`XeGfxIntelFB FF150DBB` / `XeGfx 1707E31A` / `XeGfxAccel AC05BFE5`）**：
+  - `debug.xifb_pm: sleep=0 drv=0 state=2 dropped=0 reg=1 n=3 orig=10/10/8010 new=0/0/8010 attr=0 pwr=4 will_off=1 did_off=1 will_on=1 did_on=1 last_attr=0 err=0x0`
+  - `debug.xegfx_pm: state 1 susp 0 joined 1 suspends 1 resumes 1 last_err 0`
+  - `debug.nmxaccel_pm: state 1 susp 0 suspends 1 resumes 1`
+  - `S0ixStandby: "Sleep count" = 1`
+  - 关键时间线：`20:31:35.561` `XeGfxIntelFB 1 -> 0` → `20:31:35.563` `NMXAccel: pm: suspended` → `20:31:35.565` `xegfx: pm: i915 suspended` → `20:31:35.672` `PMRD: System Sleep` → `20:31:41.000` `PMRD: System Wake` → `20:31:43.670..684`（**14 ms**）完成 `i915` + `mtl_guc_70.bin 70.53.0` + `GUC submission/SLPC/RC` 恢复（`err=0`）→ `NMXAccel: pm: resumed` → `20:31:54.028` 正常创建 GPU task。
+- **附带修复（加速桌面 `SIGBUS`）**：`WindowServer` / `SecurityAgent` 在 GPU 加速模式下重启时因 `NXMTLDriver` 的 `nx_compile` 在 `libdispatch` **512 KB** 工作线程栈上 `fork()`（子进程继承 512 KB 栈），Mesa `brw_lower_scoreboard` → `gather_inst_dependencies`（单帧 `0xf598` 字节）触发 `___chkstk_darwin` 越界 `SIGBUS`；已在 `native/nir-to-xe/src/nx_compile.cpp` 的 `nx_compile()` 入口（`fork()` 之前）增加 `< 4 MiB` 切 `8 MiB` `pthread` 栈（`NXMTLDriver b30210c1` / `A19AC4DE`），加速桌面 `debug.nvaccel_iop_ok=3121`、`zcflip=1`，零 `WindowServer`/`SecurityAgent` 崩溃。
+- **加速桌面默认纯黑息屏/秒亮验证**：`XeGfxIntelFB 01A4543C`（默认 `debug.xifb_pm_blank=1`）在加速桌面下触发 `21:07:31 -> 21:07:35` 息屏/唤醒，`PMRD: Removed .Display_boot from system sleep preventers list (Total 0)`、`panel blanked (plane1 off, saved ctl=0x84000008)` → `panel restored (ctl=0x84000008)`（该次仅停留 4 s，尚未越过 `darkwakelinger` 进入 `SLEEP_STATE`，`suspends 0 resumes 0`）。
+- **加速桌面真实休眠/唤醒 2 连测通过（`XeGfx 60838EC6` / `XeGfxAccel 939FC27A` / `XeGfxIntelFB 01A4543C` / `NXMTLDriver b30210c1`）**：
+  - 首次加速桌面 `pmset sleepnow`（`21:13:14`）硬死机（`0x0000001F`，错过计划 RTC 唤醒）：定位并修复两处竞态/缺失——① `XeGfx`（`0.0.48`, `60838EC6`）在 `xg_i915_suspend()` / `xg_i915_resume()` 外包裹上游 `disable_rpm_wakeref_asserts` / `enable_rpm_wakeref_asserts`（消除 2 条 `RPM wakelock` 警告），并新增 `xg_pm_mark()` 写 NVRAM `xegfx-pm` 诊断步标；② `XeGfxAccel`（`0.9`, `939FC27A`）修复 `nvXeZcRestore()` 在 Plane 1 已由 `XeGfxIntelFB` 关闭时不空等 vblank latch，且 `nvXePmQuiesce()` 仅在 `gZcLive == ~0u` 时释放其它槽位（避免悬空 `xgFlipUnmap` 正在扫描的槽位）。
+  - 修复后同一开机周期连续通过 2 轮完整 `SLEEP_STATE` 休眠/唤醒（零崩溃、零 `RPM` 警告、`xegfx-pm=fd-res`）：
+    - `debug.xegfx_pm: state 1 susp 0 joined 1 suspends 2 resumes 2 last_err 0`
+    - `debug.nmxaccel_pm: state 1 susp 0 suspends 2 resumes 2`
+    - `debug.xifb_pm: sleep=0 blank=1 drv=0 state=2 dropped=0 reg=1 n=3 orig=10/10/8010 new=0/0/8010 attr=0 pwr=15 will_off=6 did_off=6 will_on=6 did_on=6 last_attr=0 err=0x0`
+    - `debug.nvaccel_iop_ok: 6015`、`debug.nvaccel_iop_zcflip: 1`、`S0ixStandby: "Sleep count" = 2`
+    - 第 2 轮（`22:08:08 -> 22:08:17`）：`NMXAccel suspended` → `xegfx: pm: suspending i915 (gtawake=0)` → `i915 suspended` → 唤醒 `i915 resuming` → `i915 resumed (err=0)` → `NMXAccel resumed` → `Wake from Deep Idle [CDNVA] : due to RTC/UserActivity Assertion`（`Total Sleep/Wakes since boot :2`）。
+- **附带踩坑与后续待办**：
+  - OpenCore 注入未配置完成的 `YogaSMCAlter.kext`（`CFBundlePackageType: $(PRODUCT_BUNDLE_PACKAGE_TYPE)`）会导致 `kernelmanagerd` 拒绝所有 `kmutil` 操作，已从 EFI 移除。
+  - `-v` 跑码间歇性卡顿在原版 `4B01DB42` 上亦曾复现，与 PM 补丁无关。
+  - 已验证/已修复：① ~~`xg_i915_suspend()` 的 2 条 `RPM` 警告~~ → **已解决**（`XeGfx 60838EC6`）；② ~~GPU 加速桌面整轮休眠/唤醒~~ → **已通过 2/2 轮**；③ ~~面板 DPCD 1 nit 下限导致息屏微亮~~ → **已解决**（`debug.xifb_pm_blank=1` 默认开启）。
+  - 已验证/已修复（`SSDT-BATFULL` + 移除 `UEFIGraphicsFB`）：① `UEFIGraphicsFB.kext` 已在 OpenCore `config.plist` 中禁用（`Enabled=false`，备份 `config.plist.before-pmfix-20261231-225317`），重启后 `IOFramebuffer` 仅剩 `.Display_boot`（`XeGfxIntelFramebuffer`），`IOPMrootDomain` 的 `"AppleClamshellCausesSleep"` 从 `No` 变为 `Yes`（`23:19:05` 合盖已验证 `PMRD: Clamshell closed` + `panel blanked`），且 **入睡 90.002 s 卡顿彻底消失**：`00:07:42.943 -> 00:07:42.969` `IOGraphicsFamily` ack 仅 **`26 ms`**（零 `PM priority notification timeout`、零 `graphics notify timeout (1, 1)`，实睡 `00:07:43 -> 00:08:05` 共 21.8 s 准点 RTC 唤醒）；② 新增 `SSDT-BATFULL.aml`（适配 `\_SB.PC00.LPCB.BAT1`）——因 OpenCore `ACPI -> Patch` 先于 `ACPI -> Add` 执行、不会修补自定义 `DSDT-ARLH.aml`，首启报 `AE_ALREADY_EXISTS [_BST]`，随后直接对 `DSDT-ARLH.aml` 打精确 2 字节补丁（`0x77e5e: 0x5f -> 0x58` + 校验和 `0x09: 0x96 -> 0x9d`，备份 `DSDT-ARLH.aml.before-batfull-20261231-230203`）——重启后 `AppleSmartBattery` 显示 `4998/4998`、`StateOfCharge=100`、**`FullyCharged = Yes`**，`S0ixStandby` 显示 **`"Battery full state" = "ok: on AC, fully charged"`**，`GaugingMitigationActions` 从 `47~252 s` 拉长至 `3295~3557 s`。
+  - **重大定位（`0x0000001F` 假/真死机真相已锁定，`s0ixtrace=0xc0`）**：
+    - 在**未加载 `XeGfx` / `NMXAccel`** 的纯 `XeGfxIntelFB` 模式下（`ws=204 mapped=0 starts=0`），`00:20:15` 合盖睡眠复现 `0x0000001F`，重启后 `S0ixStandby` 读出 **`CMOS 0xc0: previous boot reached 0xa4 (last step before the Deep Idle halt); write check ok`**。
+    - 彻底**排除了 `XeGfx`、`XeGfxAccel`、`NXMTLDriver` 与 `XeGfxIntelFB`**：CPU 确实进入了 Deep Idle halt，但**合盖开盖（`_Q15` 走 EC GPE `0x6E`）与短按电源键（`PWRB` `_PRW=0x6F`，`PM1_EN.PWRBTN_EN=0`，`PRW0 none`）都没能把 CPU 从 `0xA4` halt 唤醒**；此前 4 轮能醒都是靠 `RTC (Alarm)`（`00:08:05` 等）叫醒。
+    - 反编译 `DSDT-ARLH.aml` 实锤：**不仅合盖（`_Q15` → `Notify(LID0, 0x80)`），连电源键（`_Q33` → `ADBG("EC Power button press"); Notify(PWRB, 0x80)`）也走 EC GPE `0x6E`（`110`）**！`PWRB._PRW` 仅指向 `GGPE(0x00140083)`（GPE `0x6F`），`LID0` 无 `_PRW`，且两者均无 `PRW0`。
+    - 已编译安装 **`SSDT-WAKE-PRW0.aml`**（`131 B`，给 `\_SB.PWRB` 与 `\_SB.PC00.LPCB.LID0` 各加 `Name (PRW0, Package (0x02) { 0x6E, 0x03 })`，备份 `config.plist.before-wake-prw0-20270101-002807`）。
+    - **重启实测 2/2 轮合盖睡眠 → 开盖秒亮通过**（纯 `XeGfxIntelFB` 模式，`00:42:45 -> 00:43:14` 睡 29 s、`00:44:11 -> 00:45:15` 睡 64 s）：
+      - `PWRB`: `acpi-wake-s0-gpe = 110`（`0x6e`），`acpi-wake-gpe = 111`（`0x6f`）
+      - `S0ixStandby`: `"Wake GPEs armed during halt" = "GPE 0x28, GPE 0x30, GPE 0x6e (EC), GPE 0x6f"`、`"Last wake source" = "GPE 0x6e (EC)"`、`"EC wakes" = 2`、`"Sleep count" = 2`、`"Sleep trace now" = "CMOS 0xc0 = 0xa8"`（完整走完唤醒）。
+    - **GPU 加速桌面合练验收通过（`00:52:08 -> 00:56:20`，合盖实睡 252 s → `GPE 0x6e (EC)` 唤醒，`ws=2637` 未重启）**：
+      - `debug.xegfx_pm: state 1 susp 0 joined 1 suspends 1 resumes 1 last_err 0`、`xegfx-pm = fd-res`
+      - `debug.nmxaccel_pm: state 1 susp 0 suspends 1 resumes 1`
+      - `debug.xifb_pm: will_off=12 did_off=12 will_on=12 did_on=12 err=0x0`
+      - `debug.nvaccel_iop_ok: 5582 -> 8167`（`zcflip=1`），`S0ixStandby: Sleep count = 3, EC wakes = 3, CMOS 0xc0 = 0xa8`，无提前 RTC 唤醒。
+  - **S0ix 深睡驻留单变量对照（均在合盖睡眠 112~158 s、`GPE 0x6e` 正常唤醒下完成）**：
+    - `s0ixfn=0x198`（跳过 `fn 5/6`、`DPOF=1`）：`Total residency us = 0`（已移除）。
+    - `-s0ixtpmidle`：`TPM CRB` 成功释放 locality 0（`LOC_STATE 0x83 -> 0x81, CTRL_STS 0x2 -> 0x0`），保留；`Total residency us = 0`。
+    - `-s0ixd3 s0ixd3skip=7ec2`：11 个无驱动 PCI 设备（`TCPU/GNA0/7d0d/VPU0/ISHD/I2C2..5/HECI/10ec:522a`）全部进入 D3hot，保留；`Total residency us = 0`。
+    - **根因判断**：`XeGfxIntelFB` 为保证秒亮和零 eDP 重训风险，息屏时仅关闭 `PLANE_CTL_1_A` bit 31 与 DPCD 亮度，**未关闭 Display Power Wells / CDCLK / eDP Transcoder A、未进 DC9**（另叠加 `S0ixStandby 0.11.9` 尚无 Arrow Lake `cpu-c5` blocker map），因此 CPU 能真实 halt 休眠，但 `SLP_S0#`（`0xfe00193c`）不会累加。实现真 `SLP_S0` 需完整的 `i915` display suspend/DC9 + eDP uninit/retrain 工程。
+  - 后续待办：① 若不再排查睡死，可移除调试用 `s0ixtrace=0xc0` 并清理 `/tmp/acpi-check`、`/tmp/iasl-dl`、`/tmp/oc-audio`；②（另开对话处理）唤醒后动画略卡顿、`VoodooPS2Keyboard` 合盖前末键在唤醒后重复、以及 `AudioDxe.efi` 开机咚声调试（目前仅轻微电流声）。

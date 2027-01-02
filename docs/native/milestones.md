@@ -65,12 +65,16 @@
   - 静默稳态 `wait-top 3.35–3.40 ms`、`batch-stat 3.06–4.44 ms`；窗口拖动 `3.06–3.71 ms`；`WindowServer %CPU` 从 `96.5%` 降至 **`7.8%`**；
   - `rtSurfCache` 命中率 **`99.6%`**（`upF=0.0`），`Spotlight` / `iconservicesagent` `evict/munmap = 0`，`zcflip` `78,521 / 78,521`（100%，`fail=0`），18/18 离线与真机单测全绿。
 
-#### 主线 3：Metal 2 × Xe-LPG+ 硬件规格系统盘点与自动化回归
+#### 主线 3：Metal 2 × Xe-LPG+ 硬件规格系统盘点与自动化回归 — **阶段性收工（2027-01-02）**
 - **目标**：停止按单应用症状救火，按规范一次扫清剩余渲染/编译瑕疵并防回归。
-- **核心任务**：
-  1. 对照 Metal 2 规范与 Mesa ANV（GFX12.5/12.7）系统核对：`3DSTATE_*` 持久化寄存器、Blend/ColorMask/MRT、Sampler/LOD/Border、RenderPass Load/Store/Resolve、Memory/Texture Barrier & Cache Flush、AIR→NIR 语义边界。
-  2. 集中解决剩余已知缺陷（详见 `docs/native/findings.md` §7）：Safari 回退软件渲染、终端与系统信息既有 bug、Edge GPU 渲染性能优化、Trae GPU 渲染无文字、反重力 `Antigravity Helper` 未使用 GPU 加速、反重力等窗口三色按钮消失/缺符号、偶发性 Dock 右键菜单背景无模糊（访达高光闪烁与 `Spotlight` 空 compute encoder 已修复）。
-  3. 每修一类规格问题即沉淀一条 `m4_offline_checks` 或真机 GPU 回归用例。
+- **已完成交付**：
+  1. 对照 Metal 2 规范与 Mesa ANV（GFX12.5/12.7）完成 37 项规格核对（详见 [track3-spec-audit.md](track3-spec-audit.md)），**33/37 项已对齐或修复**（含 `tex->is_shadow`、D/S MSAA resolve、`R24_UNORM_X8`、`XY_BLOCK_COPY_BLT` `HALIGN`、`nx_render_dev()` 竞态、`m4_offline_checks` / `m4_r8_glyph_probe` 回归）。
+  2. 落地统一性能评测机制（`tests/m4_perf.m`、`tools/nx/perf-report.py`、基线 `docs/native/perf/`），并完成 6 项真机验证的性能优化（Render 槽位复用、Tile4 SSE 打包、`NXLibrary._dataHash` + mmap、L1.5 `NXST-v1` 阶段磁盘缓存、`XeGfx` `xg_vm_alloc_obj()` 批量分块分配、`nx_addDraw` 高水位 + `NX_CMD_DRAW_REUSE_STATE_SCISSOR`）。
+  3. 确认反重力（Antigravity Helper）已启用 GPU 加速、Safari `WebKit.GPU`/`WebContent` 卡在 `.sb` `file-map-executable /Library/GPUBundles` 白名单（非签名或驱动缺陷）。
+- **遗留转入后续 / M5**（详见 [findings.md §7](findings.md)）：
+  - 核心稳定性：Minecraft 26.4.1 偶发 `RCS0` GPU HANG（`ecode 12:1:85dff5fb` / `85dffffb`）及内核只读审计 P0/P1 加固（`shim/`、`xkpi/`、`kexts/`）；
+  - 应用缺陷：Trae 无文字、终端/系统信息/OCC 显示 bug、三色按钮缺符号/消失、Dock 右键菜单偶发无模糊、Edge 重度网页性能、Safari 强沙盒（需 Remote Metal 方向）；
+  - M5 候选：120 Hz Tile4 扫描面 + Flat CCS、显示栈 DC9 真 S0ix、Remote Metal、VideoToolbox/HDR 多媒体、多屏热插拔、开机即加速两振回退、SLPC 动态频点与 GPU Hang 软复位。
 
 ---
 

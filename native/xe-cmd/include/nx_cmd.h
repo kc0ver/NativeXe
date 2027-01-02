@@ -69,6 +69,7 @@ int nx_cmd_batch_end(nx_cmd_buf *c);             /* MI_BATCH_BUFFER_END = 0x0500
 #define NX_CMD_FMT_RGBA16_SINT 34u     /* ISL_FORMAT_R16G16B16A16_SINT */
 #define NX_CMD_FMT_RGBA32_UINT 35u     /* ISL_FORMAT_R32G32B32A32_UINT */
 #define NX_CMD_FMT_RGBA32_SINT 36u     /* ISL_FORMAT_R32G32B32A32_SINT */
+#define NX_CMD_FMT_R24_UNORM_X8 37u    /* ISL_FORMAT_R24_UNORM_X8_TYPELESS（深度采样） */
 
 /* 图元拓扑（值与 Xe 3D_Prim_Topo_Type 对齐；0 表示默认三角形列表）。 */
 #define NX_CMD_TOPO_POINT_LIST 1u
@@ -153,6 +154,10 @@ int nx_cmd_depth_surface_size(uint32_t pci_device, uint32_t format,
 int nx_cmd_depth_surface_size_msaa(uint32_t pci_device, uint32_t format,
                                    uint32_t width, uint32_t height, uint32_t samples,
                                    size_t *depth_size, size_t *stencil_size);
+int nx_cmd_depth_layout_msaa(uint32_t pci_device, uint32_t format,
+                             uint32_t width, uint32_t height, uint32_t samples,
+                             size_t *depth_size, uint32_t *depth_pitch,
+                             size_t *stencil_size, uint32_t *stencil_pitch);
 int nx_cmd_msaa_layout(uint32_t pci_device, uint32_t format,
                        uint32_t width, uint32_t height, uint32_t samples,
                        size_t *total_size, uint32_t *pitch);
@@ -192,6 +197,8 @@ typedef struct nx_cmd_render_target {
     uint8_t swizzle[4];
     uint8_t is_cube;        /* 1 = 2D CubeMap 采样纹理（array_len=6, ISL_SURF_USAGE_CUBE_BIT） */
     uint8_t is_buffer;      /* 1 = 1D TextureBuffer（isl_buffer_fill_state_s, TEXTURE_BIT） */
+    uint8_t is_depth;       /* 1 = 深度采样纹理（含 ISL_SURF_USAGE_DEPTH_BIT） */
+    uint8_t is_stencil;     /* 1 = 模板采样纹理（含 ISL_SURF_USAGE_STENCIL_BIT） */
 } nx_cmd_render_target;
 
 /* 线性 2D 纹理（含 mip 链）的 ISL 布局。offset/pitch 都是字节；
@@ -445,6 +452,8 @@ typedef struct nx_cmd_index_buffer {
 #define NX_CMD_DRAW_ALLOW_SELF_READ    (1u << 7) /* 显式允许颜色 RT 与采样纹理同址（1:1 原位自读反馈环） */
 #define NX_CMD_DRAW_REUSE_STATE        (1u << 8) /* 批内与上一笔 3D 状态完全一致：跳过状态内存填充与重发，仅发必发不变量(MULTISAMPLE/SAMPLE_MASK/VF_TOPOLOGY)与图元 */
 #define NX_CMD_DRAW_SKIP_DS_BUF        (1u << 9) /* 批内深度/模板缓冲附件未变：跳过重发 3DSTATE_DEPTH_BUFFER/STENCIL_BUFFER/HIZ/CLEAR_PARAMS，避免每笔隐式深度管线停顿 */
+#define NX_CMD_DRAW_FORCE_STREAMOUT    (1u << 10) /* 批内 rasterization_disabled 切换时强制重发 3DSTATE_STREAMOUT */
+#define NX_CMD_DRAW_REUSE_STATE_SCISSOR (1u << 11) /* 与 REUSE_STATE 相同，但额外更新 8B SCISSOR_RECT 并发 3DSTATE_SCISSOR_STATE_POINTERS */
 
 typedef struct nx_cmd_draw_3d {
     const nx_cmd_state_mem *state;
@@ -490,7 +499,12 @@ typedef struct nx_cmd_draw_3d {
     uint8_t fill_lines;             /* 0 = solid, 1 = wireframe (MTLTriangleFillMode) */
     uint8_t alpha_to_coverage;      /* 0/1 -> BLEND_STATE.AlphaToCoverageEnable */
     uint8_t alpha_to_one;           /* 0/1 -> BLEND_STATE.AlphaToOneEnable */
-    uint8_t rasterization_disabled; /* 0/1 -> 3DSTATE_RASTER CULLMODE_BOTH */
+    uint8_t rasterization_disabled; /* 0/1 -> 3DSTATE_STREAMOUT.RenderingDisable + RASTER CULLMODE_BOTH */
+    uint8_t depth_bias_enable;      /* 0/1 -> 3DSTATE_RASTER GlobalDepthOffsetEnable* */
+    uint8_t depth_clip_disable;     /* 0 = clip (default), 1 = clamp (disable ZNear/ZFar clip test) */
+    float depth_bias;               /* GlobalDepthOffsetConstant */
+    float depth_bias_slope;         /* GlobalDepthOffsetScale */
+    float depth_bias_clamp;         /* GlobalDepthOffsetClamp */
     uint64_t indirect_addr;         /* 非 0 = 硬件 Indirect Draw 参数缓冲 GPU 地址（4B 对齐） */
 } nx_cmd_draw_3d;
 

@@ -6,14 +6,19 @@
 #include "nx_cmd.h"
 #include "air_to_nir/air_to_nir_cabi.h"
 
+#include <CommonCrypto/CommonDigest.h>
 #include <algorithm>
 #include <errno.h>
+#include <fcntl.h>
 #include <os/lock.h>
 #include <math.h>
 #include <new>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -33,7 +38,10 @@ NXBuffer *nx_render_bytes(NXDevice *device, const void *bytes, NSUInteger length
 
 void nx_add_render_bo(nx_bo **bos, size_t *count, nx_bo *bo)
 {
-    if (std::find(bos, bos + *count, bo) == bos + *count)
+    const size_t n = *count;
+    if (n && bos[n - 1] == bo)
+        return;
+    if (std::find(bos, bos + n, bo) == bos + n)
         bos[(*count)++] = bo;
 }
 
@@ -142,7 +150,270 @@ static os_unfair_lock g_nx_stage_cache_lock = OS_UNFAIR_LOCK_INIT;
 static std::vector<NXStageCacheEntry> g_nx_stage_cache;
 static uint64_t g_nx_stage_cache_clock = 0;
 static uint64_t g_nx_stage_cache_hits = 0;
+static uint64_t g_nx_stage_cache_disk_hits = 0;
 static uint64_t g_nx_stage_cache_misses = 0;
+
+/* L1.5 persistent stage cache (NXST-v1): skips AIR->NIR + nir_serialize + fork()
+ * on cold process startup for unchanged (metallib, func, constants, stage, rt_mask). */
+static constexpr uint32_t kNxStageDiskMagic = 0x5453584eu; /* "NXST" */
+static constexpr uint32_t kNxStageDiskVersion = 1u;
+static constexpr uint32_t kNxStageDiskMaxCode = 16u << 20;
+
+struct NxStageDiskHeader {
+    uint32_t magic;
+    uint32_t version;
+    uint8_t key[32];
+    uint32_t bin_size;
+    uint32_t sampler_struct_size;
+    uint32_t code_size;
+    uint32_t sampler_count;
+    uint32_t varying_count;
+    uint32_t reserved;
+    uint64_t self_pixel_mask;
+    uint64_t txf_only_mask;
+};
+
+struct NxStageDiskSampler {
+    uint8_t slot;
+    uint8_t pad[3];
+    nx_cmd_sampler sampler;
+};
+
+struct NxStageDiskVarying {
+    uint8_t idx;
+    char name[128];
+};
+
+static bool nx_stage_disk_read_all(int fd, void *buf, size_t len)
+{
+    uint8_t *p = (uint8_t *)buf;
+    while (len > 0) {
+        ssize_t n = read(fd, p, len);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        p += n;
+        len -= (size_t)n;
+    }
+    return true;
+}
+
+static bool nx_stage_disk_write_all(int fd, const void *buf, size_t len)
+{
+    const uint8_t *p = (const uint8_t *)buf;
+    while (len > 0) {
+        ssize_t n = write(fd, p, len);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        p += n;
+        len -= (size_t)n;
+    }
+    return true;
+}
+
+static bool nx_stage_disk_dir(char *out, size_t outlen)
+{
+    char base[512];
+    if (!nx_compile_cache_dir(base, sizeof(base)))
+        return false;
+    if (snprintf(out, outlen, "%s/stage", base) >= (int)outlen)
+        return false;
+    if (mkdir(out, 0700) != 0 && errno != EEXIST)
+        return false;
+    struct stat st{};
+    if (lstat(out, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid())
+        return false;
+    return access(out, R_OK | W_OK | X_OK) == 0;
+}
+
+static bool nx_stage_disk_key_path(const nx_devinfo *devinfo, const NXStageCacheKey &ck,
+                                   uint8_t out_key[32], char *out_path, size_t pathlen)
+{
+    if (!devinfo)
+        return false;
+    char dir[576];
+    if (!nx_stage_disk_dir(dir, sizeof(dir)))
+        return false;
+    static const char kTag[] = "NXST-v1|mesa-26.2.5";
+    const uint32_t meta[6] = {
+        (uint32_t)sizeof(nx_shader_bin),
+        (uint32_t)sizeof(nx_cmd_sampler),
+        (uint32_t)sizeof(nx_air_varying_names),
+        devinfo->pci_vendor,
+        devinfo->pci_device,
+        devinfo->graphics_ver,
+    };
+    const uint32_t kmeta[4] = { ck.func_index, ck.stage, ck.want_inline, ck.active_rt_mask };
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    CC_SHA256_Update(&ctx, kTag, (CC_LONG)sizeof(kTag));
+    CC_SHA256_Update(&ctx, meta, (CC_LONG)sizeof(meta));
+    CC_SHA256_Update(&ctx, ck.bc_hash, (CC_LONG)sizeof(ck.bc_hash));
+    CC_SHA256_Update(&ctx, kmeta, (CC_LONG)sizeof(kmeta));
+    CC_SHA256_Final(out_key, &ctx);
+
+    static const char kHex[] = "0123456789abcdef";
+    char hex[65];
+    for (int i = 0; i < 32; i++) {
+        hex[i * 2] = kHex[out_key[i] >> 4];
+        hex[i * 2 + 1] = kHex[out_key[i] & 0x0f];
+    }
+    hex[64] = '\0';
+    return snprintf(out_path, pathlen, "%s/%s.nxs", dir, hex) < (int)pathlen;
+}
+
+static bool nx_stage_disk_load(const char *path, const uint8_t key[32],
+                               nx_shader_bin *out_bin,
+                               nx_cmd_sampler *inlineSamplers,
+                               nx_air_varying_names *varyingNames,
+                               uint64_t *out_self_pixel_mask,
+                               uint64_t *out_txf_only_mask)
+{
+    const int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0)
+        return false;
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid()) {
+        close(fd);
+        return false;
+    }
+    NxStageDiskHeader hdr{};
+    if (!nx_stage_disk_read_all(fd, &hdr, sizeof(hdr)) ||
+        hdr.magic != kNxStageDiskMagic ||
+        hdr.version != kNxStageDiskVersion ||
+        hdr.bin_size != sizeof(nx_shader_bin) ||
+        hdr.sampler_struct_size != sizeof(nx_cmd_sampler) ||
+        hdr.code_size == 0 || (hdr.code_size & 3u) ||
+        hdr.code_size > kNxStageDiskMaxCode ||
+        hdr.sampler_count > NX_AIR_MAX_INLINE_SAMPLERS ||
+        hdr.varying_count > 32u ||
+        memcmp(hdr.key, key, 32) != 0) {
+        close(fd);
+        return false;
+    }
+    const off_t expectSize = (off_t)(sizeof(hdr) + sizeof(nx_shader_bin) + hdr.code_size +
+                                     (size_t)hdr.sampler_count * sizeof(NxStageDiskSampler) +
+                                     (size_t)hdr.varying_count * sizeof(NxStageDiskVarying));
+    if (st.st_size != expectSize) {
+        close(fd);
+        return false;
+    }
+    nx_shader_bin bin{};
+    if (!nx_stage_disk_read_all(fd, &bin, sizeof(bin))) {
+        close(fd);
+        return false;
+    }
+    uint8_t *code = (uint8_t *)malloc(hdr.code_size);
+    if (!code || !nx_stage_disk_read_all(fd, code, hdr.code_size)) {
+        free(code);
+        close(fd);
+        return false;
+    }
+    if (inlineSamplers)
+        memset(inlineSamplers, 0, sizeof(nx_cmd_sampler) * NX_MAX_RENDER_SAMPLERS);
+    for (uint32_t i = 0; i < hdr.sampler_count; i++) {
+        NxStageDiskSampler ds{};
+        if (!nx_stage_disk_read_all(fd, &ds, sizeof(ds)) || ds.slot >= NX_MAX_RENDER_SAMPLERS) {
+            free(code);
+            close(fd);
+            return false;
+        }
+        if (inlineSamplers)
+            inlineSamplers[ds.slot] = ds.sampler;
+    }
+    if (varyingNames)
+        memset(varyingNames, 0, sizeof(*varyingNames));
+    for (uint32_t i = 0; i < hdr.varying_count; i++) {
+        NxStageDiskVarying dv{};
+        if (!nx_stage_disk_read_all(fd, &dv, sizeof(dv)) || dv.idx >= 32u) {
+            free(code);
+            close(fd);
+            return false;
+        }
+        if (varyingNames) {
+            memcpy(varyingNames->names[dv.idx], dv.name, sizeof(dv.name));
+            varyingNames->names[dv.idx][sizeof(varyingNames->names[dv.idx]) - 1] = '\0';
+        }
+    }
+    close(fd);
+    bin.code = code;
+    bin.size = hdr.code_size;
+    *out_bin = bin;
+    if (out_self_pixel_mask) *out_self_pixel_mask = hdr.self_pixel_mask;
+    if (out_txf_only_mask) *out_txf_only_mask = hdr.txf_only_mask;
+    return true;
+}
+
+static void nx_stage_disk_store(const char *path, const uint8_t key[32],
+                                const nx_shader_bin &bin,
+                                const nx_cmd_sampler *inlineSamplers,
+                                const nx_air_varying_names *varyingNames,
+                                uint64_t self_pixel_mask,
+                                uint64_t txf_only_mask)
+{
+    if (!bin.code || !bin.size || (bin.size & 3u) || bin.size > kNxStageDiskMaxCode)
+        return;
+    NxStageDiskSampler samplers[NX_AIR_MAX_INLINE_SAMPLERS];
+    uint32_t nSamplers = 0;
+    if (inlineSamplers) {
+        for (unsigned i = 0; i < NX_AIR_MAX_INLINE_SAMPLERS; i++) {
+            const unsigned slot = bin.inline_sampler_slots[i];
+            if (slot < NX_MAX_RENDER_SAMPLERS) {
+                samplers[nSamplers].slot = (uint8_t)slot;
+                memset(samplers[nSamplers].pad, 0, sizeof(samplers[nSamplers].pad));
+                samplers[nSamplers].sampler = inlineSamplers[slot];
+                nSamplers++;
+            }
+        }
+    }
+    NxStageDiskVarying varyings[32];
+    uint32_t nVaryings = 0;
+    if (varyingNames) {
+        for (uint32_t i = 0; i < 32u; i++) {
+            if (varyingNames->names[i][0]) {
+                varyings[nVaryings].idx = (uint8_t)i;
+                memcpy(varyings[nVaryings].name, varyingNames->names[i], 128u);
+                varyings[nVaryings].name[127] = '\0';
+                nVaryings++;
+            }
+        }
+    }
+    char tmp[704];
+    if (snprintf(tmp, sizeof(tmp), "%s.tmp.%d.%llu", path, (int)getpid(),
+                 (unsigned long long)(uintptr_t)pthread_self()) >= (int)sizeof(tmp))
+        return;
+    const int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0)
+        return;
+    NxStageDiskHeader hdr{};
+    hdr.magic = kNxStageDiskMagic;
+    hdr.version = kNxStageDiskVersion;
+    memcpy(hdr.key, key, 32);
+    hdr.bin_size = (uint32_t)sizeof(nx_shader_bin);
+    hdr.sampler_struct_size = (uint32_t)sizeof(nx_cmd_sampler);
+    hdr.code_size = (uint32_t)bin.size;
+    hdr.sampler_count = nSamplers;
+    hdr.varying_count = nVaryings;
+    hdr.self_pixel_mask = self_pixel_mask;
+    hdr.txf_only_mask = txf_only_mask;
+    nx_shader_bin stored = bin;
+    stored.code = NULL;
+    const bool ok = nx_stage_disk_write_all(fd, &hdr, sizeof(hdr)) &&
+                    nx_stage_disk_write_all(fd, &stored, sizeof(stored)) &&
+                    nx_stage_disk_write_all(fd, bin.code, bin.size) &&
+                    (!nSamplers || nx_stage_disk_write_all(fd, samplers, (size_t)nSamplers * sizeof(samplers[0]))) &&
+                    (!nVaryings || nx_stage_disk_write_all(fd, varyings, (size_t)nVaryings * sizeof(varyings[0])));
+    close(fd);
+    if (ok)
+        (void)rename(tmp, path);
+    else
+        (void)unlink(tmp);
+}
 
 static bool nx_stage_cache_lookup(const NXStageCacheKey &key,
                                   nx_shader_bin *out_bin,
@@ -191,9 +462,11 @@ static bool nx_stage_cache_lookup(const NXStageCacheKey &key,
     os_unfair_lock_unlock(&g_nx_stage_cache_lock);
     const uint64_t tot = hits + misses;
     if (tot && (tot % 50 == 0)) {
-        nx_oslog_msg("stage-cache-stat: hits=%llu misses=%llu (%.1f%%) entries=%zu",
+        uint64_t dhits = __atomic_load_n(&g_nx_stage_cache_disk_hits, __ATOMIC_RELAXED);
+        nx_oslog_msg("stage-cache-stat: hits=%llu misses=%llu (%.1f%%) entries=%zu disk=%llu",
                      (unsigned long long)hits, (unsigned long long)misses,
-                     100.0 * (double)hits / (double)tot, sz);
+                     100.0 * (double)hits / (double)tot, sz,
+                     (unsigned long long)dhits);
     }
     return found;
 }
@@ -268,6 +541,9 @@ int nx_pipeline_compile_stage(NXDevice *dev, NXFunction *fn, nx_air_stage stage,
     char e[512] = {};
     const bool cacheable = (!linked || linked.count == 0);
     NXStageCacheKey cacheKey = {};
+    uint8_t diskKey[32] = {};
+    char diskPath[704] = {};
+    bool haveDiskKey = false;
     if (cacheable) {
         const void *h = [fn bitCodeHash];
         if (h)
@@ -279,6 +555,35 @@ int nx_pipeline_compile_stage(NXDevice *dev, NXFunction *fn, nx_air_stage stage,
         nx_shader_bin cachedBin = {};
         if (nx_stage_cache_lookup(cacheKey, &cachedBin, inlineSamplers, varyingNames,
                                   out_self_pixel_mask, out_txf_only_mask)) {
+            nx_bo *bo = nx_bo_alloc(dev->_dev, cachedBin.size, e, sizeof(e));
+            if (!bo) {
+                nx_shader_bin_destroy(&cachedBin);
+                nx_fail(err, [NSString stringWithFormat:@"NativeXe: code BO alloc: %s", e]);
+                return -ENOMEM;
+            }
+            void *p = nx_bo_map(bo);
+            if (!p) {
+                nx_bo_free(dev->_dev, bo);
+                nx_shader_bin_destroy(&cachedBin);
+                nx_fail(err, @"NativeXe: code BO map failed");
+                return -EIO;
+            }
+            memcpy(p, cachedBin.code, cachedBin.size);
+            __sync_synchronize();
+            *out_bin = cachedBin;
+            *out_bo = bo;
+            return 0;
+        }
+        haveDiskKey = nx_stage_disk_key_path(&dev->_devinfo, cacheKey, diskKey, diskPath, sizeof(diskPath));
+        uint64_t dSelfMask = 0, dTxfMask = 0;
+        if (haveDiskKey && nx_stage_disk_load(diskPath, diskKey, &cachedBin,
+                                              inlineSamplers, varyingNames,
+                                              &dSelfMask, &dTxfMask)) {
+            __atomic_fetch_add(&g_nx_stage_cache_disk_hits, 1, __ATOMIC_RELAXED);
+            nx_stage_cache_insert(cacheKey, cachedBin, inlineSamplers, varyingNames,
+                                  dSelfMask, dTxfMask);
+            if (out_self_pixel_mask) *out_self_pixel_mask = dSelfMask;
+            if (out_txf_only_mask) *out_txf_only_mask = dTxfMask;
             nx_bo *bo = nx_bo_alloc(dev->_dev, cachedBin.size, e, sizeof(e));
             if (!bo) {
                 nx_shader_bin_destroy(&cachedBin);
@@ -390,6 +695,9 @@ int nx_pipeline_compile_stage(NXDevice *dev, NXFunction *fn, nx_air_stage stage,
     if (cacheable) {
         nx_stage_cache_insert(cacheKey, bin, inlineSamplers, varyingNames,
                               selfPixelMask, txfOnlyMask);
+        if (haveDiskKey)
+            nx_stage_disk_store(diskPath, diskKey, bin, inlineSamplers, varyingNames,
+                                selfPixelMask, txfOnlyMask);
     }
 
     nx_bo *bo = nx_bo_alloc(dev->_dev, bin.size, e, sizeof(e));
@@ -418,6 +726,21 @@ uint32_t nx_render_cmd_format(MTLPixelFormat fmt)
     return nx_mtl_cmd_format(fmt);
 }
 
+uint32_t nx_render_depth_sampled_format(MTLPixelFormat fmt)
+{
+    switch (fmt) {
+    case MTLPixelFormatDepth32Float:
+    case MTLPixelFormatDepth32Float_Stencil8:
+        return NX_CMD_TEX_R32F;
+    case MTLPixelFormatDepth16Unorm:
+        return NX_CMD_FMT_R16_UNORM;
+    case MTLPixelFormatDepth24Unorm_Stencil8:
+        return NX_CMD_FMT_R24_UNORM_X8;
+    default:
+        return 0;
+    }
+}
+
 uint32_t nx_render_ds_format(MTLPixelFormat depthFmt, MTLPixelFormat stencilFmt)
 {
     if (depthFmt == MTLPixelFormatDepth32Float_Stencil8)
@@ -442,10 +765,23 @@ bool nx_inline_sampler(const NmAirInlineSamplerInfo &in, nx_cmd_sampler *out)
     constexpr uint8_t address[] = {
         NX_ADDR_CLAMP_TO_BORDER, NX_ADDR_CLAMP_TO_EDGE, NX_ADDR_REPEAT, NX_ADDR_MIRROR_REPEAT,
     };
+    /* air_to_nir_cabi.h: 8=none, 0=never, 1=less, 2=leq, 3=gt, 4=geq, 5=eq, 6=neq, 7=always */
+    constexpr uint8_t kInlineCmpToMtl[9] = {
+        NX_CMP_NEVER,    /* 0: never */
+        NX_CMP_LESS,     /* 1: less */
+        NX_CMP_LEQUAL,   /* 2: less_equal */
+        NX_CMP_GREATER,  /* 3: greater */
+        NX_CMP_GEQUAL,   /* 4: greater_equal */
+        NX_CMP_EQUAL,    /* 5: equal */
+        NX_CMP_NOTEQUAL, /* 6: not_equal */
+        NX_CMP_ALWAYS,   /* 7: always */
+        NX_CMP_NEVER,    /* 8: none */
+    };
     if (in.address_s >= std::size(address) || in.address_t >= std::size(address) ||
         in.address_r >= std::size(address) || in.min_filter > 1 || in.mag_filter > 1 ||
         in.mip_filter > 2 || in.max_anisotropy < 1 || in.max_anisotropy > 16 ||
-        in.border_color > NX_BORDER_OPAQUE_WHITE || isnan(in.lod_min) || isnan(in.lod_max))
+        in.border_color > NX_BORDER_OPAQUE_WHITE || in.compare_func > 8 ||
+        isnan(in.lod_min) || isnan(in.lod_max))
         return false;
     out->present = 1;
     out->normalized = !in.unnormalized_coords;
@@ -457,6 +793,7 @@ bool nx_inline_sampler(const NmAirInlineSamplerInfo &in, nx_cmd_sampler *out)
     out->address_w = address[in.address_r];
     out->border_color = in.border_color;
     out->max_anisotropy = in.max_anisotropy;
+    out->compare_func = kInlineCmpToMtl[in.compare_func];
     out->lod_min = std::clamp(in.lod_min, 0.0f, 14.0f);
     out->lod_max = std::clamp(in.lod_max, out->lod_min, 14.0f);
     return true;
@@ -569,6 +906,16 @@ nx_cmd_sampler nx_cmd_sampler_from_mtl(NXSamplerState *s)
                              i, fname, loc - 1);
         }
     }
+    _fsTexHi = 0;
+    for (unsigned i = 0; i < NX_MAX_RENDER_TEXTURES; i++) {
+        if (_fs_bin.texture_bti[i])
+            _fsTexHi = (uint16_t)(i + 1);
+    }
+    _vsTexHi = 0;
+    for (unsigned i = 0; i < NX_MAX_RENDER_TEXTURES; i++) {
+        if (_vs_bin.texture_bti[i])
+            _vsTexHi = (uint16_t)(i + 1);
+    }
     _compiled = YES;
     nx_log_msg("render pipeline: vs=%zuB ps=%zuB vs_va=0x%llx ps_va=0x%llx",
                _vs_bin.size, _fs_bin.size,
@@ -665,28 +1012,13 @@ nx_cmd_sampler nx_cmd_sampler_from_mtl(NXSamplerState *s)
         }
     }
     if (_numDraws == _drawsCap) {
-        const unsigned newCap = _drawsCap ? std::min(_drawsCap * 2u, 2048u) : 16u;
+        const unsigned newCap = _drawsCap ? std::min(_drawsCap * 2u, 2048u) : 32u;
         auto *buf = static_cast<nx_mtl_draw *>(malloc((size_t)newCap * sizeof(nx_mtl_draw)));
         if (!buf)
             return nullptr;
-        auto direct_self_read_enabled = []() -> bool {
-        static std::atomic<uint64_t> s_last{0};
-        static std::atomic<int> s_on{1};
-        const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-        uint64_t prev = s_last.load(std::memory_order_relaxed);
-        if (now - prev > 1000000000ull &&
-            s_last.compare_exchange_strong(prev, now, std::memory_order_relaxed)) {
-            s_on.store(access("/Library/XeGfx/nodirectselfread", F_OK) != 0 ? 1 : 0, std::memory_order_relaxed);
-        }
-        return s_on.load(std::memory_order_relaxed) != 0;
-    };
-    const bool useDirectSelfRead = direct_self_read_enabled() &&
-                                   _colorLevel == 0 && _colorTexture.mipmapLevelCount == 1;
-
-    for (unsigned i = 0; i < _numDraws; i++) {
-            new (&buf[i]) nx_mtl_draw(std::move(_draws[i]));
-            _draws[i].~nx_mtl_draw();
-        }
+        /* Transfer strong ObjC pointer ownership bitwise (zero retain/release churn). */
+        if (_draws && _numDraws)
+            memcpy((void *)buf, (const void *)_draws, (size_t)_numDraws * sizeof(nx_mtl_draw));
         free(_draws);
         _draws = buf;
         _drawsCap = newCap;
@@ -698,24 +1030,43 @@ nx_cmd_sampler nx_cmd_sampler_from_mtl(NXSamplerState *s)
     d.vertexCount = vertexCount;
     d.instanceCount = instanceCount;
     d.pipeline = _pipeline;
-    for (unsigned i = 0; i < NX_MAX_RENDER_BUFFERS; i++) {
-        d.vertexBuffers[i] = _vertexBuffers[i];
-        d.fragmentBuffers[i] = _fragmentBuffers[i];
+    for (unsigned i = 0; i < _vertexBufHi; i++) {
+        if (_vertexBuffers[i].buffer)
+            d.vertexBuffers[i] = _vertexBuffers[i];
     }
-    for (unsigned i = 0; i < NX_MAX_RENDER_TEXTURES; i++) {
-        d.vertexTextures[i] = _vertexTextures[i];
-        d.fragmentTextures[i] = _fragmentTextures[i];
+    for (unsigned i = 0; i < _fragBufHi; i++) {
+        if (_fragmentBuffers[i].buffer)
+            d.fragmentBuffers[i] = _fragmentBuffers[i];
     }
-    for (unsigned i = 0; i < NX_MAX_RENDER_SAMPLERS; i++) {
-        d.vertexSamplers[i] = _vertexSamplers[i];
-        d.fragmentSamplers[i] = _fragmentSamplers[i];
+    for (unsigned i = 0; i < _vertexTexHi; i++) {
+        if (_vertexTextures[i])
+            d.vertexTextures[i] = _vertexTextures[i];
+    }
+    for (unsigned i = 0; i < _fragTexHi; i++) {
+        if (_fragmentTextures[i])
+            d.fragmentTextures[i] = _fragmentTextures[i];
+    }
+    for (unsigned i = 0; i < _vertexSampHi; i++) {
+        if (_vertexSamplers[i])
+            d.vertexSamplers[i] = _vertexSamplers[i];
+        d.haveVertexSamplerLod[i] = _haveVertexSamplerLod[i];
+        d.vertexSamplerLodMin[i] = _vertexSamplerLodMin[i];
+        d.vertexSamplerLodMax[i] = _vertexSamplerLodMax[i];
+    }
+    for (unsigned i = 0; i < _fragSampHi; i++) {
+        if (_fragmentSamplers[i])
+            d.fragmentSamplers[i] = _fragmentSamplers[i];
         d.haveSamplerLod[i] = _haveSamplerLod[i];
         d.samplerLodMin[i] = _samplerLodMin[i];
         d.samplerLodMax[i] = _samplerLodMax[i];
     }
+    d.vertexTexHi = _vertexTexHi;
+    d.fragTexHi = _fragTexHi;
+    d.vertexBufHi = _vertexBufHi;
+    d.fragBufHi = _fragBufHi;
     /* Tier-1 Argument Buffer 解包：air-to-nir (!tier2_argbuf) 将 argument buffer
      * 内各字段 [[id(N)]] 降级为离散 metal_index=N，此处把绑定的 argument buffer 影子表展开。 */
-    for (unsigned i = 0; i < NX_MAX_RENDER_BUFFERS; i++) {
+    for (unsigned i = 0; i < _vertexBufHi; i++) {
         NXBuffer *vb = _vertexBuffers[i].buffer;
         if (vb && __atomic_load_n(&vb->_hasArgBufEntries, __ATOMIC_ACQUIRE)) {
             std::vector<nx_argbuf_entry> entries;
@@ -724,15 +1075,19 @@ nx_cmd_sampler nx_cmd_sampler_from_mtl(NXSamplerState *s)
                 if (e.kind == NX_ARGBUF_BUFFER && e.slotIndex < NX_MAX_RENDER_BUFFERS &&
                     [e.resource isKindOfClass:[NXBuffer class]]) {
                     d.vertexBuffers[e.slotIndex] = {(NXBuffer *)e.resource, e.bufferOffset};
+                    if (e.slotIndex + 1 > d.vertexBufHi) d.vertexBufHi = (uint8_t)(e.slotIndex + 1);
                 } else if (e.kind == NX_ARGBUF_TEXTURE && e.slotIndex < NX_MAX_RENDER_TEXTURES &&
                            [e.resource isKindOfClass:[NXTexture class]]) {
                     d.vertexTextures[e.slotIndex] = (NXTexture *)e.resource;
+                    if (e.slotIndex + 1 > d.vertexTexHi) d.vertexTexHi = (uint16_t)(e.slotIndex + 1);
                 } else if (e.kind == NX_ARGBUF_SAMPLER && e.slotIndex < NX_MAX_RENDER_SAMPLERS &&
                            [e.resource isKindOfClass:[NXSamplerState class]]) {
                     d.vertexSamplers[e.slotIndex] = (NXSamplerState *)e.resource;
                 }
             }
         }
+    }
+    for (unsigned i = 0; i < _fragBufHi; i++) {
         NXBuffer *fb = _fragmentBuffers[i].buffer;
         if (fb && __atomic_load_n(&fb->_hasArgBufEntries, __ATOMIC_ACQUIRE)) {
             std::vector<nx_argbuf_entry> entries;
@@ -741,9 +1096,11 @@ nx_cmd_sampler nx_cmd_sampler_from_mtl(NXSamplerState *s)
                 if (e.kind == NX_ARGBUF_BUFFER && e.slotIndex < NX_MAX_RENDER_BUFFERS &&
                     [e.resource isKindOfClass:[NXBuffer class]]) {
                     d.fragmentBuffers[e.slotIndex] = {(NXBuffer *)e.resource, e.bufferOffset};
+                    if (e.slotIndex + 1 > d.fragBufHi) d.fragBufHi = (uint8_t)(e.slotIndex + 1);
                 } else if (e.kind == NX_ARGBUF_TEXTURE && e.slotIndex < NX_MAX_RENDER_TEXTURES &&
                            [e.resource isKindOfClass:[NXTexture class]]) {
                     d.fragmentTextures[e.slotIndex] = (NXTexture *)e.resource;
+                    if (e.slotIndex + 1 > d.fragTexHi) d.fragTexHi = (uint16_t)(e.slotIndex + 1);
                 } else if (e.kind == NX_ARGBUF_SAMPLER && e.slotIndex < NX_MAX_RENDER_SAMPLERS &&
                            [e.resource isKindOfClass:[NXSamplerState class]]) {
                     d.fragmentSamplers[e.slotIndex] = (NXSamplerState *)e.resource;
@@ -768,6 +1125,11 @@ nx_cmd_sampler nx_cmd_sampler_from_mtl(NXSamplerState *s)
     d.cullMode = (uint8_t)_cullMode;
     d.frontWinding = (uint8_t)_frontWinding;
     d.triangleFillMode = (uint8_t)_triangleFillMode;
+    d.depthClipMode = (uint8_t)_depthClipMode;
+    d.depthBiasEnable = _depthBiasEnable;
+    d.depthBias = _depthBias;
+    d.depthBiasSlope = _depthBiasSlope;
+    d.depthBiasClamp = _depthBiasClamp;
     memcpy(d.blendColor, _blendColor, sizeof(d.blendColor));
     return &d;
 }
@@ -775,6 +1137,14 @@ nx_cmd_sampler nx_cmd_sampler_from_mtl(NXSamplerState *s)
 - (void)setCullMode:(MTLCullMode)cullMode { _cullMode = cullMode; }
 - (void)setFrontFacingWinding:(MTLWinding)frontFacingWinding { _frontWinding = frontFacingWinding; }
 - (void)setTriangleFillMode:(MTLTriangleFillMode)fillMode { _triangleFillMode = fillMode; }
+- (void)setDepthClipMode:(MTLDepthClipMode)depthClipMode { _depthClipMode = depthClipMode; }
+- (void)setDepthBias:(float)depthBias slopeScale:(float)slopeScale clamp:(float)clamp
+{
+    _depthBias = depthBias;
+    _depthBiasSlope = slopeScale;
+    _depthBiasClamp = clamp;
+    _depthBiasEnable = (depthBias != 0.0f || slopeScale != 0.0f || clamp != 0.0f);
+}
 
 - (void)setBlendColorRed:(float)red green:(float)green blue:(float)blue alpha:(float)alpha
 {
@@ -954,8 +1324,12 @@ nx_cmd_sampler nx_cmd_sampler_from_mtl(NXSamplerState *s)
 
 - (void)setVertexBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
-    if (index < NX_MAX_RENDER_BUFFERS)
-        _vertexBuffers[index] = {nx_render_buffer(_device, buffer), offset};
+    if (index < NX_MAX_RENDER_BUFFERS) {
+        NXBuffer *nb = nx_render_buffer(_device, buffer);
+        _vertexBuffers[index] = {nb, offset};
+        if (nb && index + 1 > _vertexBufHi)
+            _vertexBufHi = (uint8_t)(index + 1);
+    }
 }
 - (void)setVertexBuffers:(const id<MTLBuffer> __unsafe_unretained *)buffers
                  offsets:(const NSUInteger *)offsets
@@ -963,9 +1337,12 @@ nx_cmd_sampler nx_cmd_sampler_from_mtl(NXSamplerState *s)
 {
     for (NSUInteger i = 0; i < range.length; i++) {
         const NSUInteger idx = range.location + i;
-        if (idx < NX_MAX_RENDER_BUFFERS)
-            _vertexBuffers[idx] = {buffers ? nx_render_buffer(_device, buffers[i]) : nil,
-                                   offsets ? offsets[i] : 0};
+        if (idx < NX_MAX_RENDER_BUFFERS) {
+            NXBuffer *nb = buffers ? nx_render_buffer(_device, buffers[i]) : nil;
+            _vertexBuffers[idx] = {nb, offsets ? offsets[i] : 0};
+            if (nb && idx + 1 > _vertexBufHi)
+                _vertexBufHi = (uint8_t)(idx + 1);
+        }
     }
 }
 - (void)setVertexBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index
@@ -996,8 +1373,12 @@ nx_cmd_sampler nx_cmd_sampler_from_mtl(NXSamplerState *s)
 }
 - (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
 {
-    if (index < NX_MAX_RENDER_BUFFERS)
-        _vertexBuffers[index] = [self nx_allocInlineBytes:bytes length:length];
+    if (index < NX_MAX_RENDER_BUFFERS) {
+        nx_mtl_buffer_binding b = [self nx_allocInlineBytes:bytes length:length];
+        _vertexBuffers[index] = b;
+        if (b.buffer && index + 1 > _vertexBufHi)
+            _vertexBufHi = (uint8_t)(index + 1);
+    }
 }
 - (void)setVertexBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset
         attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index
@@ -1028,8 +1409,12 @@ nx_cmd_sampler nx_cmd_sampler_from_mtl(NXSamplerState *s)
 }
 - (void)setFragmentBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
-    if (index < NX_MAX_RENDER_BUFFERS)
-        _fragmentBuffers[index] = {nx_render_buffer(_device, buffer), offset};
+    if (index < NX_MAX_RENDER_BUFFERS) {
+        NXBuffer *nb = nx_render_buffer(_device, buffer);
+        _fragmentBuffers[index] = {nb, offset};
+        if (nb && index + 1 > _fragBufHi)
+            _fragBufHi = (uint8_t)(index + 1);
+    }
 }
 - (void)setFragmentBuffers:(const id<MTLBuffer> __unsafe_unretained *)buffers
                    offsets:(const NSUInteger *)offsets
@@ -1037,9 +1422,12 @@ nx_cmd_sampler nx_cmd_sampler_from_mtl(NXSamplerState *s)
 {
     for (NSUInteger i = 0; i < range.length; i++) {
         const NSUInteger idx = range.location + i;
-        if (idx < NX_MAX_RENDER_BUFFERS)
-            _fragmentBuffers[idx] = {buffers ? nx_render_buffer(_device, buffers[i]) : nil,
-                                     offsets ? offsets[i] : 0};
+        if (idx < NX_MAX_RENDER_BUFFERS) {
+            NXBuffer *nb = buffers ? nx_render_buffer(_device, buffers[i]) : nil;
+            _fragmentBuffers[idx] = {nb, offsets ? offsets[i] : 0};
+            if (nb && idx + 1 > _fragBufHi)
+                _fragBufHi = (uint8_t)(idx + 1);
+        }
     }
 }
 - (void)setFragmentBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index
@@ -1049,14 +1437,22 @@ nx_cmd_sampler nx_cmd_sampler_from_mtl(NXSamplerState *s)
 }
 - (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
 {
-    if (index < NX_MAX_RENDER_BUFFERS)
-        _fragmentBuffers[index] = [self nx_allocInlineBytes:bytes length:length];
+    if (index < NX_MAX_RENDER_BUFFERS) {
+        nx_mtl_buffer_binding b = [self nx_allocInlineBytes:bytes length:length];
+        _fragmentBuffers[index] = b;
+        if (b.buffer && index + 1 > _fragBufHi)
+            _fragBufHi = (uint8_t)(index + 1);
+    }
 }
 - (void)setFragmentTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index
 {
-    if (index < NX_MAX_RENDER_TEXTURES)
-        _fragmentTextures[index] = [texture isKindOfClass:[NXTexture class]] &&
+    if (index < NX_MAX_RENDER_TEXTURES) {
+        NXTexture *nt = [texture isKindOfClass:[NXTexture class]] &&
             texture.device == _device ? (NXTexture *)texture : nil;
+        _fragmentTextures[index] = nt;
+        if (nt && index + 1 > _fragTexHi)
+            _fragTexHi = (uint16_t)(index + 1);
+    }
 }
 - (void)setFragmentTextures:(const id<MTLTexture> __unsafe_unretained *)textures
                   withRange:(NSRange)range
@@ -1065,16 +1461,23 @@ nx_cmd_sampler nx_cmd_sampler_from_mtl(NXSamplerState *s)
         const NSUInteger idx = range.location + i;
         if (idx < NX_MAX_RENDER_TEXTURES) {
             id<MTLTexture> tex = textures ? textures[i] : nil;
-            _fragmentTextures[idx] = [tex isKindOfClass:[NXTexture class]] &&
+            NXTexture *nt = [tex isKindOfClass:[NXTexture class]] &&
                 tex.device == _device ? (NXTexture *)tex : nil;
+            _fragmentTextures[idx] = nt;
+            if (nt && idx + 1 > _fragTexHi)
+                _fragTexHi = (uint16_t)(idx + 1);
         }
     }
 }
 - (void)setVertexTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index
 {
-    if (index < NX_MAX_RENDER_TEXTURES)
-        _vertexTextures[index] = [texture isKindOfClass:[NXTexture class]] &&
+    if (index < NX_MAX_RENDER_TEXTURES) {
+        NXTexture *nt = [texture isKindOfClass:[NXTexture class]] &&
             texture.device == _device ? (NXTexture *)texture : nil;
+        _vertexTextures[index] = nt;
+        if (nt && index + 1 > _vertexTexHi)
+            _vertexTexHi = (uint16_t)(index + 1);
+    }
 }
 - (void)setVertexTextures:(const id<MTLTexture> __unsafe_unretained *)textures
                 withRange:(NSRange)range
@@ -1083,17 +1486,23 @@ nx_cmd_sampler nx_cmd_sampler_from_mtl(NXSamplerState *s)
         const NSUInteger idx = range.location + i;
         if (idx < NX_MAX_RENDER_TEXTURES) {
             id<MTLTexture> tex = textures ? textures[i] : nil;
-            _vertexTextures[idx] = [tex isKindOfClass:[NXTexture class]] &&
+            NXTexture *nt = [tex isKindOfClass:[NXTexture class]] &&
                 tex.device == _device ? (NXTexture *)tex : nil;
+            _vertexTextures[idx] = nt;
+            if (nt && idx + 1 > _vertexTexHi)
+                _vertexTexHi = (uint16_t)(idx + 1);
         }
     }
 }
 - (void)setFragmentSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index
 {
     if (index < NX_MAX_RENDER_SAMPLERS) {
-        _fragmentSamplers[index] = [sampler isKindOfClass:[NXSamplerState class]] &&
+        NXSamplerState *ns = [sampler isKindOfClass:[NXSamplerState class]] &&
             sampler.device == _device ? (NXSamplerState *)sampler : nil;
+        _fragmentSamplers[index] = ns;
         _haveSamplerLod[index] = false;
+        if (ns && index + 1 > _fragSampHi)
+            _fragSampHi = (uint8_t)(index + 1);
     }
 }
 - (void)setFragmentSamplerStates:(const id<MTLSamplerState> __unsafe_unretained *)samplers
@@ -1103,9 +1512,12 @@ nx_cmd_sampler nx_cmd_sampler_from_mtl(NXSamplerState *s)
         const NSUInteger idx = range.location + i;
         if (idx < NX_MAX_RENDER_SAMPLERS) {
             id<MTLSamplerState> s = samplers ? samplers[i] : nil;
-            _fragmentSamplers[idx] = [s isKindOfClass:[NXSamplerState class]] &&
+            NXSamplerState *ns = [s isKindOfClass:[NXSamplerState class]] &&
                 s.device == _device ? (NXSamplerState *)s : nil;
+            _fragmentSamplers[idx] = ns;
             _haveSamplerLod[idx] = false;
+            if (ns && idx + 1 > _fragSampHi)
+                _fragSampHi = (uint8_t)(idx + 1);
         }
     }
 }
@@ -1115,11 +1527,14 @@ nx_cmd_sampler nx_cmd_sampler_from_mtl(NXSamplerState *s)
                         atIndex:(NSUInteger)index
 {
     if (index < NX_MAX_RENDER_SAMPLERS) {
-        _fragmentSamplers[index] = [sampler isKindOfClass:[NXSamplerState class]] &&
+        NXSamplerState *ns = [sampler isKindOfClass:[NXSamplerState class]] &&
             sampler.device == _device ? (NXSamplerState *)sampler : nil;
+        _fragmentSamplers[index] = ns;
         _haveSamplerLod[index] = true;
         _samplerLodMin[index] = lodMinClamp;
         _samplerLodMax[index] = lodMaxClamp;
+        if (index + 1 > _fragSampHi)
+            _fragSampHi = (uint8_t)(index + 1);
     }
 }
 - (void)setFragmentSamplerStates:(const id<MTLSamplerState> __unsafe_unretained *)samplers
@@ -1131,19 +1546,27 @@ nx_cmd_sampler nx_cmd_sampler_from_mtl(NXSamplerState *s)
         const NSUInteger idx = range.location + i;
         if (idx < NX_MAX_RENDER_SAMPLERS) {
             id<MTLSamplerState> s = samplers ? samplers[i] : nil;
-            _fragmentSamplers[idx] = [s isKindOfClass:[NXSamplerState class]] &&
+            NXSamplerState *ns = [s isKindOfClass:[NXSamplerState class]] &&
                 s.device == _device ? (NXSamplerState *)s : nil;
+            _fragmentSamplers[idx] = ns;
             _haveSamplerLod[idx] = true;
             _samplerLodMin[idx] = lodMinClamps ? lodMinClamps[i] : 0.0f;
             _samplerLodMax[idx] = lodMaxClamps ? lodMaxClamps[i] : 14.0f;
+            if (idx + 1 > _fragSampHi)
+                _fragSampHi = (uint8_t)(idx + 1);
         }
     }
 }
 - (void)setVertexSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index
 {
-    if (index < NX_MAX_RENDER_SAMPLERS)
-        _vertexSamplers[index] = [sampler isKindOfClass:[NXSamplerState class]] &&
+    if (index < NX_MAX_RENDER_SAMPLERS) {
+        NXSamplerState *ns = [sampler isKindOfClass:[NXSamplerState class]] &&
             sampler.device == _device ? (NXSamplerState *)sampler : nil;
+        _vertexSamplers[index] = ns;
+        _haveVertexSamplerLod[index] = false;
+        if (ns && index + 1 > _vertexSampHi)
+            _vertexSampHi = (uint8_t)(index + 1);
+    }
 }
 - (void)setVertexSamplerStates:(const id<MTLSamplerState> __unsafe_unretained *)samplers
                      withRange:(NSRange)range
@@ -1152,8 +1575,12 @@ nx_cmd_sampler nx_cmd_sampler_from_mtl(NXSamplerState *s)
         const NSUInteger idx = range.location + i;
         if (idx < NX_MAX_RENDER_SAMPLERS) {
             id<MTLSamplerState> s = samplers ? samplers[i] : nil;
-            _vertexSamplers[idx] = [s isKindOfClass:[NXSamplerState class]] &&
+            NXSamplerState *ns = [s isKindOfClass:[NXSamplerState class]] &&
                 s.device == _device ? (NXSamplerState *)s : nil;
+            _vertexSamplers[idx] = ns;
+            _haveVertexSamplerLod[idx] = false;
+            if (ns && idx + 1 > _vertexSampHi)
+                _vertexSampHi = (uint8_t)(idx + 1);
         }
     }
 }
@@ -1162,8 +1589,20 @@ nx_cmd_sampler nx_cmd_sampler_from_mtl(NXSamplerState *s)
                   lodMaxClamps:(const float *)lodMaxClamps
                      withRange:(NSRange)range
 {
-    (void)lodMinClamps; (void)lodMaxClamps;
-    [self setVertexSamplerStates:samplers withRange:range];
+    for (NSUInteger i = 0; i < range.length; i++) {
+        const NSUInteger idx = range.location + i;
+        if (idx < NX_MAX_RENDER_SAMPLERS) {
+            id<MTLSamplerState> s = samplers ? samplers[i] : nil;
+            NXSamplerState *ns = [s isKindOfClass:[NXSamplerState class]] &&
+                s.device == _device ? (NXSamplerState *)s : nil;
+            _vertexSamplers[idx] = ns;
+            _haveVertexSamplerLod[idx] = true;
+            _vertexSamplerLodMin[idx] = lodMinClamps ? lodMinClamps[i] : 0.0f;
+            _vertexSamplerLodMax[idx] = lodMaxClamps ? lodMaxClamps[i] : 14.0f;
+            if (idx + 1 > _vertexSampHi)
+                _vertexSampHi = (uint8_t)(idx + 1);
+        }
+    }
 }
 
 static os_unfair_lock g_nx_batch_stat_lock = OS_UNFAIR_LOCK_INIT;
@@ -1346,8 +1785,32 @@ int nx_render_batch_begin(NXDevice *dev, nx_render_batch *b, NSError **err)
         nx_fail(err, @"NativeXe: GuC HWCONFIG did not report the render URB size");
         return -ENODEV;
     }
-    const uint32_t slot = dev->_renderNextSlot++ % NX_RENDER_SCRATCH_SLOTS;
-    dispatch_semaphore_wait(dev->_renderSlotFree[slot], DISPATCH_TIME_FOREVER);
+    /* Prefer already-allocated idle slots so light/sync processes don't eagerly
+     * allocate all 16 x 4 MiB WC state pools (64 MiB + 16x ~30 ms cold stalls).
+     * Still scales seamlessly up to NX_RENDER_SCRATCH_SLOTS under concurrency. */
+    uint32_t slot = UINT32_MAX;
+    for (uint32_t s = 0; s < NX_RENDER_SCRATCH_SLOTS; s++) {
+        if (!__atomic_load_n(&dev->_renderStateBO[s], __ATOMIC_ACQUIRE))
+            continue;
+        if (dispatch_semaphore_wait(dev->_renderSlotFree[s], DISPATCH_TIME_NOW) == 0) {
+            slot = s;
+            break;
+        }
+    }
+    if (slot == UINT32_MAX) {
+        for (uint32_t s = 0; s < NX_RENDER_SCRATCH_SLOTS; s++) {
+            if (__atomic_load_n(&dev->_renderStateBO[s], __ATOMIC_ACQUIRE))
+                continue;
+            if (dispatch_semaphore_wait(dev->_renderSlotFree[s], DISPATCH_TIME_NOW) == 0) {
+                slot = s;
+                break;
+            }
+        }
+    }
+    if (slot == UINT32_MAX) {
+        slot = dev->_renderNextSlot++ % NX_RENDER_SCRATCH_SLOTS;
+        dispatch_semaphore_wait(dev->_renderSlotFree[slot], DISPATCH_TIME_FOREVER);
+    }
     if (![dev nx_ensureRenderScratchSlot:slot batchBytes:(64u << 10) error:err]) {
         dispatch_semaphore_signal(dev->_renderSlotFree[slot]);
         return -ENOMEM;
@@ -1855,16 +2318,16 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
         float clear_depth;
         BOOL barrier_before;
         BOOL tex_barrier_before;
-        BOOL clear_rt1;
+        uint8_t clear_rt_idx; /* 0 = normal draw / RT0+DS clear, 1..7 = extra RT clear */
     };
-    Job stackJobs[66];
+    Job stackJobs[72];
     struct HeapJobsGuard {
         Job *ptr = nullptr;
         ~HeapJobsGuard() { free(ptr); }
     } heapJobsGuard;
     Job *jobs = stackJobs;
-    if (_numDraws > 64) {
-        heapJobsGuard.ptr = static_cast<Job *>(calloc((size_t)_numDraws + 2u, sizeof(Job)));
+    if (_numDraws + NX_MAX_COLOR_TARGETS > 72u) {
+        heapJobsGuard.ptr = static_cast<Job *>(calloc((size_t)_numDraws + NX_MAX_COLOR_TARGETS, sizeof(Job)));
         if (!heapJobsGuard.ptr) {
             nx_fail(err, @"NativeXe: out of memory for render jobs");
             return -ENOMEM;
@@ -1903,10 +2366,18 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
         clearJob.clear_depth = clearDepthValue;
         jobs[njobs++] = clearJob;
     }
-    if (clearColor1) {
-        NXRenderPipelineState *cps1 = [dev nx_clearPipelineWithColorFormat:_colorTexture1->_pixelFormat
+    for (NSUInteger ci = 1; ci < NX_MAX_COLOR_TARGETS; ci++) {
+        const bool isRT1 = (ci == 1);
+        const bool hasC = isRT1 ? hasRT1 : hasRTExtra[ci];
+        const MTLLoadAction la = isRT1 ? _loadAction1 : _loadActionExtra[ci];
+        if (!hasC || la != MTLLoadActionClear)
+            continue;
+        NXTexture *ct = isRT1 ? _colorTexture1 : _colorTextureExtra[ci];
+        const MTLClearColor cc = isRT1 ? _clearColor1 : _clearColorExtra[ci];
+        const nx_cmd_render_target &crt = isRT1 ? rt1 : rtExtra[ci];
+        NXRenderPipelineState *cpsi = [dev nx_clearPipelineWithColorFormat:ct->_pixelFormat
                                                                 writeColor:YES
-                                                                     color:_clearColor1
+                                                                     color:cc
                                                                depthFormat:MTLPixelFormatInvalid
                                                                 writeDepth:NO
                                                                 clearDepth:0.0f
@@ -1914,20 +2385,20 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
                                                               writeStencil:NO
                                                               clearStencil:0
                                                                      error:err];
-        if (!cps1)
+        if (!cpsi)
             return -EINVAL;
-        Job clearJob1{};
-        clearJob1.ps = cps1;
-        clearJob1.w = rt1.width;
-        clearJob1.h = rt1.height;
-        clearJob1.vertex_count = 3;
-        clearJob1.instance_count = 1;
-        clearJob1.clear_rt1 = YES;
-        clearJob1.clear_color[0] = (float)_clearColor1.red;
-        clearJob1.clear_color[1] = (float)_clearColor1.green;
-        clearJob1.clear_color[2] = (float)_clearColor1.blue;
-        clearJob1.clear_color[3] = (float)_clearColor1.alpha;
-        jobs[njobs++] = clearJob1;
+        Job clearJobI{};
+        clearJobI.ps = cpsi;
+        clearJobI.w = crt.width;
+        clearJobI.h = crt.height;
+        clearJobI.vertex_count = 3;
+        clearJobI.instance_count = 1;
+        clearJobI.clear_rt_idx = (uint8_t)ci;
+        clearJobI.clear_color[0] = (float)cc.red;
+        clearJobI.clear_color[1] = (float)cc.green;
+        clearJobI.clear_color[2] = (float)cc.blue;
+        clearJobI.clear_color[3] = (float)cc.alpha;
+        jobs[njobs++] = clearJobI;
     }
 
     auto direct_self_read_enabled = []() -> bool {
@@ -2052,11 +2523,13 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
         bool readsTarget = false;
         bool allTargetSelfPixel = true;
         bool allTargetTxfOnly = true;
-        for (unsigned slot = 0; slot < NX_MAX_RENDER_TEXTURES; slot++) {
+        for (unsigned slot = 0; slot < ps->_fsTexHi; slot++) {
             if (!ps->_fs_bin.texture_bti[slot])
                 continue;
             NXTexture *texture = dr.fragmentTextures[slot];
-            const bool fmt_ok = texture && nx_mtl_format_supported(texture->_pixelFormat);
+            const bool fmt_ok = texture &&
+                (nx_mtl_format_supported(texture->_pixelFormat) ||
+                 nx_render_depth_sampled_format(texture->_pixelFormat) != 0);
             const unsigned dimension = ps->_fs_bin.texture_dimension[slot];
             const bool type_ok = texture &&
                 ((dimension == 1 && texture->_textureType == MTLTextureType1DArray &&
@@ -2112,11 +2585,13 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
                     allTargetTxfOnly = false;
             }
         }
-        for (unsigned slot = 0; slot < NX_MAX_RENDER_TEXTURES; slot++) {
+        for (unsigned slot = 0; slot < ps->_vsTexHi; slot++) {
             if (!ps->_vs_bin.texture_bti[slot])
                 continue;
             NXTexture *texture = dr.vertexTextures[slot];
-            const bool fmt_ok = texture && nx_mtl_format_supported(texture->_pixelFormat);
+            const bool fmt_ok = texture &&
+                (nx_mtl_format_supported(texture->_pixelFormat) ||
+                 nx_render_depth_sampled_format(texture->_pixelFormat) != 0);
             const unsigned dimension = ps->_vs_bin.texture_dimension[slot];
             const bool type_ok = texture &&
                 ((dimension == 1 && texture->_textureType == MTLTextureType1DArray &&
@@ -2214,7 +2689,8 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
         j.target_txf_only = readsTarget && allTargetTxfOnly;
         j.writes_rt1 = hasRT1 && (ps->_fs_bin.ps.color_target_count >= 2);
         bool readsRT1 = false;
-        for (unsigned slot = 0; slot < NX_MAX_RENDER_TEXTURES; slot++) {
+        const unsigned fsTexCopy = std::max<unsigned>(dr.fragTexHi, ps->_fsTexHi);
+        for (unsigned slot = 0; slot < fsTexCopy; slot++) {
             NXTexture *tex = dr.fragmentTextures[slot];
             if (hasRT1 && ps->_fs_bin.texture_bti[slot] && tex && tex->_bo == _colorTexture1->_bo)
                 readsRT1 = true;
@@ -2225,7 +2701,8 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
                 ? targetSnapshot : tex;
         }
         j.reads_rt1 = readsRT1;
-        for (unsigned slot = 0; slot < NX_MAX_RENDER_TEXTURES; slot++)
+        const unsigned vsTexCopy = std::max<unsigned>(dr.vertexTexHi, ps->_vsTexHi);
+        for (unsigned slot = 0; slot < vsTexCopy; slot++)
             j.vs_textures[slot] = dr.vertexTextures[slot];
         for (unsigned slot = 0; slot < NX_MAX_RENDER_SAMPLERS; slot++) {
             j.samplers[slot] = dr.fragmentSamplers[slot];
@@ -2377,7 +2854,10 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
                 if (jb.vertex_buffers[bi] && bo_was_written(jb.vertex_buffers[bi]->_bo))
                     need_barrier = true;
             }
-            for (unsigned s = 0; s < NX_MAX_RENDER_TEXTURES && !need_barrier; s++) {
+            const unsigned barrierTexHi = jb.draw
+                ? std::max<unsigned>(jb.draw->fragTexHi, jb.ps ? jb.ps->_fsTexHi : 0u)
+                : (jb.ps ? jb.ps->_fsTexHi : NX_MAX_RENDER_TEXTURES);
+            for (unsigned s = 0; s < barrierTexHi && !need_barrier; s++) {
                 if (jb.textures[s]) {
                     const uint32_t tsid = jb.textures[s]->_surface ? IOSurfaceGetID(jb.textures[s]->_surface) : 0;
                     if (bo_was_written(jb.textures[s]->_bo, tsid))
@@ -2389,9 +2869,11 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
                     need_barrier = true;
                 if (jb.draw->indirectBuffer && bo_was_written(jb.draw->indirectBuffer->_bo))
                     need_barrier = true;
-                for (unsigned s = 0; s < NX_MAX_RENDER_BUFFERS && !need_barrier; s++) {
+                for (unsigned s = 0; s < jb.draw->vertexBufHi && !need_barrier; s++) {
                     if (jb.draw->vertexBuffers[s].buffer && bo_was_written(jb.draw->vertexBuffers[s].buffer->_bo))
                         need_barrier = true;
+                }
+                for (unsigned s = 0; s < jb.draw->fragBufHi && !need_barrier; s++) {
                     if (jb.draw->fragmentBuffers[s].buffer && bo_was_written(jb.draw->fragmentBuffers[s].buffer->_bo))
                         need_barrier = true;
                 }
@@ -2482,18 +2964,18 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
                              lazy_snap_enabled();
     const bool useBatchSnap = useLazySnap && batch_snap_enabled();
     const bool useSnapCoalesce = useLazySnap && snap_coalesce_enabled();
-    uint8_t coalescedStack[66]{};
+    uint8_t coalescedStack[72]{};
     struct HeapCoalesceGuard {
         uint8_t *ptr = nullptr;
         ~HeapCoalesceGuard() { free(ptr); }
     } heapCoalesceGuard;
     uint8_t *jobCoalesced = coalescedStack;
-    if (useSnapCoalesce && njobs > 66) {
+    if (useSnapCoalesce && njobs > 72) {
         heapCoalesceGuard.ptr = static_cast<uint8_t *>(calloc(njobs, 1));
         if (heapCoalesceGuard.ptr)
             jobCoalesced = heapCoalesceGuard.ptr;
     }
-    const bool canCoalesceArray = useSnapCoalesce && (njobs <= 66 || heapCoalesceGuard.ptr != nullptr);
+    const bool canCoalesceArray = useSnapCoalesce && (njobs <= 72 || heapCoalesceGuard.ptr != nullptr);
     auto job_clip_rect = [&](const Job &jb, uint32_t &ox0, uint32_t &oy0, uint32_t &ox1, uint32_t &oy1) -> bool {
         uint32_t x0 = jb.x, y0 = jb.y;
         uint32_t x1 = std::min<uint32_t>(rt.width, jb.x + jb.w);
@@ -2735,6 +3217,7 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
     uint64_t prev_ds_depth_addr = 0;
     uint64_t prev_ds_stencil_addr = 0;
     uint32_t prev_ds_w = 0, prev_ds_h = 0, prev_ds_samples = 0;
+    bool prev_raster_disabled = false;
 
     for (unsigned j = 0; j < njobs && ret == 0; j++) {
         const Job &job = jobs[j];
@@ -2809,11 +3292,11 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
                                 constexpr unsigned kMaxLookahead = 64;
                                 NxDirtyRect writtenAhead[kMaxLookahead]{};
                                 unsigned nWritten = 0;
-                                if (job.ps && job.ps->_blend.disable_mask != 0xf && !job.clear_rt1)
+                                if (job.ps && job.ps->_blend.disable_mask != 0xf && !job.clear_rt_idx)
                                     writtenAhead[nWritten++] = { nx0, ny0, nx1, ny1 };
                                 for (unsigned k = j + 1u; k < njobs && (k - j) <= kMaxLookahead; k++) {
                                     const Job &jk = jobs[k];
-                                    if (jk.clear_rt1 || jk.writes_rt1 || jk.barrier_before || jk.tex_barrier_before)
+                                    if (jk.clear_rt_idx || jk.writes_rt1 || jk.barrier_before || jk.tex_barrier_before)
                                         break;
                                     uint32_t kx0 = 0, ky0 = 0, kx1 = 0, ky1 = 0;
                                     const bool kHasClip = job_clip_rect(jk, kx0, ky0, kx1, ky1);
@@ -2846,7 +3329,7 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
                                         for (uint32_t ty = kty0; ty <= kty1; ty++)
                                             copyMask[ty] |= (dirtyRow[ty] & kxMask);
                                     }
-                                    if (kHasClip && jk.ps && jk.ps->_blend.disable_mask != 0xf && !jk.clear_rt1) {
+                                    if (kHasClip && jk.ps && jk.ps->_blend.disable_mask != 0xf && !jk.clear_rt_idx) {
                                         if (nWritten >= kMaxLookahead)
                                             break;
                                         writtenAhead[nWritten++] = { kx0, ky0, kx1, ky1 };
@@ -3186,8 +3669,10 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
         state.urb_size_kb = urb_size_kb;
         nx_cmd_draw_3d d = {};
         d.state = &state;
-        d.rt = job.clear_rt1 ? rt1 : rt;
-        const bool useMRT1 = !job.clear_rt1 && job.draw &&
+        const bool isExtraClear = (job.clear_rt_idx != 0);
+        d.rt = (job.clear_rt_idx == 1) ? rt1
+             : (job.clear_rt_idx >= 2) ? rtExtra[job.clear_rt_idx] : rt;
+        const bool useMRT1 = !isExtraClear && job.draw &&
                              job.ps->_fs_bin.ps.color_target_count >= 2 && hasRT1;
         if (useMRT1) {
             d.has_rt1 = 1;
@@ -3195,7 +3680,7 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
             d.blend1 = job.ps->_blend1;
         }
         uint32_t extraRtMask = 0;
-        if (!job.clear_rt1 && job.draw && job.ps->_fs_bin.ps.color_target_count > 2) {
+        if (!isExtraClear && job.draw && job.ps->_fs_bin.ps.color_target_count > 2) {
             for (NSUInteger ci = 2; ci < NX_MAX_COLOR_TARGETS && ci < job.ps->_fs_bin.ps.color_target_count; ci++) {
                 if (!hasRTExtra[ci])
                     continue;
@@ -3256,6 +3741,11 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
             d.cull_mode = job.draw->cullMode;
             d.front_ccw = job.draw->frontWinding;
             d.fill_lines = job.draw->triangleFillMode;
+            d.depth_clip_disable = (job.draw->depthClipMode == MTLDepthClipModeClamp) ? 1u : 0u;
+            d.depth_bias_enable = job.draw->depthBiasEnable ? 1u : 0u;
+            d.depth_bias = job.draw->depthBias;
+            d.depth_bias_slope = job.draw->depthBiasSlope;
+            d.depth_bias_clamp = job.draw->depthBiasClamp;
         }
         nx_bo *job_bos[128] = {};
         size_t job_nbos = 0;
@@ -3267,7 +3757,7 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
             if (extraRtMask & (1u << ci))
                 nx_add_render_bo(job_bos, &job_nbos, _colorTextureExtra[ci]->_bo);
         }
-        if (dsFormat && !job.clear_rt1) {
+        if (dsFormat && !isExtraClear) {
             d.ds.format = dsFormat;
             d.ds.has_depth = hasDepth ? 1u : 0u;
             d.ds.has_stencil = hasStencil ? 1u : 0u;
@@ -3365,7 +3855,7 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
         uint8_t tex_meta_up[32];
         unsigned tex_meta_n = 0;
         if (job.draw) {
-            for (unsigned slot = 0; slot < NX_MAX_RENDER_TEXTURES; slot++) {
+            for (unsigned slot = 0; slot < job.ps->_fsTexHi; slot++) {
                 const uint8_t bti = job.ps->_fs_bin.texture_bti[slot];
                 if (!bti)
                     continue;
@@ -3378,6 +3868,10 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
                 st.height = (uint32_t)tex->_height;
                 st.pitch = (uint32_t)tex->_bytesPerRow;
                 st.format = nx_render_cmd_format(tex->_pixelFormat);
+                if (!st.format) {
+                    st.format = nx_render_depth_sampled_format(tex->_pixelFormat);
+                    st.is_depth = st.format ? 1u : 0u;
+                }
                 st.mocs = 0;
                 st.dim_1d = tex->_textureType == MTLTextureType1DArray ? 1u : 0u;
                 st.array_len = (uint32_t)(tex->_arrayLength ? tex->_arrayLength : 1);
@@ -3413,7 +3907,7 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
                 }
                 nx_add_render_bo(job_bos, &job_nbos, tex->_bo);
             }
-            for (unsigned slot = 0; slot < NX_MAX_RENDER_TEXTURES; slot++) {
+            for (unsigned slot = 0; slot < job.ps->_vsTexHi; slot++) {
                 const uint8_t bti = job.ps->_vs_bin.texture_bti[slot];
                 if (!bti)
                     continue;
@@ -3426,6 +3920,10 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
                 st.height = (uint32_t)tex->_height;
                 st.pitch = (uint32_t)tex->_bytesPerRow;
                 st.format = nx_render_cmd_format(tex->_pixelFormat);
+                if (!st.format) {
+                    st.format = nx_render_depth_sampled_format(tex->_pixelFormat);
+                    st.is_depth = st.format ? 1u : 0u;
+                }
                 st.mocs = 0;
                 st.dim_1d = tex->_textureType == MTLTextureType1DArray ? 1u : 0u;
                 st.array_len = (uint32_t)(tex->_arrayLength ? tex->_arrayLength : 1);
@@ -3457,7 +3955,18 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
             for (unsigned slot = 0; slot < NX_MAX_RENDER_SAMPLERS; slot++) {
                 if (!(job.ps->_vs_bin.sampler_used_mask & (1u << slot)))
                     continue;
-                d.vs_samplers[slot] = nx_cmd_sampler_from_mtl(job.vs_samplers[slot]);
+                nx_cmd_sampler s = nx_cmd_sampler_from_mtl(job.vs_samplers[slot]);
+                if (job.draw && job.draw->haveVertexSamplerLod[slot]) {
+                    float lo = isfinite(job.draw->vertexSamplerLodMin[slot]) ? job.draw->vertexSamplerLodMin[slot] : 0.0f;
+                    float hi = isfinite(job.draw->vertexSamplerLodMax[slot]) ? job.draw->vertexSamplerLodMax[slot] : 14.0f;
+                    if (lo < 0.0f) lo = 0.0f;
+                    if (lo > 14.0f) lo = 14.0f;
+                    if (hi < lo) hi = lo;
+                    if (hi > 14.0f) hi = 14.0f;
+                    s.lod_min = lo;
+                    s.lod_max = hi;
+                }
+                d.vs_samplers[slot] = s;
             }
             for (unsigned slot = 0; slot < NX_MAX_RENDER_SAMPLERS; slot++) {
                 if (!(job.ps->_fs_bin.sampler_used_mask & (1u << slot)))
@@ -3534,13 +4043,15 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
                 clear_flush_dirty();
             }
         }
-        if (job.clear_rt1)
+        if (job.clear_rt_idx == 1)
             add_batch_bo(_colorTexture1->_bo, true, false, 0, 0);
+        else if (job.clear_rt_idx >= 2)
+            add_batch_bo(_colorTextureExtra[job.clear_rt_idx]->_bo, true, false, 0, 0);
         else
             add_batch_bo(_colorTexture->_bo, true, false, color_sid, color_up_kind);
         for (size_t k = 0; k < job_nbos; k++) {
-            bool writable = (hasDepth && !job.clear_rt1 && job_bos[k] == depthBo) ||
-                            (hasStencil && !job.clear_rt1 && job_bos[k] == stencilBo) ||
+            bool writable = (hasDepth && !isExtraClear && job_bos[k] == depthBo) ||
+                            (hasStencil && !isExtraClear && job_bos[k] == stencilBo) ||
                             (useMRT1 && job_bos[k] == _colorTexture1->_bo);
             if (!writable && extraRtMask) {
                 for (NSUInteger ci = 2; ci < NX_MAX_COLOR_TARGETS; ci++) {
@@ -3583,7 +4094,7 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
         /* reads_target 的预刷新由 direct_self_read（按 flushDirtyRow 瓦片按需发射）或 copyPs（nCopy > 0）
          * 精确控制；textureBarrier 仅对非 direct_self_read 的下一笔发射轻量 COLOR_ONLY_FLUSH（有深度写时升为完整 flush）。 */
         const bool next_tex_barrier = (j + 1 < njobs) && jobs[j + 1].tex_barrier_before;
-        const bool next_needs_full_flush = job.clear_rt1 || useMRT1 ||
+        const bool next_needs_full_flush = isExtraClear || useMRT1 ||
             ((j + 1 < njobs) && (jobs[j + 1].reads_rt1 ||
                                  jobs[j + 1].writes_rt1 || jobs[j + 1].barrier_before)) ||
             (hasStencil && d.ds.stencil_write) ||
@@ -3616,12 +4127,13 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
         const bool alwaysEndFlush = always_end_flush_enabled();
 
         bool reuse_state = false;
+        bool reuse_scissor = false;
         if (has_prev_draw && prevDrawGuard.ptr && job.draw && !noBatchOpt && prev_end_no_stall &&
             batch->pending > 0 && batch->pending == prev_batch_pending &&
             batch->sba_valid && skip_urb && batch->slice > 0 &&
             batch->instr_base == prev_instr_base && batch->instr_pages == prev_instr_pages &&
             !job.barrier_before && !job.tex_barrier_before &&
-            !job.reads_target && !job.clear_rt1) {
+            !job.reads_target && !isExtraClear) {
             const nx_cmd_state_mem *saved_state = d.state;
             const uint32_t saved_vc = d.vertex_count;
             const uint32_t saved_ic = d.instance_count;
@@ -3632,8 +4144,24 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
             const uint64_t saved_ind = d.indirect_addr;
             const int32_t saved_bv = d.indices.base_vertex;
             clear_prim_fields(d);
-            if (memcmp(&d, prevDrawGuard.ptr, sizeof(d)) == 0)
+            if (memcmp(&d, prevDrawGuard.ptr, sizeof(d)) == 0) {
                 reuse_state = true;
+            } else if (d.have_scissor == prevDrawGuard.ptr->have_scissor) {
+                const uint32_t s_sx = d.scissor_x, s_sy = d.scissor_y;
+                const uint32_t s_sw = d.scissor_width, s_sh = d.scissor_height;
+                d.scissor_x = prevDrawGuard.ptr->scissor_x;
+                d.scissor_y = prevDrawGuard.ptr->scissor_y;
+                d.scissor_width = prevDrawGuard.ptr->scissor_width;
+                d.scissor_height = prevDrawGuard.ptr->scissor_height;
+                if (memcmp(&d, prevDrawGuard.ptr, sizeof(d)) == 0) {
+                    reuse_state = true;
+                    reuse_scissor = true;
+                }
+                d.scissor_x = s_sx;
+                d.scissor_y = s_sy;
+                d.scissor_width = s_sw;
+                d.scissor_height = s_sh;
+            }
             d.state = saved_state;
             d.vertex_count = saved_vc;
             d.instance_count = saved_ic;
@@ -3644,7 +4172,7 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
             d.indirect_addr = saved_ind;
             d.indices.base_vertex = saved_bv;
         }
-        apply_state_slice(state, reuse_state ? (batch->slice - 1u) : batch->slice);
+        apply_state_slice(state, (reuse_state && !reuse_scissor) ? (batch->slice - 1u) : batch->slice);
         if (!job.draw && job.ps->_fs_bin.constant_bti[0]) {
             constexpr uint32_t kOffClearParams = 0x1C00u;
             struct NxClearParams {
@@ -3672,16 +4200,20 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
             d.ds.height == prev_ds_h &&
             d.ds.samples == prev_ds_samples;
 
+        const bool force_streamout = batch->pending &&
+            ((d.rasterization_disabled != 0) != prev_raster_disabled);
         if (noBatchOpt) {
             d.batch_flags = job.direct_self_read ? NX_CMD_DRAW_ALLOW_SELF_READ : 0u;
         } else {
             d.batch_flags = NX_CMD_DRAW_NO_FABRIC_FLUSH |
                 (batch->pending ? NX_CMD_DRAW_NO_PIPELINE_SELECT : 0u) |
+                (force_streamout ? NX_CMD_DRAW_FORCE_STREAMOUT : 0u) |
                 (batch->sba_valid ? NX_CMD_DRAW_SKIP_SBA_BTPA : 0u) |
                 (skip_urb ? NX_CMD_DRAW_SKIP_URB_ALLOC : 0u) |
                 (skipVfStall ? NX_CMD_DRAW_SKIP_VF_STALL : 0u) |
                 (job.direct_self_read ? NX_CMD_DRAW_ALLOW_SELF_READ : 0u) |
                 (reuse_state ? NX_CMD_DRAW_REUSE_STATE : 0u) |
+                (reuse_scissor ? NX_CMD_DRAW_REUSE_STATE_SCISSOR : 0u) |
                 (skip_ds_buf ? NX_CMD_DRAW_SKIP_DS_BUF : 0u) |
                 (alwaysEndFlush ? 0u : end_flush_flag);
         }
@@ -3782,7 +4314,7 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
             }
             const uint32_t rw = rx1 > rx0 ? (rx1 - rx0) : 0u;
             const uint32_t rh = ry1 > ry0 ? (ry1 - ry0) : 0u;
-            if (rw > 0 && rh > 0 && d.blend.disable_mask != 0xf && !job.clear_rt1) {
+            if (rw > 0 && rh > 0 && d.blend.disable_mask != 0xf && !isExtraClear) {
                 add_dirty_rect(rx0, ry0, rx1, ry1);
                 if (next_needs_full_flush || next_needs_color_flush)
                     clear_flush_dirty();
@@ -3877,7 +4409,7 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
         batch->urb_valid = true;
         batch->sba_valid = true;
         batch->pending++;
-        if (!reuse_state) {
+        if (!reuse_state || reuse_scissor) {
             batch->slice++;
             prev_ds_valid = true;
             prev_ds_format = d.ds.format;
@@ -3897,6 +4429,7 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
             }
         }
         prev_batch_pending = batch->pending;
+        prev_raster_disabled = (d.rasterization_disabled != 0);
         prev_end_no_stall = (!noBatchOpt && !alwaysEndFlush && end_flush_flag == NX_CMD_DRAW_NO_END_STALL);
     }
 
@@ -3937,93 +4470,312 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
             batch->snap_lru[dstSlot] = ++batch->snap_clock;
         }
     }
-    if (ret == 0 && _resolveTexture &&
-        (_storeAction == MTLStoreActionMultisampleResolve ||
-         _storeAction == MTLStoreActionStoreAndMultisampleResolve) &&
-        _colorTexture.sampleCount > 1) {
-        NXRenderPipelineState *resPs = [dev nx_resolvePipelineWithSampleCount:_colorTexture.sampleCount
-                                                                  colorFormat:_resolveTexture->_pixelFormat
+    for (NSUInteger ri = 0; ri < NX_MAX_COLOR_TARGETS && ret == 0; ri++) {
+        NXTexture *srcTex = (ri == 0) ? _colorTexture : (ri == 1 ? _colorTexture1 : _colorTextureExtra[ri]);
+        const MTLStoreAction sa = (ri == 0) ? _storeAction : (ri == 1 ? _storeAction1 : _storeActionExtra[ri]);
+        NXTexture *resTex = (ri == 0) ? _resolveTexture : _resolveTextureExtra[ri];
+        const NSUInteger resLv = (ri == 0) ? _resolveLevel : _resolveLevelExtra[ri];
+        if (!srcTex || !resTex ||
+            (sa != MTLStoreActionMultisampleResolve &&
+             sa != MTLStoreActionStoreAndMultisampleResolve) ||
+            srcTex.sampleCount <= 1)
+            continue;
+        const nx_cmd_render_target &srcRt = (ri == 0) ? rt : (ri == 1 ? rt1 : rtExtra[ri]);
+        NXRenderPipelineState *resPs = [dev nx_resolvePipelineWithSampleCount:srcTex.sampleCount
+                                                                  colorFormat:resTex->_pixelFormat
                                                                         error:err];
         if (!resPs) {
             ret = -ENOTSUP;
+            break;
+        }
+        if (batch->pending &&
+            (batch->slice >= NX_RENDER_STATE_SLICES ||
+             batch->n_bos >= NX_RENDER_BATCH_MAX_BOS - 6)) {
+            ret = flush_batch(batch->slice >= NX_RENDER_STATE_SLICES ? 2u : 1u);
+            if (ret == 0)
+                clear_flush_dirty();
+        }
+        if (ret != 0)
+            break;
+        if (batch->pending)
+            nx_cmd_render_color_flush(batch->cb);
+        const uint64_t rvs = nx_bo_gpu_addr(resPs->_vs_bo);
+        const uint64_t rps = nx_bo_gpu_addr(resPs->_fs_bo);
+        const uint32_t rvs_urb = resPs->_vs_bin.vs.urb_entry_size ? resPs->_vs_bin.vs.urb_entry_size : 1u;
+        add_batch_bo(srcTex->_bo, false);
+        add_batch_bo(resTex->_bo, true);
+        add_batch_bo(resPs->_vs_bo, false);
+        add_batch_bo(resPs->_fs_bo, false);
+        nx_cmd_state_mem rstate = {};
+        rstate.pci_device = pci_device;
+        rstate.urb_size_kb = urb_size_kb;
+        apply_state_slice(rstate, batch->slice);
+        ensure_instr_range(0, rvs, resPs->_vs_bin.size, rps, resPs->_fs_bin.size);
+        rstate.instr_base = batch->instr_base;
+        rstate.instr_pages = batch->instr_pages;
+        nx_cmd_draw_3d rd = {};
+        rd.state = &rstate;
+        rd.rt.addr = nx_bo_gpu_addr(resTex->_bo);
+        rd.rt.width = (uint32_t)resTex->_width;
+        rd.rt.height = (uint32_t)resTex->_height;
+        rd.rt.pitch = (uint32_t)resTex->_bytesPerRow;
+        rd.rt.format = nx_render_cmd_format(resTex->_pixelFormat);
+        rd.rt.levels = 1;
+        rd.rt.tiled = resTex->_tiled ? 1u : 0u;
+        rd.rt.samples = 1;
+        if (resLv && resLv < resTex.mipmapLevelCount) {
+            const nx_cmd_texture_level &rlv = resTex->_levels[resLv];
+            if (rlv.width && rlv.height && rlv.pitch && rlv.offset) {
+                rd.rt.width = rlv.width;
+                rd.rt.height = rlv.height;
+                rd.rt.pitch = rlv.pitch;
+                rd.rt.offset = rlv.offset;
+            }
+        }
+        rd.sampled_textures[0] = srcRt;
+        rd.sampled_textures[0].levels = 1;
+        rd.width = rd.rt.width;
+        rd.height = rd.rt.height;
+        rd.pipe.vs_addr = rvs;
+        rd.pipe.vs_size = resPs->_vs_bin.size;
+        rd.pipe.vs = resPs->_vs_bin.vs;
+        rd.pipe.ps_addr = rps;
+        rd.pipe.ps_size = resPs->_fs_bin.size;
+        rd.pipe.ps = resPs->_fs_bin.ps;
+        rd.vertex_count = 3;
+        rd.instance_count = 1;
+        rd.flip_y = 1;
+        const bool res_skip_urb = batch->urb_valid && batch->last_vs_urb_size == rvs_urb;
+        rd.batch_flags = NX_CMD_DRAW_NO_FABRIC_FLUSH |
+            (batch->pending ? NX_CMD_DRAW_NO_PIPELINE_SELECT : 0u) |
+            (batch->sba_valid ? NX_CMD_DRAW_SKIP_SBA_BTPA : 0u) |
+            (res_skip_urb ? NX_CMD_DRAW_SKIP_URB_ALLOC : 0u) |
+            NX_CMD_DRAW_COLOR_ONLY_FLUSH;
+        rd.texture_bti[0] = resPs->_fs_bin.texture_bti[0];
+        ret = nx_cmd_render_draw(batch->cb, &rd);
+        if (ret == 0) {
+            batch->last_vs_urb_size = rvs_urb;
+            batch->urb_valid = true;
+            batch->sba_valid = true;
+            batch->pending++;
+            batch->slice++;
         } else {
+            char rerr[256] = {};
+            nx_cmd_render_last_error(rerr, sizeof(rerr));
+            nx_fail(err, [NSString stringWithFormat:@"NativeXe: MSAA resolve[%lu] draw failed: %s",
+                          (unsigned long)ri, rerr[0] ? rerr : "unknown"]);
+        }
+    }
+    if (ret == 0) {
+        const bool doDepthRes = _depthTexture && _depthResolveTexture &&
+            (_depthStoreAction == MTLStoreActionMultisampleResolve ||
+             _depthStoreAction == MTLStoreActionStoreAndMultisampleResolve) &&
+            _depthTexture.sampleCount > 1 && _depthTexture->_bo && _depthResolveTexture->_bo;
+        NXTexture *srcStencilTex = _stencilTexture ? _stencilTexture
+            : ((passDepthFmt == MTLPixelFormatDepth32Float_Stencil8 ||
+                passDepthFmt == MTLPixelFormatDepth24Unorm_Stencil8) ? _depthTexture : nil);
+        nx_bo *srcStencilBo = srcStencilTex
+            ? (srcStencilTex->_stencil_bo ? srcStencilTex->_stencil_bo : srcStencilTex->_bo) : NULL;
+        nx_bo *resStencilBo = _stencilResolveTexture
+            ? (_stencilResolveTexture->_stencil_bo ? _stencilResolveTexture->_stencil_bo
+                                                   : _stencilResolveTexture->_bo) : NULL;
+        const bool doStencilRes = srcStencilTex && _stencilResolveTexture &&
+            (_stencilStoreAction == MTLStoreActionMultisampleResolve ||
+             _stencilStoreAction == MTLStoreActionStoreAndMultisampleResolve) &&
+            srcStencilTex.sampleCount > 1 && srcStencilBo && resStencilBo;
+
+        auto emit_ds_resolve = [&](bool depthOn, bool stencilOn) -> int {
+            NXTexture *targetTex = depthOn ? _depthResolveTexture : _stencilResolveTexture;
+            const NSUInteger samples = depthOn ? _depthTexture.sampleCount : srcStencilTex.sampleCount;
+            const MTLPixelFormat dFmt = depthOn ? _depthResolveTexture->_pixelFormat : MTLPixelFormatInvalid;
+            const MTLPixelFormat sFmt = stencilOn ? _stencilResolveTexture->_pixelFormat : MTLPixelFormatInvalid;
+            const BOOL sampleDepthForIdx = stencilOn && !depthOn &&
+                _stencilResolveFilter == MTLMultisampleStencilResolveFilterDepthResolvedSample &&
+                doDepthRes && _depthResolveFilter != MTLMultisampleDepthResolveFilterSample0 &&
+                _depthTexture.sampleCount == srcStencilTex.sampleCount;
+            NXRenderPipelineState *resPs = [dev nx_depthStencilResolvePipelineWithSampleCount:samples
+                                                                                  depthFormat:dFmt
+                                                                                  depthFilter:_depthResolveFilter
+                                                                                stencilFormat:sFmt
+                                                                                stencilFilter:_stencilResolveFilter
+                                                                          sampleDepthForIndex:sampleDepthForIdx
+                                                                                        error:err];
+            if (!resPs)
+                return -ENOTSUP;
+            NXTexture *dummy = [dev nx_dsResolveDummyTextureWithWidth:targetTex->_width
+                                                              height:targetTex->_height];
+            if (!dummy || !dummy->_bo) {
+                nx_fail(err, @"NativeXe: failed to allocate dummy RT for D/S MSAA resolve");
+                return -ENOMEM;
+            }
             if (batch->pending &&
                 (batch->slice >= NX_RENDER_STATE_SLICES ||
-                 batch->n_bos >= NX_RENDER_BATCH_MAX_BOS - 6)) {
-                ret = flush_batch(batch->slice >= NX_RENDER_STATE_SLICES ? 2u : 1u);
-                if (ret == 0)
-                    clear_flush_dirty();
+                 batch->n_bos >= NX_RENDER_BATCH_MAX_BOS - 8)) {
+                int fr = flush_batch(batch->slice >= NX_RENDER_STATE_SLICES ? 2u : 1u);
+                if (fr != 0)
+                    return fr;
+                clear_flush_dirty();
             }
-            if (ret == 0) {
-                if (batch->pending)
-                    nx_cmd_render_color_flush(batch->cb);
-                const uint64_t rvs = nx_bo_gpu_addr(resPs->_vs_bo);
-                const uint64_t rps = nx_bo_gpu_addr(resPs->_fs_bo);
-                const uint32_t rvs_urb = resPs->_vs_bin.vs.urb_entry_size ? resPs->_vs_bin.vs.urb_entry_size : 1u;
-                add_batch_bo(_colorTexture->_bo, false);
-                add_batch_bo(_resolveTexture->_bo, true);
-                add_batch_bo(resPs->_vs_bo, false);
-                add_batch_bo(resPs->_fs_bo, false);
-                nx_cmd_state_mem rstate = {};
-                rstate.pci_device = pci_device;
-                rstate.urb_size_kb = urb_size_kb;
-                apply_state_slice(rstate, batch->slice);
-                ensure_instr_range(0, rvs, resPs->_vs_bin.size, rps, resPs->_fs_bin.size);
-                rstate.instr_base = batch->instr_base;
-                rstate.instr_pages = batch->instr_pages;
-                nx_cmd_draw_3d rd = {};
-                rd.state = &rstate;
-                rd.rt.addr = nx_bo_gpu_addr(_resolveTexture->_bo);
-                rd.rt.width = (uint32_t)_resolveTexture->_width;
-                rd.rt.height = (uint32_t)_resolveTexture->_height;
-                rd.rt.pitch = (uint32_t)_resolveTexture->_bytesPerRow;
-                rd.rt.format = nx_render_cmd_format(_resolveTexture->_pixelFormat);
-                rd.rt.levels = 1;
-                rd.rt.tiled = _resolveTexture->_tiled ? 1u : 0u;
-                rd.rt.samples = 1;
-                if (_resolveLevel && _resolveLevel < _resolveTexture.mipmapLevelCount) {
-                    const nx_cmd_texture_level &rlv = _resolveTexture->_levels[_resolveLevel];
-                    if (rlv.width && rlv.height && rlv.pitch && rlv.offset) {
-                        rd.rt.width = rlv.width;
-                        rd.rt.height = rlv.height;
-                        rd.rt.pitch = rlv.pitch;
-                        rd.rt.offset = rlv.offset;
-                    }
-                }
-                rd.sampled_textures[0] = rt;
-                rd.sampled_textures[0].levels = 1;
-                rd.width = rd.rt.width;
-                rd.height = rd.rt.height;
-                rd.pipe.vs_addr = rvs;
-                rd.pipe.vs_size = resPs->_vs_bin.size;
-                rd.pipe.vs = resPs->_vs_bin.vs;
-                rd.pipe.ps_addr = rps;
-                rd.pipe.ps_size = resPs->_fs_bin.size;
-                rd.pipe.ps = resPs->_fs_bin.ps;
-                rd.vertex_count = 3;
-                rd.instance_count = 1;
-                rd.flip_y = 1;
-                const bool res_skip_urb = batch->urb_valid && batch->last_vs_urb_size == rvs_urb;
-                rd.batch_flags = NX_CMD_DRAW_NO_FABRIC_FLUSH |
-                    (batch->pending ? NX_CMD_DRAW_NO_PIPELINE_SELECT : 0u) |
-                    (batch->sba_valid ? NX_CMD_DRAW_SKIP_SBA_BTPA : 0u) |
-                    (res_skip_urb ? NX_CMD_DRAW_SKIP_URB_ALLOC : 0u) |
-                    NX_CMD_DRAW_COLOR_ONLY_FLUSH;
+            if (batch->pending)
+                nx_cmd_render_barrier(batch->cb);
+            const uint64_t rvs = nx_bo_gpu_addr(resPs->_vs_bo);
+            const uint64_t rps = nx_bo_gpu_addr(resPs->_fs_bo);
+            const uint32_t rvs_urb = resPs->_vs_bin.vs.urb_entry_size ? resPs->_vs_bin.vs.urb_entry_size : 1u;
+            add_batch_bo(dummy->_bo, true);
+            add_batch_bo(resPs->_vs_bo, false);
+            add_batch_bo(resPs->_fs_bo, false);
+            if (depthOn) {
+                add_batch_bo(_depthTexture->_bo, false);
+                add_batch_bo(_depthResolveTexture->_bo, true);
+                if (_depthResolveTexture->_stencil_bo)
+                    add_batch_bo(_depthResolveTexture->_stencil_bo, stencilOn);
+            }
+            if (stencilOn) {
+                add_batch_bo(srcStencilBo, false);
+                add_batch_bo(resStencilBo, true);
+                if (sampleDepthForIdx)
+                    add_batch_bo(_depthTexture->_bo, false);
+            }
+            nx_cmd_state_mem rstate = {};
+            rstate.pci_device = pci_device;
+            rstate.urb_size_kb = urb_size_kb;
+            apply_state_slice(rstate, batch->slice);
+            ensure_instr_range(0, rvs, resPs->_vs_bin.size, rps, resPs->_fs_bin.size);
+            rstate.instr_base = batch->instr_base;
+            rstate.instr_pages = batch->instr_pages;
+            nx_cmd_draw_3d rd = {};
+            rd.state = &rstate;
+            rd.rt.addr = nx_bo_gpu_addr(dummy->_bo);
+            rd.rt.width = (uint32_t)dummy->_width;
+            rd.rt.height = (uint32_t)dummy->_height;
+            rd.rt.pitch = (uint32_t)dummy->_bytesPerRow;
+            rd.rt.format = nx_render_cmd_format(dummy->_pixelFormat);
+            rd.rt.levels = 1;
+            rd.rt.tiled = dummy->_tiled ? 1u : 0u;
+            rd.rt.samples = 1;
+            rd.blend.disable_mask = 0xf;
+            rd.width = rd.rt.width;
+            rd.height = rd.rt.height;
+            rd.pipe.vs_addr = rvs;
+            rd.pipe.vs_size = resPs->_vs_bin.size;
+            rd.pipe.vs = resPs->_vs_bin.vs;
+            rd.pipe.ps_addr = rps;
+            rd.pipe.ps_size = resPs->_fs_bin.size;
+            rd.pipe.ps = resPs->_fs_bin.ps;
+            rd.vertex_count = 3;
+            rd.instance_count = 1;
+            rd.flip_y = 1;
+
+            auto fill_src_depth = [&](nx_cmd_render_target &st) {
+                st.addr = nx_bo_gpu_addr(_depthTexture->_bo);
+                st.width = (uint32_t)_depthTexture->_width;
+                st.height = (uint32_t)_depthTexture->_height;
+                st.pitch = (uint32_t)_depthTexture->_bytesPerRow;
+                st.format = nx_render_depth_sampled_format(_depthTexture->_pixelFormat);
+                st.levels = 1;
+                st.tiled = 1;
+                st.samples = (uint32_t)_depthTexture.sampleCount;
+                st.is_depth = 1;
+            };
+            auto fill_src_stencil = [&](nx_cmd_render_target &st) {
+                st.addr = nx_bo_gpu_addr(srcStencilBo);
+                st.width = (uint32_t)srcStencilTex->_width;
+                st.height = (uint32_t)srcStencilTex->_height;
+                st.pitch = (uint32_t)srcStencilTex->_stencilBytesPerRow;
+                st.format = NX_CMD_FMT_R8_UINT;
+                st.levels = 1;
+                st.tiled = 1;
+                st.samples = (uint32_t)srcStencilTex.sampleCount;
+                st.is_stencil = 1;
+            };
+
+            if (depthOn && stencilOn) {
+                const uint32_t dfmt = nx_render_ds_format(dFmt, dFmt);
+                rd.ds.format = dfmt;
+                rd.ds.has_depth = 1;
+                rd.ds.has_stencil = 1;
+                rd.ds.depth_addr = nx_bo_gpu_addr(_depthResolveTexture->_bo);
+                rd.ds.stencil_addr = nx_bo_gpu_addr(resStencilBo);
+                fill_src_depth(rd.sampled_textures[0]);
+                fill_src_stencil(rd.sampled_textures[1]);
                 rd.texture_bti[0] = resPs->_fs_bin.texture_bti[0];
-                ret = nx_cmd_render_draw(batch->cb, &rd);
-                if (ret == 0) {
-                    batch->last_vs_urb_size = rvs_urb;
-                    batch->urb_valid = true;
-                    batch->sba_valid = true;
-                    batch->pending++;
-                    batch->slice++;
-                } else {
-                    char rerr[256] = {};
-                    nx_cmd_render_last_error(rerr, sizeof(rerr));
-                    nx_fail(err, [NSString stringWithFormat:@"NativeXe: MSAA resolve draw failed: %s",
-                                  rerr[0] ? rerr : "unknown"]);
+                rd.texture_bti[1] = resPs->_fs_bin.texture_bti[1];
+            } else if (depthOn) {
+                const bool resCombined = (dFmt == MTLPixelFormatDepth32Float_Stencil8 ||
+                                          dFmt == MTLPixelFormatDepth24Unorm_Stencil8);
+                rd.ds.format = nx_render_ds_format(dFmt, resCombined ? dFmt : MTLPixelFormatInvalid);
+                rd.ds.has_depth = 1;
+                rd.ds.has_stencil = resCombined ? 1u : 0u;
+                rd.ds.depth_addr = nx_bo_gpu_addr(_depthResolveTexture->_bo);
+                rd.ds.stencil_addr = resCombined ? nx_bo_gpu_addr(_depthResolveTexture->_stencil_bo) : 0;
+                fill_src_depth(rd.sampled_textures[0]);
+                rd.texture_bti[0] = resPs->_fs_bin.texture_bti[0];
+            } else {
+                rd.ds.format = NX_CMD_DS_STENCIL8;
+                rd.ds.has_depth = 0;
+                rd.ds.has_stencil = 1;
+                rd.ds.stencil_addr = nx_bo_gpu_addr(resStencilBo);
+                fill_src_stencil(rd.sampled_textures[0]);
+                rd.texture_bti[0] = resPs->_fs_bin.texture_bti[0];
+                if (sampleDepthForIdx) {
+                    fill_src_depth(rd.sampled_textures[1]);
+                    rd.texture_bti[1] = resPs->_fs_bin.texture_bti[1];
                 }
             }
+            rd.ds.width = rd.rt.width;
+            rd.ds.height = rd.rt.height;
+            rd.ds.samples = 1;
+            if (depthOn) {
+                rd.ds.depth_test = 1;
+                rd.ds.depth_write = 1;
+                rd.ds.depth_compare = NX_CMP_ALWAYS;
+            }
+            if (stencilOn) {
+                nx_cmd_stencil_face face{};
+                face.compare = NX_CMP_ALWAYS;
+                face.fail = NX_STENCIL_KEEP;
+                face.depth_fail = NX_STENCIL_KEEP;
+                face.pass = NX_STENCIL_REPLACE;
+                face.read_mask = 0xff;
+                face.write_mask = 0xff;
+                rd.ds.stencil_test = 1;
+                rd.ds.stencil_write = 1;
+                rd.ds.front = face;
+                rd.ds.back = face;
+            }
+            const bool res_skip_urb = batch->urb_valid && batch->last_vs_urb_size == rvs_urb;
+            rd.batch_flags = NX_CMD_DRAW_NO_FABRIC_FLUSH |
+                (batch->pending ? NX_CMD_DRAW_NO_PIPELINE_SELECT : 0u) |
+                (batch->sba_valid ? NX_CMD_DRAW_SKIP_SBA_BTPA : 0u) |
+                (res_skip_urb ? NX_CMD_DRAW_SKIP_URB_ALLOC : 0u);
+            int r = nx_cmd_render_draw(batch->cb, &rd);
+            if (r == 0) {
+                batch->last_vs_urb_size = rvs_urb;
+                batch->urb_valid = true;
+                batch->sba_valid = true;
+                batch->pending++;
+                batch->slice++;
+            } else {
+                char rerr[256] = {};
+                nx_cmd_render_last_error(rerr, sizeof(rerr));
+                nx_fail(err, [NSString stringWithFormat:@"NativeXe: D/S MSAA resolve draw failed: %s",
+                              rerr[0] ? rerr : "unknown"]);
+            }
+            return r;
+        };
+
+        const bool combinedDSRes = doDepthRes && doStencilRes &&
+            _depthResolveTexture == _stencilResolveTexture &&
+            _depthTexture == srcStencilTex &&
+            (_depthResolveTexture->_pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ||
+             _depthResolveTexture->_pixelFormat == MTLPixelFormatDepth24Unorm_Stencil8);
+        if (combinedDSRes) {
+            ret = emit_ds_resolve(true, true);
+        } else {
+            if (doDepthRes)
+                ret = emit_ds_resolve(true, false);
+            if (ret == 0 && doStencilRes)
+                ret = emit_ds_resolve(false, true);
         }
     }
     batch->enc_ns += (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t_enc0);
@@ -4059,12 +4811,18 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
 {
     (void)depthPlane;
     (void)yInvert;
-    if (colorAttachmentIndex == 0 &&
-        [texture isKindOfClass:[NXTexture class]] &&
-        texture.device == _device) {
+    if (colorAttachmentIndex >= NX_MAX_COLOR_TARGETS ||
+        ![texture isKindOfClass:[NXTexture class]] ||
+        texture.device != _device)
+        return;
+    if (colorAttachmentIndex == 0) {
         _resolveTexture = (NXTexture *)texture;
         _resolveLevel = level;
         _resolveSlice = slice;
+    } else {
+        _resolveTextureExtra[colorAttachmentIndex] = (NXTexture *)texture;
+        _resolveLevelExtra[colorAttachmentIndex] = level;
+        _resolveSliceExtra[colorAttachmentIndex] = slice;
     }
 }
 
@@ -4074,7 +4832,15 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
                          level:(NSUInteger)level
                        yInvert:(BOOL)yInvert
 {
-    (void)texture; (void)slice; (void)depthPlane; (void)level; (void)yInvert;
+    (void)depthPlane;
+    (void)yInvert;
+    if (![texture isKindOfClass:[NXTexture class]] || texture.device != _device) {
+        _depthResolveTexture = nil;
+        return;
+    }
+    _depthResolveTexture = (NXTexture *)texture;
+    _depthResolveLevel = level;
+    _depthResolveSlice = slice;
 }
 
 - (void)setStencilResolveTexture:(id<MTLTexture>)texture
@@ -4083,7 +4849,15 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
                            level:(NSUInteger)level
                          yInvert:(BOOL)yInvert
 {
-    (void)texture; (void)slice; (void)depthPlane; (void)level; (void)yInvert;
+    (void)depthPlane;
+    (void)yInvert;
+    if (![texture isKindOfClass:[NXTexture class]] || texture.device != _device) {
+        _stencilResolveTexture = nil;
+        return;
+    }
+    _stencilResolveTexture = (NXTexture *)texture;
+    _stencilResolveLevel = level;
+    _stencilResolveSlice = slice;
 }
 
 - (void)setViewports:(const MTLViewport *)viewports count:(NSUInteger)count
@@ -4103,10 +4877,13 @@ int nx_render_batch_flush(nx_render_batch *b, NSError **err)
                   lodMaxClamp:(float)lodMaxClamp
                       atIndex:(NSUInteger)index
 {
-    (void)sampler;
-    (void)lodMinClamp;
-    (void)lodMaxClamp;
-    (void)index;
+    if (index < NX_MAX_RENDER_SAMPLERS) {
+        _vertexSamplers[index] = [sampler isKindOfClass:[NXSamplerState class]] &&
+            sampler.device == _device ? (NXSamplerState *)sampler : nil;
+        _haveVertexSamplerLod[index] = true;
+        _vertexSamplerLodMin[index] = lodMinClamp;
+        _vertexSamplerLodMax[index] = lodMaxClamp;
+    }
 }
 
 @end
