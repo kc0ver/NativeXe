@@ -51,6 +51,60 @@ static struct mtx xg_fd_mtx;
 static volatile u_int xg_fd_mtx_state;
 static volatile u_int xg_fd_openfiles;
 
+/* PM gate: keeps new DRM ioctls/rw asleep while i915 is suspended, without blocking in-flight waits or close */
+static struct mtx xg_pm_mtx;
+static struct cv xg_pm_cv;
+static volatile u_int xg_pm_mtx_state;
+static int xg_pm_suspended;
+
+static void
+xg_pm_init(void)
+{
+	if (__predict_false(atomic_load_acq_int(&xg_pm_mtx_state) != 2)) {
+		if (atomic_cmpset_int(&xg_pm_mtx_state, 0, 1)) {
+			mtx_init(&xg_pm_mtx, "xgpm", NULL, MTX_DEF);
+			cv_init(&xg_pm_cv, "xgpm");
+			atomic_store_rel_int(&xg_pm_mtx_state, 2);
+		} else {
+			while (atomic_load_acq_int(&xg_pm_mtx_state) != 2)
+				cpu_spinwait();
+		}
+	}
+}
+
+void
+xg_fd_pm_suspend(void)
+{
+	xg_pm_init();
+	mtx_lock(&xg_pm_mtx);
+	xg_pm_suspended = 1;
+	mtx_unlock(&xg_pm_mtx);
+}
+
+void
+xg_fd_pm_resume(void)
+{
+	xg_pm_init();
+	mtx_lock(&xg_pm_mtx);
+	xg_pm_suspended = 0;
+	cv_broadcast(&xg_pm_cv);
+	mtx_unlock(&xg_pm_mtx);
+}
+
+static int
+xg_fd_pm_wait(void)
+{
+	int err = 0;
+
+	if (__predict_false(atomic_load_acq_int(&xg_pm_mtx_state) != 2))
+		return (0);
+	mtx_lock(&xg_pm_mtx);
+	while (xg_pm_suspended && err == 0)
+		err = cv_wait_sig(&xg_pm_cv, &xg_pm_mtx);
+	mtx_unlock(&xg_pm_mtx);
+	return (err);
+}
+
 /* who holds xg_fd_mtx, for debug.xegfx_fd when something blocks under a /dev/dri lookup (N-236) */
 static void *volatile xg_fd_lock_owner;
 static const char *volatile xg_fd_lock_where;
@@ -1259,6 +1313,9 @@ xg_fd_dev_ioctl(int inst, int pid, unsigned long cmd, void *data, int fflags)
 	struct file *fp;
 	int error = ENOTTY;
 
+	if ((error = xg_fd_pm_wait()) != 0)
+		return (error);
+	error = ENOTTY;
 	if (xg_fd_inst_fget(inst, pid, &fp) != 0)
 		return (pid == XG_FD_ANYPID ? ENXIO : EBADF);
 	/* group 'N', DRM_IOCTL_GET_PCIINFO ('d' 0x15), and DRM_IOCTL_GEM_CLOSE ('d' 0x09, for sync userptr flush) */
@@ -1300,6 +1357,8 @@ xg_fd_dev_rw(int inst, int write, unsigned long long uaddr, unsigned long len, l
 	int error;
 
 	*done = 0;
+	if ((error = xg_fd_pm_wait()) != 0)
+		return (error);
 	if (xg_fd_inst_fget(inst, XG_FD_ANYPID, &fp) != 0)
 		return (ENXIO);
 	xg_fd_sync_nonblock(fp, nonblock);

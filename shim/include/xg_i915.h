@@ -59,6 +59,10 @@ int xg_flip_unmap(unsigned int slot, unsigned long long surface_bytes);
 int xg_i915_gt_act_mhz(void);
 int xg_i915_gt_min_mhz(int set_mhz);
 int xg_i915_gt_max_mhz(void);
+/* system sleep / wake: suspend/resume GEM, GGTT, IRQs, GT, and GuC (IOPCIFamily owns PCI D-state) */
+int xg_i915_suspend(void);
+int xg_i915_resume(void);
+int xg_i915_is_suspended(void);
 
 #ifdef __cplusplus
 }

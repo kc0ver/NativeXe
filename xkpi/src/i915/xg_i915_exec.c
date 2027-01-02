@@ -22,7 +22,21 @@
 
 #include "gt/intel_gt_regs.h"
 #include "gt/intel_rps.h"
+#include "gem/i915_gem_pm.h"
+#include "i915_irq.h"
+#include "intel_pcode.h"
+#include "intel_runtime_pm.h"
+#include "intel_uncore.h"
 #include "xg_i915.h"
+
+extern void xg_pm_mark(const char *step);
+
+static int xg_gtawake_level;
+static int xg_i915_suspended;
+static unsigned long long xg_bootfb_off;
+static unsigned long long xg_bootfb_sz;
+static gen8_pte_t *xg_bootfb_ptes;
+static unsigned int xg_bootfb_npages;
 
 static struct drm_i915_private *
 xg_i915_find(struct pci_dev **pdevp)
@@ -93,6 +107,7 @@ xg_i915_gtawake(int level)
 		n++;
 	}
 	pci_dev_put(pdev);
+	xg_gtawake_level = level;
 	printf("xegfx: gtawake %d held on %d GTs\n", level, n);
 	return (n);
 }
@@ -222,6 +237,10 @@ xg_i915_reserve_bootfb(unsigned long long offset, unsigned long long size)
 	mutex_lock(&ggtt->vm.mutex);
 	err = i915_gem_gtt_reserve(&ggtt->vm, NULL, &node, size, offset, I915_COLOR_UNEVICTABLE, PIN_NOEVICT);
 	mutex_unlock(&ggtt->vm.mutex);
+	if (err == 0) {
+		xg_bootfb_off = offset;
+		xg_bootfb_sz = size;
+	}
 	pci_dev_put(pdev);
 	return (err);
 }
@@ -400,4 +419,161 @@ xg_i915_gt_max_mhz(void)
 	mhz = (int)intel_rps_get_max_frequency(&to_gt(i915)->rps);
 	pci_dev_put(pdev);
 	return (mhz);
+}
+
+/*
+ * System sleep/wake for the headless i915 stack (i915_disable_display=1).
+ * IOPCIFamily owns PCI config save/restore and D0<->D3 transitions on GFX0@2,
+ * so we do NOT call pci_disable_device() or pci_set_power_state().
+ */
+static void
+xg_bootfb_save_ptes(struct i915_ggtt *ggtt)
+{
+	unsigned int i, n;
+	gen8_pte_t __iomem *src;
+
+	if (xg_bootfb_sz == 0 || ggtt == NULL || ggtt->gsm == NULL)
+		return;
+	if (xg_bootfb_off >= ggtt->vm.total)
+		return;
+	n = (unsigned int)(xg_bootfb_sz >> 12);
+	if (n == 0)
+		return;
+	if (xg_bootfb_ptes == NULL) {
+		xg_bootfb_ptes = kvcalloc(n, sizeof(*xg_bootfb_ptes), GFP_KERNEL);
+		if (xg_bootfb_ptes == NULL) {
+			printf("xegfx: pm: failed to allocate %u bootfb PTE slots\n", n);
+			return;
+		}
+		xg_bootfb_npages = n;
+	}
+	src = (gen8_pte_t __iomem *)ggtt->gsm + (xg_bootfb_off >> 12);
+	for (i = 0; i < xg_bootfb_npages; i++)
+		xg_bootfb_ptes[i] = readq(&src[i]);
+}
+
+static void
+xg_bootfb_restore_ptes(struct i915_ggtt *ggtt)
+{
+	unsigned int i;
+	gen8_pte_t __iomem *dst;
+
+	if (xg_bootfb_ptes == NULL || xg_bootfb_npages == 0 || ggtt == NULL || ggtt->gsm == NULL)
+		return;
+	if (xg_bootfb_off >= ggtt->vm.total)
+		return;
+	dst = (gen8_pte_t __iomem *)ggtt->gsm + (xg_bootfb_off >> 12);
+	for (i = 0; i < xg_bootfb_npages; i++)
+		writeq(xg_bootfb_ptes[i], &dst[i]);
+	xg_flip_flush(ggtt);
+}
+
+int
+xg_i915_is_suspended(void)
+{
+	return (xg_i915_suspended);
+}
+
+int
+xg_i915_suspend(void)
+{
+	struct pci_dev *pdev = NULL;
+	struct drm_i915_private *i915;
+	struct intel_gt *gt;
+	unsigned int i;
+
+	if (xg_i915_suspended)
+		return (0);
+	i915 = xg_i915_find(&pdev);
+	if (i915 == NULL)
+		return (-ENODEV);
+
+	printf("xegfx: pm: suspending i915 (gtawake=%d)\n", xg_gtawake_level);
+	xg_pm_mark("susp-enter");
+	disable_rpm_wakeref_asserts(&i915->runtime_pm);
+
+	xg_pm_mark("susp-gem");
+	i915_gem_suspend(i915);
+	xg_pm_mark("susp-irq");
+	intel_irq_suspend(i915);
+	xg_pm_mark("susp-ptes");
+	xg_bootfb_save_ptes(to_gt(i915)->ggtt);
+	xg_pm_mark("susp-ggtt");
+	i915_ggtt_suspend(to_gt(i915)->ggtt);
+	xg_pm_mark("susp-drain");
+	i915_gem_drain_freed_objects(i915);
+
+	xg_pm_mark("susp-late");
+	if (xg_gtawake_level > 0) {
+		/* Avoid GEM_BUG_ON(gt->awake) inside intel_gt_suspend_late() when gtawake holds a wakeref */
+		for_each_gt(gt, i915, i)
+			intel_uc_suspend(&gt->uc);
+	} else {
+		i915_gem_suspend_late(i915);
+	}
+	xg_pm_mark("susp-uncore");
+	for_each_gt(gt, i915, i)
+		intel_uncore_suspend(gt->uncore);
+
+	enable_rpm_wakeref_asserts(&i915->runtime_pm);
+	xg_i915_suspended = 1;
+	pci_dev_put(pdev);
+	xg_pm_mark("susp-done");
+	printf("xegfx: pm: i915 suspended\n");
+	return (0);
+}
+
+int
+xg_i915_resume(void)
+{
+	struct pci_dev *pdev = NULL;
+	struct drm_i915_private *i915;
+	struct intel_gt *gt;
+	unsigned int i;
+	int err = 0;
+
+	if (!xg_i915_suspended)
+		return (0);
+	i915 = xg_i915_find(&pdev);
+	if (i915 == NULL)
+		return (-ENODEV);
+
+	printf("xegfx: pm: resuming i915\n");
+	xg_pm_mark("res-enter");
+	disable_rpm_wakeref_asserts(&i915->runtime_pm);
+
+	xg_pm_mark("res-early");
+	for_each_gt(gt, i915, i)
+		intel_gt_resume_early(gt);
+
+	xg_pm_mark("res-pcode");
+	for_each_gt(gt, i915, i) {
+		int r = intel_pcode_init(gt->uncore);
+		if (r && !err) {
+			printf("xegfx: pm: gt%u intel_pcode_init failed: %d\n", i, r);
+			err = r;
+		}
+	}
+
+	xg_pm_mark("res-ggtt");
+	i915_ggtt_enable_hw(i915);
+	i915_ggtt_resume(to_gt(i915)->ggtt);
+	xg_bootfb_restore_ptes(to_gt(i915)->ggtt);
+
+	xg_pm_mark("res-pat");
+	for_each_gt(gt, i915, i)
+		if (GRAPHICS_VER(gt->i915) >= 8)
+			setup_private_pat(gt);
+
+	xg_pm_mark("res-irq");
+	intel_irq_resume(i915);
+	xg_pm_mark("res-gem");
+	i915_gem_resume(i915);
+
+	enable_rpm_wakeref_asserts(&i915->runtime_pm);
+	xg_i915_suspended = 0;
+	pci_dev_put(pdev);
+	xg_pm_mark("res-done");
+	printf("xegfx: pm: i915 resumed (err=%d)\n", err);
+	return (err);
 }

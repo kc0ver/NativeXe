@@ -45,6 +45,9 @@ int	xg_fd_dev_rw(int inst, int write, unsigned long long uaddr, unsigned long le
 int	xg_fd_dev_poll(int inst, int which);
 /* pid that opened the instance, -1 when it is not open; true only at that moment, so nothing may rely on it later */
 int	xg_fd_inst_owner(int inst);
+/* system sleep / wake gate: block new DRM ioctls/rw until resume */
+void	xg_fd_pm_suspend(void);
+void	xg_fd_pm_resume(void);
 
 /*
  * XNU side: open/close/ioctl on an instance through the XeGfxAccel 'XGDR' user client, for callers whose sandbox

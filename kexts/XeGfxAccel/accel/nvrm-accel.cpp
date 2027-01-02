@@ -24,6 +24,7 @@
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/pwr_mgt/IOPMpowerState.h>
 #include "IOAccelerator.h"
 #include "IOGraphicsAccelerator2.h"
 #include "IOAccelEventMachineFast2.h"
@@ -78,6 +79,7 @@ static constexpr unsigned kNvTempFirstMs     = 5000;
 extern "C" {   // kern/thread_call.h and kern/clock.h clash with the family headers here, so the KPIs are declared by hand
 struct thread_call *thread_call_allocate(void (*func)(void *, void *), void *param0);
 int thread_call_enter_delayed(struct thread_call *call, uint64_t deadline);
+int thread_call_cancel(struct thread_call *call);
 void clock_interval_to_deadline(uint32_t interval, uint32_t scale_factor, uint64_t *result);
 uint64_t mach_absolute_time(void);
 void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
@@ -89,7 +91,27 @@ static void nvaccelInstallSysctl(void);
 #ifdef NMX_XEGFX
 extern SInt64 gCntPipeInit;
 static void nvXeTraceStart(void);
+static void nvXePmQuiesce(void);
+static void nvXePmResume(void);
 #endif
+static IOPMPowerState gNvAccelPowerStates[2] = {
+    { kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    { kIOPMPowerStateVersion1, kIOPMPowerOn | kIOPMDeviceUsable | kIOPMInitialDeviceState,
+      kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
+};
+static unsigned long gNvAccelPmState = 1;
+static volatile SInt32 gNvAccelPmSuspended;
+static unsigned int gNvAccelPmSuspends;
+static unsigned int gNvAccelPmResumes;
+static int nvaccel_pm_sysctl SYSCTL_HANDLER_ARGS
+{
+    char b[128];
+    snprintf(b, sizeof b, "state %lu susp %d suspends %u resumes %u",
+             gNvAccelPmState, (int)gNvAccelPmSuspended, gNvAccelPmSuspends, gNvAccelPmResumes);
+    return SYSCTL_OUT(req, b, strlen(b) + 1);
+}
+SYSCTL_PROC(_debug, OID_AUTO, nmxaccel_pm, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, 0, 0,
+            nvaccel_pm_sysctl, "A", "XeGfxAccel power management state and suspend/resume counters");
 static int gNvAccelArmed = 0;
 // 1 once the headless check restored the plugin name without arming (no NVIDIA display head). The Metal plugin reads it:
 // a headless GPU hands frames to another GPU's WindowServer through system memory, so IOSurfaces must be copied out.
@@ -477,6 +499,7 @@ public:
     IONotifier *fFBNote = nullptr;
     IONotifier *fIntelNote = nullptr;
     IONotifier *fBootNote = nullptr;   // NMX_XEGFX: Apple's boot framebuffer on the iGPU
+    bool fPmJoined = false;
     static NVAccel *gAccel;
     IOService *fFB = nullptr;
     IOService *volatile fFBs[kNvMaxFB] = {};
@@ -1018,6 +1041,25 @@ public:
             fRegLock = IOLockAlloc();
             ALOG("multi-head: up to %u heads, registration lock %p%s", kNvMaxFB, fRegLock,
                  fRegLock ? "" : " -- NULL: two sysctl writers could interleave a registration");
+            PMinit();
+            IOService *pmParent = nullptr;
+#ifdef NMX_XEGFX
+            if (OSDictionary *rm = serviceMatching("XeGfxResident")) {
+                pmParent = copyMatchingService(rm);
+                rm->release();
+            }
+#endif
+            if (pmParent) {
+                pmParent->joinPMtree(this);
+                ALOG("power management registered under %s", pmParent->getName() ? pmParent->getName() : "XeGfxResident");
+                pmParent->release();
+            } else {
+                provider->joinPMtree(this);
+                ALOG("power management registered under %s", provider->getName() ? provider->getName() : "provider");
+            }
+            registerPowerDriver(this, gNvAccelPowerStates, 2);
+            changePowerStateTo(1);
+            fPmJoined = true;
 #if defined(NMX_XEGFX)
             // over XeGfx the Intel GPU owns the built-in panel: NMIntelFB publishes it as head 4 and WindowServer
             // composites here once debug.nvaccelfb=1 registered it; frames reach the panel through the CPU copy path
@@ -1140,8 +1182,37 @@ public:
         d->release();
     }
 
+    virtual IOReturn setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) APPLE_KEXT_OVERRIDE {
+        (void)whatDevice;
+        if (powerStateOrdinal == 0) {
+            if (!gNvAccelPmSuspended) {
+                __atomic_store_n(&gNvAccelPmSuspended, 1, __ATOMIC_RELEASE);
+                if (fTempTimer) fTempTimer->cancelTimeout();
+#ifdef NMX_XEGFX
+                nvXePmQuiesce();
+#endif
+                gNvAccelPmSuspends++;
+                ALOG("pm: suspended");
+            }
+            gNvAccelPmState = 0;
+        } else {
+            gNvAccelPmState = 1;
+            if (gNvAccelPmSuspended) {
+                __atomic_store_n(&gNvAccelPmSuspended, 0, __ATOMIC_RELEASE);
+                if (fTempTimer) fTempTimer->setTimeoutMS(kNvTempIntervalMs);
+#ifdef NMX_XEGFX
+                nvXePmResume();
+#endif
+                gNvAccelPmResumes++;
+                ALOG("pm: resumed");
+            }
+        }
+        return kIOPMAckImplied;
+    }
+
     virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE {
         ALOG("stop");
+        if (fPmJoined) { PMstop(); fPmJoined = false; }
         stopTemperature();
         IOGraphicsAccelerator2::stop(provider);
     }
@@ -1919,10 +1990,14 @@ static void nvXeZcReleaseExcept(unsigned keepA, unsigned keepB)
 static void nvXeZcRestore(volatile uint32_t *r, int p)
 {
     if (!gZcHeldN || gZcLive == ~0u) return;
-    const uint32_t surf = 0x7019c + p * 0x1000, live = 0x701ac + p * 0x1000;
+    const uint32_t ctl = 0x70180 + p * 0x1000, surf = 0x7019c + p * 0x1000, live = 0x701ac + p * 0x1000;
     r[surf / 4] = gZcBootSurf;
-    if (nvXeZcLatched(r, live, gZcBootSurf)) { gZcLive = ~0u; nvXeZcReleaseOthers(~0u); }
-    else OSAddAtomic64(1, &gCntZcLatchMiss);
+    if (!(r[ctl / 4] & 0x80000000u) || nvXeZcLatched(r, live, gZcBootSurf)) {
+        gZcLive = ~0u;
+        nvXeZcReleaseOthers(~0u);
+    } else {
+        OSAddAtomic64(1, &gCntZcLatchMiss);
+    }
     OSAddAtomic64(1, &gCntZcRestore);
 }
 static bool nvAccelXeZcFlip(IOPCIDevice *pci, IOSurface *s, unsigned h, unsigned pitch, uint32_t *wantOut = nullptr)
@@ -2044,6 +2119,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
 {
     NVPIPE_CNT(gCntPipePerform);
     if (!gNvIop) return (IOReturn)0xe00002c7;
+    if (__atomic_load_n(&gNvAccelPmSuspended, __ATOMIC_ACQUIRE)) return kIOReturnSuccess;
     if (!txn) NVIOP_FAIL(kIOReturnBadArgument, "performTransaction(NULL)");
     NVAccel *a = NVAccel::gAccel;
     unsigned head = 0;
@@ -2497,7 +2573,7 @@ static void nvXeBoostWork(void *, void *)
 }
 static void nvXeBoostKick(void)
 {
-    if (gXeBoostUs <= 0) return;
+    if (gXeBoostUs <= 0 || __atomic_load_n(&gNvAccelPmSuspended, __ATOMIC_ACQUIRE)) return;
     if (!gXeBoostLock) {
         IOLock *l = IOLockAlloc();
         if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gXeBoostLock)) IOLockFree(l);
@@ -2574,6 +2650,7 @@ static void nvXeAsyncRun(void *, void *)
 static bool nvXeAsyncStart(void *pipe, IOPCIDevice *pci, IOSurface *s, unsigned h, unsigned pitch)
 {
     if (!gXeAsync || !gSurfGpuOn || !pipe || !pci || !s) return false;
+    if (__atomic_load_n(&gNvAccelPmSuspended, __ATOMIC_ACQUIRE)) return false;
     NVXeAsync *e = &gXeAs;
     if (!gXeAsLock) { IOLock *l = IOLockAlloc(); if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gXeAsLock)) IOLockFree(l); }
     if (!gXeAsLock) return false;
@@ -2679,6 +2756,7 @@ static void nvaccelInstallSysctl(void)
       sysctl_register_oid(&sysctl__debug_nvaccel_pipe_complete); sysctl_register_oid(&sysctl__debug_nvaccel_pipe_perform); }
     nvXeTraceStart();
 #endif
+    sysctl_register_oid(&sysctl__debug_nmxaccel_pm);
     sysctl_register_oid(&sysctl__debug_nvaccel_heads_published); sysctl_register_oid(&sysctl__debug_nvaccel_heads_registered);
     sysctl_register_oid(&sysctl__debug_nvaccel_heads_piped);
     gSysctlInstalled = true;
@@ -3674,6 +3752,7 @@ static void nvXeTraceFire(void *, void *)
             if (fn) fn->release();
         }
     }
+    if (__atomic_load_n(&gNvAccelPmSuspended, __ATOMIC_ACQUIRE)) return;
     uint64_t dl;
     clock_interval_to_deadline(5, 1000000000u, &dl);
     thread_call_enter_delayed(gXeTraceCall, dl);
@@ -3683,6 +3762,46 @@ static void nvXeTraceStart(void)
     if (gXeTraceCall) return;
     gXeTraceCall = thread_call_allocate(&nvXeTraceFire, nullptr);
     if (gXeTraceCall) nvXeTraceFire(nullptr, nullptr);
+}
+static void nvXePmQuiesce(void)
+{
+    if (gXeTraceCall) thread_call_cancel(gXeTraceCall);
+    if (gXeBoostCall) thread_call_cancel(gXeBoostCall);
+    if (gXeBoostExpireCall) thread_call_cancel(gXeBoostExpireCall);
+    if (gXeBoostLock) {
+        IOLockLock(gXeBoostLock);
+        gXeBoostFloor = 0;
+        gXeBoostSaved = 0;
+        IOLockUnlock(gXeBoostLock);
+    }
+    if (gXeAsLock) {
+        IOSurface *drop = nullptr;
+        IOLockLock(gXeAsLock);
+        drop = gXeAs.next;
+        gXeAs.next = nullptr;
+        IOLockUnlock(gXeAsLock);
+        if (drop) ((OSObject *)drop)->release();
+        for (int i = 0; i < 200 && __atomic_load_n(&gXeAs.busy, __ATOMIC_ACQUIRE); i++)
+            IOSleep(1);
+    }
+    if (gZcLock) {
+        IOLockLock(gZcLock);
+        if (gZcHeldN) {
+            if (gXeMmio && gIopVblPipe >= 0)
+                nvXeZcRestore((volatile uint32_t *)gXeMmio->getVirtualAddress(), gIopVblPipe);
+            if (gZcLive == ~0u)
+                nvXeZcReleaseOthers(~0u);
+        }
+        IOLockUnlock(gZcLock);
+    }
+}
+static void nvXePmResume(void)
+{
+    if (gXeTraceCall) {
+        uint64_t dl;
+        clock_interval_to_deadline(5, 1000000000u, &dl);
+        thread_call_enter_delayed(gXeTraceCall, dl);
+    }
 }
 #endif
 

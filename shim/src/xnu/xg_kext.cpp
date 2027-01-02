@@ -12,6 +12,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IONVRAM.h>
 #include <IOKit/pci/IOPCIDevice.h>
+#include <IOKit/pwr_mgt/IOPMpowerState.h>
 #include <architecture/i386/pio.h>
 #include <kern/thread_call.h>
 #include <kern/kern_types.h>
@@ -86,17 +87,48 @@ extern unsigned int xg_spin_long;
 unsigned long long xg_spin_where(char *b, unsigned long n);
 /* the firmware's console image, when pipe A scans it out at probe; i915's stolen allocator starts after it */
 unsigned long long xg_boot_fb_phys, xg_boot_fb_size;
+void xg_pm_mark(const char *step);
+}
+
+void
+xg_pm_mark(const char *step)
+{
+	IORegistryEntry *o;
+
+	if (!step || (o = IORegistryEntry::fromPath("/options", gIODTPlane)) == nullptr)
+		return;
+	if (OSData *d = OSData::withBytes(step, (unsigned)strlen(step))) {
+		o->setProperty("xegfx-pm", d);
+		d->release();
+	}
+	if (IODTNVRAM *nv = OSDynamicCast(IODTNVRAM, o))
+		nv->sync();
+	o->release();
 }
 
 class XeGfxResident : public IOService {
 	OSDeclareDefaultStructors(XeGfxResident)
 public:
+	bool fPmJoined = false;
 	bool start(IOService *provider) override;
+	void stop(IOService *provider) override;
+	void joinPmIfNeeded();
+	IOReturn setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) override;
 	using IOService::callPlatformFunction;
 	IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) override;
 };
 
 static XeGfxResident *gResident;
+static IOPMPowerState gXeGfxPowerStates[2] = {
+	{ kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+	{ kIOPMPowerStateVersion1, kIOPMPowerOn | kIOPMDeviceUsable | kIOPMInitialDeviceState,
+	  kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
+};
+static unsigned long gPmState = 1;
+static volatile SInt32 gPmSuspended;
+static unsigned int gPmSuspendCount;
+static unsigned int gPmResumeCount;
+static int gPmLastErr;
 static int gStage;	/* highest stage done */
 static int gRunning;	/* stage in progress, 0 when idle */
 static int gResult[8];	/* per stage: 0 not run, 1 pass, negative errno-style failure */
@@ -154,14 +186,81 @@ static size_t gLogLen;
 static IOSimpleLock *gLogLock;
 static IOLock *gSnapLock;	/* GGTT entry behind PLANE_SURF_1_A at probe time, 0 if unknown */
 
+static IOPCIDevice *xg_find_igpu(void);
+
+void
+XeGfxResident::joinPmIfNeeded()
+{
+	if (fPmJoined)
+		return;
+	IOPCIDevice *gpu = xg_find_igpu();
+	if (!gpu)
+		return;
+	PMinit();
+	gpu->joinPMtree(this);
+	registerPowerDriver(this, gXeGfxPowerStates, 2);
+	changePowerStateTo(1);
+	fPmJoined = true;
+	IOLog("XeGfx: power management registered under %s\n", gpu->getName() ? gpu->getName() : "GFX0");
+	gpu->release();
+}
+
 bool
 XeGfxResident::start(IOService *provider)
 {
 	if (!IOService::start(provider))
 		return false;
 	gResident = this;
+	joinPmIfNeeded();
 	registerService();
 	return true;
+}
+
+void
+XeGfxResident::stop(IOService *provider)
+{
+	if (fPmJoined) {
+		PMstop();
+		fPmJoined = false;
+	}
+	if (gResident == this)
+		gResident = nullptr;
+	IOService::stop(provider);
+}
+
+IOReturn
+XeGfxResident::setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice)
+{
+	(void)whatDevice;
+	xg_td_in in(XG_TD_MUST);
+	IOLockLock(gStageLock);
+	if (powerStateOrdinal == 0) {
+		if (gStage >= 4 && !gPmSuspended) {
+			xg_pm_mark("fd-susp");
+			xg_fd_pm_suspend();
+			int rc = xg_i915_suspend();
+			gPmLastErr = rc;
+			if (rc == 0) {
+				gPmSuspended = 1;
+				gPmSuspendCount++;
+			} else {
+				xg_fd_pm_resume();
+			}
+		}
+		gPmState = 0;
+	} else {
+		if (gStage >= 4 && gPmSuspended) {
+			int rc = xg_i915_resume();
+			gPmLastErr = rc;
+			gPmSuspended = 0;
+			gPmResumeCount++;
+			xg_pm_mark("fd-res");
+			xg_fd_pm_resume();
+		}
+		gPmState = 1;
+	}
+	IOLockUnlock(gStageLock);
+	return kIOPMAckImplied;
 }
 
 /* "xgDrmIoctl" / "xgDrmOpen" / "xgDrmClose": DRM for sandboxed clients, through XeGfxAccel's 'XGDR' user client */
@@ -183,16 +282,27 @@ XeGfxResident::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, v
 	/* "xgFlipInit" (surface bytes, slots wanted, u64 *ggtt out, unsigned *count out) / "xgFlipMap" (slot, phys page
 	 * array, npages, surface bytes) / "xgFlipUnmap" (slot, surface bytes): zero-copy scanout; the accelerator writes
 	 * PLANE_SURF, this side owns the GGTT slots and PTEs. Idle until XeGfxAccel runs with xezcflip=1. */
-	if (name && name->isEqualTo("xgFlipInit") && p3 && p4)
+	if (name && name->isEqualTo("xgFlipInit") && p3 && p4) {
+		if (gPmSuspended)
+			return kIOReturnNotReady;
 		return xg_flip_init((unsigned long long)(uintptr_t)p1, (unsigned int)(uintptr_t)p2, (unsigned long long *)p3,
 		    (unsigned int *)p4) == 0 ? kIOReturnSuccess : kIOReturnError;
-	if (name && name->isEqualTo("xgFlipMap") && p2)
+	}
+	if (name && name->isEqualTo("xgFlipMap") && p2) {
+		if (gPmSuspended)
+			return kIOReturnNotReady;
 		return xg_flip_map((unsigned int)(uintptr_t)p1, (unsigned long long)(uintptr_t)p4, (const unsigned long long *)p2,
 		    (unsigned int)(uintptr_t)p3) == 0 ? kIOReturnSuccess : kIOReturnError;
-	if (name && name->isEqualTo("xgFlipUnmap"))
+	}
+	if (name && name->isEqualTo("xgFlipUnmap")) {
+		if (gPmSuspended)
+			return kIOReturnNotReady;
 		return xg_flip_unmap((unsigned int)(uintptr_t)p1, (unsigned long long)(uintptr_t)p2) == 0 ? kIOReturnSuccess : kIOReturnError;
+	}
 	/* "xgGtMin" (int set_mhz or 0 to read, int *min_out, int *max_out): SLPC min frequency boost for late compositor frames */
 	if (name && name->isEqualTo("xgGtMin") && p2) {
+		if (gPmSuspended)
+			return kIOReturnNotReady;
 		const int r = xg_i915_gt_min_mhz((int)(intptr_t)p1);
 		*(int *)p2 = r;
 		if (p3)
@@ -685,6 +795,8 @@ xg_run_stage(int s)
 			if (rc == 1) {
 				xg_i915_map_init();
 				rc = xg_gt_check();
+				if (gResident)
+					gResident->joinPmIfNeeded();
 			}
 			if (rc == 1 && gPipeLit && gBootSurf && xg_boot_fb_size) {
 				int err = xg_i915_reserve_bootfb(gBootSurf, xg_boot_fb_size);
@@ -920,6 +1032,19 @@ xegfx_gt_min_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 	return r < 0 ? -r : 0;
 }
 
+static int
+xegfx_pm_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+	char b[160];
+
+	snprintf(b, sizeof(b), "state %lu susp %d joined %d suspends %u resumes %u last_err %d",
+	    gPmState, (int)gPmSuspended, (gResident && gResident->fPmJoined) ? 1 : 0,
+	    gPmSuspendCount, gPmResumeCount, gPmLastErr);
+	return SYSCTL_OUT(req, b, strlen(b) + 1);
+}
+
+SYSCTL_PROC(_debug, OID_AUTO, xegfx_pm, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, xegfx_pm_sysctl, "A",
+    "XeGfx power management state and suspend/resume counters");
 SYSCTL_PROC(_debug, OID_AUTO, xegfx_gt_act, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, xegfx_gt_act_sysctl, "I",
     "actual GPU GT clock frequency in MHz (0 = RC6 asleep)");
 SYSCTL_PROC(_debug, OID_AUTO, xegfx_gt_min, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, xegfx_gt_min_sysctl, "I",
@@ -934,6 +1059,7 @@ static struct sysctl_oid *const gOids[] = {
 	&sysctl__debug_xegfx_threads,
 	&sysctl__debug_xegfx_gt_act,
 	&sysctl__debug_xegfx_gt_min,
+	&sysctl__debug_xegfx_pm,
 };
 
 /* Linux's struct va_format, the argument of "%pV" */
